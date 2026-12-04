@@ -452,23 +452,38 @@ impl Handler for MeshcoreHandler {
             Parameter::ClientEstablished(session) => {
                 // Ownership activates exactly once per completed handshake:
                 // the CONNACK has been transmitted and the session task has
-                // not started normal traffic yet. The registry write is a
-                // single atomic replace-and-return-previous; the displaced
-                // generation is disconnected only after the lock is
+                // not started normal traffic yet. The per-client entry lock
+                // is held across the currency check and the registry update
+                // — both synchronous, no await inside — so no other worker
+                // can replace the session in between. The displaced
+                // generation is disconnected only after every lock is
                 // released, targeting exactly that generation.
                 //
                 // Generation isolation: a session that has already been
-                // superseded in the shared map (same client ID taken over
-                // while this handshake was in flight) must not activate.
+                // superseded in the shared map (or that loses the entry
+                // lock to a newer handshake) must not activate.
                 if let Some(Principal::Publisher { public_key }) =
                     self.principal(session.id.username_ref())
                 {
                     let id = session.id.clone();
-                    let current = self.scx.extends.shared().await.entry(id.clone()).id_same();
-                    if current != Some(true) {
-                        return (true, acc);
-                    }
-                    if let Some(previous) = self.observers.activate(&public_key, &id)
+                    let displaced = {
+                        let Ok(locked) = self
+                            .scx
+                            .extends
+                            .shared()
+                            .await
+                            .entry(id.clone())
+                            .try_lock()
+                            .await
+                        else {
+                            return (true, acc);
+                        };
+                        if locked.id_same() != Some(true) {
+                            return (true, acc);
+                        }
+                        self.observers.activate(&public_key, &id)
+                    };
+                    if let Some(previous) = displaced
                         && previous.client_id != id.client_id
                     {
                         super::kick_session(&self.scx, previous).await;

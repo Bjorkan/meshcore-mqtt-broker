@@ -15,6 +15,7 @@ use meshcore_mqtt_broker::mqtt::broker::{
 };
 use meshcore_mqtt_broker::target_mqtt::{TargetBridge, TargetError, TargetSink};
 use rmqtt::context::ServerContext;
+use rmqtt::hook::Handler;
 use rmqtt::net::Builder;
 use rmqtt::server::MqttServer;
 use serde_json::Value;
@@ -4096,6 +4097,95 @@ async fn stale_disconnect_cannot_remove_the_current_owner() {
         assert_eq!(broker.handler.observer_count(), 1);
         assert!(session_opt(&broker, "new-b").await.is_some());
         assert!(session_opt(&broker, "old-a").await.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_established_callback_cannot_overwrite_newer_generation() {
+    // A ("shared") establishes and owns the key; its session handle is
+    // captured. B ("shared") then takes over: A is kicked and B activates.
+    // The older ClientEstablished callback for A's generation is driven
+    // directly through the production handler — once with a free entry
+    // lock (currency check must skip) and once with the entry lock held
+    // by the test (contention must skip). Neither may overwrite B: B keeps
+    // publishing and the count still agrees.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "stale-callback-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut old = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        let stale = session_opt(&broker, "shared")
+            .await
+            .expect("old generation session");
+        publish_observer(
+            &mut old,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        let mut newer = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        // The old generation is kicked by the takeover.
+        assert_socket_closed(&mut old, "superseded generation").await;
+        // Stale callback, free entry lock: skipped by the currency check.
+        broker
+            .handler
+            .hook(&rmqtt::hook::Parameter::ClientEstablished(&stale), None)
+            .await;
+        publish_observer(
+            &mut newer,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: newer generation must own the key after stale callback"
+        );
+        // Stale callback, contended entry lock: skipped without waiting.
+        let _guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "shared".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        broker
+            .handler
+            .hook(&rmqtt::hook::Parameter::ClientEstablished(&stale), None)
+            .await;
+        drop(_guard);
+        publish_observer(
+            &mut newer,
+            v5,
+            &topic,
+            observer_payload(&public_key, 3).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+            "v5={v5}: newer generation must own the key under contention"
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        assert!(session_opt(&broker, "shared").await.is_some());
     }
 }
 
