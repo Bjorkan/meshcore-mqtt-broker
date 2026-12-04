@@ -12,7 +12,7 @@ It does **not** own RMQTT sessions, network I/O, or background tasks.
 topic parsing
   ├─ publish authorization → canonical topic + original RETAIN flag
   ├─ subscribe authorization
-  └─ route/delivery filtering → role-specific payload view
+  └─ route/delivery filtering → recipient-specific payload view
 ```
 
 ## Files
@@ -22,7 +22,7 @@ topic parsing
 | [`topics.rs`](topics.rs) | Parses and canonicalizes `meshcore/<IATA>/<KEY>/<subtopic>`. |
 | [`publish.rs`](publish.rs) | Enforces topic ownership, IATA, `origin_id`, payload, and reserved-route rules. |
 | [`subscribe.rs`](subscribe.rs) | Authorizes observer and subscriber topic filters. |
-| [`delivery.rs`](delivery.rs) | Applies routing visibility and LIMITED JSON projection. |
+| [`delivery.rs`](delivery.rs) | Checks concrete topics, protected roots, observer ownership and recipient policy. |
 | [`mod.rs`](mod.rs) | Public policy API and denial-context helpers. |
 
 Subscribe permission and final delivery visibility are separate decisions.

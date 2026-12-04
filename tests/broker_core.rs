@@ -2,19 +2,20 @@ use async_trait::async_trait;
 use base64::Engine;
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use meshcore_mqtt_broker::config::{
-    Config, MeshcoreIoConfig, Subscriber, SubscriberRole, TargetMqttConfig,
+    Config, MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS, MeshcoreIoConfig, TargetMqttConfig,
 };
 use meshcore_mqtt_broker::meshcore_io::{
     MeshcoreIoRuntime, MeshcorePoster, PosterResult, UploadJob,
 };
-use meshcore_mqtt_broker::mqtt::auth::ObserverOwnership;
 use meshcore_mqtt_broker::mqtt::broker::{
-    BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, RoleRouter,
+    BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler,
+    ObserverRegistry, RoleRouter,
 };
 use meshcore_mqtt_broker::target_mqtt::{TargetBridge, TargetError, TargetSink};
 use rmqtt::context::ServerContext;
+use rmqtt::hook::Handler;
 use rmqtt::net::Builder;
 use rmqtt::server::MqttServer;
 use serde_json::Value;
@@ -40,9 +41,14 @@ static TEST_BROKER_BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 struct Broker {
     port: u16,
     scx: ServerContext,
+    handler: MeshcoreHandler,
     task: JoinHandle<rmqtt::net::Result<()>>,
     heartbeat_task: Option<JoinHandle<()>>,
     _registration: Box<dyn rmqtt::hook::Register>,
+    /// Runtime-generated subscriber password shared by every account in this
+    /// broker's configuration. Each test broker gets a unique value so
+    /// parallel tests stay independent and no credential is hard-coded.
+    password: String,
 }
 
 impl Broker {
@@ -74,11 +80,30 @@ async fn start_broker_with_integrations(
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
 ) -> Broker {
+    start_broker_inner(heartbeat_interval, target, meshcore_io, None).await
+}
+
+async fn start_broker_inner(
+    heartbeat_interval: Option<Duration>,
+    target: Option<TargetBridge>,
+    meshcore_io: Option<MeshcoreIoRuntime>,
+    mqueue_len: Option<usize>,
+) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.local_addr().unwrap().port()
     };
+    let mut subscribers = Config::load("tests/fixtures/subscriber-policies.yaml")
+        .unwrap()
+        .subscribers;
+    // Override every fixture password with a unique runtime value. The
+    // fixture keeps placeholder passwords for shape documentation only;
+    // authentication here always uses the generated per-broker secret.
+    let password = format!("t-{}", uuid::Uuid::new_v4());
+    for subscriber in subscribers.values_mut() {
+        subscriber.password = password.clone();
+    }
     let config = Arc::new(Config {
         listener: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         trusted_proxies: Vec::new(),
@@ -87,32 +112,7 @@ async fn start_broker_with_integrations(
         broker_name: "integration".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
-        subscribers: HashMap::from([
-            (
-                "full".into(),
-                Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::FullAccess,
-                    max_connections: 2,
-                },
-            ),
-            (
-                "limited".into(),
-                Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::Limited,
-                    max_connections: 2,
-                },
-            ),
-            (
-                "admin".into(),
-                Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::Admin,
-                    max_connections: 2,
-                },
-            ),
-        ]),
+        subscribers,
         allowed_iata: HashSet::from(["GOT".into(), "MMX".into(), "STO".into()]),
         secondary_iata: HashMap::from([("ARN".into(), "STO".into())]),
         allow_test_ingress: false,
@@ -124,27 +124,29 @@ async fn start_broker_with_integrations(
         },
     });
     let scx = ServerContext::new().build().await;
-    let ownership = ObserverOwnership::default();
+    let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(RoleRouter::new(
         scx.clone(),
         config.clone(),
-        ownership.clone(),
+        observers.clone(),
     ));
     MemoryRetainStorage::new(scx.clone()).install().await;
-    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), ownership)
+    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers)
         .with_integrations(target, meshcore_io);
     let registration = handler.register().await;
     let heartbeat_task = heartbeat_interval
         .map(|interval| HeartbeatPublisher::with_interval(scx.clone(), interval).spawn_task());
-    let listener = Builder::new()
+    let mut builder = Builder::new()
         .name("integration/ws")
         .laddr(config.listener)
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
-        .bind()
-        .unwrap()
-        .ws()
-        .unwrap();
+        .max_topic_levels(MAX_TOPIC_LEVELS)
+        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION);
+    if let Some(mqueue_len) = mqueue_len {
+        builder = builder.max_mqueue_len(mqueue_len);
+    }
+    let listener = builder.bind().unwrap().ws().unwrap();
     drop(bind_guard);
     let task = tokio::spawn(
         MqttServer::new(scx.clone())
@@ -156,9 +158,11 @@ async fn start_broker_with_integrations(
     Broker {
         port,
         scx,
+        handler,
         task,
         heartbeat_task,
         _registration: registration,
+        password,
     }
 }
 
@@ -351,6 +355,86 @@ fn mqtt_publish_qos1(packet_id: u16, topic: &str, payload: &[u8], retain: bool) 
     packet(if retain { 0x33 } else { 0x32 }, body)
 }
 
+fn raw_connect_v5(client_id: &str, username: &str, password: &str) -> Vec<u8> {
+    let mut body = b"\0\x04MQTT".to_vec();
+    body.extend([5, 0xc2, 0, 30]);
+    body.extend([5, 0x11, 0, 0, 0, 60]);
+    for t in [client_id, username, password] {
+        put_utf8(&mut body, t);
+    }
+    packet(0x10, body)
+}
+
+async fn observer_connect_v5(port: u16, client_id: &str, username: &str, token: &str) -> Socket {
+    let mut socket = websocket_path(port, "/mqtt").await;
+    socket
+        .send(Message::Binary(
+            raw_connect_v5(client_id, username, token).into(),
+        ))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut socket).await;
+    assert_eq!(ack[0], 0x20, "expected v5 CONNACK");
+    assert_eq!(ack[3], 0x00, "v5 CONNACK must succeed");
+    socket
+}
+
+fn mqtt_publish_v5_qos0(topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_utf8(&mut body, topic);
+    body.push(0x00); // no properties
+    body.extend_from_slice(payload);
+    packet(if retain { 0x31 } else { 0x30 }, body)
+}
+
+async fn publish_v5(socket: &mut Socket, topic: &str, payload: &[u8], retain: bool) {
+    socket
+        .send(Message::Binary(
+            mqtt_publish_v5_qos0(topic, payload, retain).into(),
+        ))
+        .await
+        .unwrap();
+}
+
+fn mqtt_connect_v5_with_will(
+    client_id: &str,
+    username: &str,
+    password: &str,
+    will_topic: &str,
+    will_payload: &[u8],
+    retain: bool,
+) -> Vec<u8> {
+    let mut flags = 0xc6;
+    if retain {
+        flags |= 0x20;
+    }
+    let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', 5, flags, 0, 30];
+    body.extend([5, 0x11, 0, 0, 0, 60]);
+    put_utf8(&mut body, client_id);
+    body.push(0x00); // empty will properties
+    put_utf8(&mut body, will_topic);
+    put_bytes(&mut body, will_payload);
+    put_utf8(&mut body, username);
+    put_bytes(&mut body, password.as_bytes());
+    packet(0x10, body)
+}
+
+async fn puback(socket: &mut Socket, packet_id: u16) {
+    socket
+        .send(Message::Binary(
+            vec![0x40, 0x02, (packet_id >> 8) as u8, packet_id as u8].into(),
+        ))
+        .await
+        .unwrap();
+}
+
+/// A password that is guaranteed to differ from the broker's generated
+/// subscriber password. Wrong-credential tests must use a runtime-derived
+/// value rather than a hard-coded literal.
+fn wrong_password(broker: &Broker) -> String {
+    format!("{}-wrong", broker.password)
+}
+
 fn packet(header: u8, body: Vec<u8>) -> Vec<u8> {
     let mut result = vec![header];
     encode_remaining(body.len(), &mut result);
@@ -395,7 +479,11 @@ fn decode_remaining(bytes: &[u8]) -> (usize, usize) {
 }
 
 fn observer_identity() -> (String, String) {
-    let signing_key = SigningKey::from_bytes(&[9; 32]);
+    observer_with_seed(9)
+}
+
+fn observer_with_seed(seed: u8) -> (String, String) {
+    let signing_key = SigningKey::from_bytes(&[seed; 32]);
     let public_key = hex::encode_upper(signing_key.verifying_key().to_bytes());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -418,8 +506,14 @@ fn observer_identity() -> (String, String) {
 async fn accepted_and_denied_messages_match_role_and_iata_contracts() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
-    let mut full = connect(broker.port, "full-client", "full", "secret").await;
-    let mut limited = connect(broker.port, "limited-client", "limited", "secret").await;
+    let mut full = connect(broker.port, "full-client", "full", broker.password.as_str()).await;
+    let mut limited = connect(
+        broker.port,
+        "limited-client",
+        "limited",
+        broker.password.as_str(),
+    )
+    .await;
     let mut observer = connect(
         broker.port,
         "observer-client",
@@ -518,7 +612,7 @@ async fn last_wills_follow_acl_takeover_and_neighbor_retention_contracts() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
     let username = format!("v1_{public_key}");
-    let mut admin = connect(broker.port, "will-admin", "admin", "secret").await;
+    let mut admin = connect(broker.port, "will-admin", "admin", broker.password.as_str()).await;
     let error_topic = format!("meshcore/STO/{public_key}/error");
     assert_eq!(subscribe(&mut admin, 1, &error_topic).await, 0);
 
@@ -599,7 +693,13 @@ async fn last_wills_follow_acl_takeover_and_neighbor_retention_contracts() {
     assert_eq!(topic, neighbors_topic);
     assert_eq!(delivered, payload.as_bytes());
 
-    let mut late = connect(broker.port, "late-will-admin", "admin", "secret").await;
+    let mut late = connect(
+        broker.port,
+        "late-will-admin",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut late, 1, &neighbors_topic).await, 0);
     let retained = read_packet(&mut late).await;
     assert_eq!(retained[0] & 0x01, 0x01);
@@ -634,7 +734,13 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     let (public_key, token) = observer_identity();
     let username = format!("v1_{public_key}");
     let topic = format!("meshcore/STO/{public_key}/status");
-    let mut admin = connect(broker.port, "stale-will-admin", "admin", "secret").await;
+    let mut admin = connect(
+        broker.port,
+        "stale-will-admin",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut admin, 1, &topic).await, 0);
     let mut observer = connect(broker.port, "status-owner", &username, &token).await;
     let newer = format!(r#"{{"origin_id":"{public_key}","timestamp":2000}}"#);
@@ -684,8 +790,14 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
 async fn private_serial_routing_and_session_takeover_match_contract() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
-    let mut full = connect(broker.port, "full-client", "full", "secret").await;
-    let mut admin = connect(broker.port, "admin-client", "admin", "secret").await;
+    let mut full = connect(broker.port, "full-client", "full", broker.password.as_str()).await;
+    let mut admin = connect(
+        broker.port,
+        "admin-client",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
     let mut observer = connect(
         broker.port,
         "observer-old",
@@ -769,7 +881,14 @@ async fn mqtt_path_accepts_qos1_subscribe_and_publish() {
 
     // Beacon/Paho-style subscriber uses the /mqtt WebSocket path and asks for
     // a QoS 1 meshcore/# subscription.
-    let mut subscriber = connect_path(broker.port, "/mqtt", "qos1-full", "full", "secret").await;
+    let mut subscriber = connect_path(
+        broker.port,
+        "/mqtt",
+        "qos1-full",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     subscriber
         .send(Message::Binary(
             mqtt_subscribe_qos(1, "meshcore/#", 1).into(),
@@ -828,7 +947,7 @@ async fn legacy_wire_matrix_covers_auth_qos0_denial_and_reconnect() {
     let mut rejected = websocket_path(broker.port, "/mqtt").await;
     rejected
         .send(Message::Binary(
-            mqtt_connect("bad-auth", &username, "not-a-token").into(),
+            mqtt_connect("bad-auth", &username, &format!("{token}-invalid")).into(),
         ))
         .await
         .unwrap();
@@ -848,7 +967,14 @@ async fn legacy_wire_matrix_covers_auth_qos0_denial_and_reconnect() {
     let error_topic = format!("meshcore/STO/{public_key}/error");
     assert_eq!(subscribe(&mut observer, 1, &error_topic).await, 0);
 
-    let mut beacon = connect_path(broker.port, "/mqtt", "matrix-beacon", "full", "secret").await;
+    let mut beacon = connect_path(
+        broker.port,
+        "/mqtt",
+        "matrix-beacon",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     beacon
         .send(Message::Binary(
             mqtt_subscribe_qos(1, "meshcore/#", 1).into(),
@@ -900,7 +1026,7 @@ async fn legacy_wire_matrix_covers_auth_qos0_denial_and_reconnect() {
         "/mqtt",
         "matrix-beacon-reconnected",
         "full",
-        "secret",
+        broker.password.as_str(),
     )
     .await;
     reconnected
@@ -982,7 +1108,13 @@ async fn retained_neighbors_are_filtered_per_role_without_mutating_stored_payloa
     publish_with_retain(&mut observer, &neighbors_topic, neighbors.as_bytes(), true).await;
     sleep(Duration::from_millis(30)).await;
 
-    let mut limited = connect(broker.port, "retained-limited", "limited", "secret").await;
+    let mut limited = connect(
+        broker.port,
+        "retained-limited",
+        "limited",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut limited, 1, &neighbors_topic).await, 0);
     let limited_packet = read_packet(&mut limited).await;
     assert_eq!(limited_packet[0] & 0x01, 0x01);
@@ -993,7 +1125,13 @@ async fn retained_neighbors_are_filtered_per_role_without_mutating_stored_payloa
     assert!(limited_payload["neighbors"][0].get("rssi").is_none());
     assert!(limited_payload["neighbors"][0].get("score").is_none());
 
-    let mut full = connect(broker.port, "retained-full", "full", "secret").await;
+    let mut full = connect(
+        broker.port,
+        "retained-full",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut full, 1, &neighbors_topic).await, 0);
     let full_packet = read_packet(&mut full).await;
     assert_eq!(full_packet[0] & 0x01, 0x01);
@@ -1033,7 +1171,7 @@ async fn nonretained_updates_do_not_replace_retained_status_and_explicit_clear_r
     sleep(Duration::from_millis(30)).await;
     publish_with_retain(&mut observer, &topic, second.as_bytes(), false).await;
     sleep(Duration::from_millis(30)).await;
-    let mut late = connect(broker.port, "retain-late", "full", "secret").await;
+    let mut late = connect(broker.port, "retain-late", "full", broker.password.as_str()).await;
     assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
     let replay = read_packet(&mut late).await;
     assert_eq!(replay[0] & 1, 1);
@@ -1043,7 +1181,13 @@ async fn nonretained_updates_do_not_replace_retained_status_and_explicit_clear_r
     // ordinary telemetry requires origin_id-bearing JSON.
     publish_with_retain(&mut observer, &topic, b"", true).await;
     sleep(Duration::from_millis(30)).await;
-    let mut after_clear = connect(broker.port, "retain-cleared", "full", "secret").await;
+    let mut after_clear = connect(
+        broker.port,
+        "retain-cleared",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut after_clear, 1, &topic).await, 0);
     assert_no_packet(&mut after_clear).await;
 }
@@ -1051,9 +1195,27 @@ async fn nonretained_updates_do_not_replace_retained_status_and_explicit_clear_r
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn heartbeat_publishes_immediately_then_periodically_per_role() {
     let mut broker = start_broker_with_heartbeat(None).await;
-    let mut full = connect(broker.port, "heartbeat-full", "full", "secret").await;
-    let mut limited = connect(broker.port, "heartbeat-limited", "limited", "secret").await;
-    let mut admin = connect(broker.port, "heartbeat-admin", "admin", "secret").await;
+    let mut full = connect(
+        broker.port,
+        "heartbeat-full",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut limited = connect(
+        broker.port,
+        "heartbeat-limited",
+        "limited",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut admin = connect(
+        broker.port,
+        "heartbeat-admin",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
     for (index, socket) in [&mut full, &mut limited, &mut admin].iter_mut().enumerate() {
         assert_eq!(subscribe(socket, 1 + index as u16, "heartbeat/").await, 0);
         assert_no_packet(socket).await;
@@ -1101,7 +1263,7 @@ async fn stale_status_is_denied_with_code_and_never_delivered() {
         &token,
     )
     .await;
-    let mut full = connect(broker.port, "stale-full", "full", "secret").await;
+    let mut full = connect(broker.port, "stale-full", "full", broker.password.as_str()).await;
     assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
     assert_eq!(
         subscribe(
@@ -1233,8 +1395,14 @@ async fn publish_denials_route_to_the_iata_the_observer_used() {
 async fn error_notifications_route_through_subscriptions_with_role_visibility() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
-    let mut admin = connect(broker.port, "notify-admin", "admin", "secret").await;
-    let mut full = connect(broker.port, "notify-full", "full", "secret").await;
+    let mut admin = connect(
+        broker.port,
+        "notify-admin",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut full = connect(broker.port, "notify-full", "full", broker.password.as_str()).await;
     let mut observer = connect(
         broker.port,
         "notify-observer",
@@ -1305,7 +1473,7 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     let payload = format!(r#"{{"origin_id":"{key}","neighbors":[]}}"#);
     publish_with_retain(&mut observer, &topic, payload.as_bytes(), true).await;
     sleep(Duration::from_millis(250)).await;
-    let mut late = connect(broker.port, "ram-late", "full", "secret").await;
+    let mut late = connect(broker.port, "ram-late", "full", broker.password.as_str()).await;
     assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
     let replay = read_packet(&mut late).await;
     assert_eq!(replay[0] & 1, 1);
@@ -1314,7 +1482,2746 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     // No durable database: a new broker process has an empty retained store.
     drop(broker);
     let replacement = start_broker().await;
-    let mut new_late = connect(replacement.port, "fresh-ram", "full", "secret").await;
+    let mut new_late = connect(
+        replacement.port,
+        "fresh-ram",
+        "full",
+        replacement.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut new_late, 1, &topic).await, 0);
     assert_no_packet(&mut new_late).await;
+}
+
+async fn qos1_publish(socket: &mut Socket, topic: &str, data: &[u8], retain: bool) {
+    socket
+        .send(Message::Binary(
+            mqtt_publish_qos1(7, topic, data, retain).into(),
+        ))
+        .await
+        .unwrap();
+    read_puback(socket, 7).await;
+}
+
+#[tokio::test]
+async fn named_policies_scope_live_delivery_retained_replay_and_commands() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (a, t) = observer_identity();
+    let (b, u) = observer_with_seed(10);
+    let mut obs = connect(broker.port, "observer-a", &format!("v1_{a}"), &t).await;
+    let mut other = connect(broker.port, "observer-b", &format!("v1_{b}"), &u).await;
+    let mut regional = connect(
+        broker.port,
+        "subscriber-r",
+        "regional",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut device = connect_path(
+        broker.port,
+        "/mqtt",
+        "subscriber-d",
+        "device",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut writer = connect(
+        broker.port,
+        "subscriber-w",
+        "writer",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut writer, 1, "#").await, 0x80);
+    for reader in [&mut regional, &mut device] {
+        assert_eq!(subscribe(reader, 1, "#").await, 0);
+    }
+    assert_eq!(subscribe(&mut regional, 2, "$share/group/#").await, 0x80);
+    let command = format!("meshcore/STO/{a}/serial/commands");
+    let remote_cmd = format!("meshcore/GOT/{b}/serial/commands");
+    let public = format!("meshcore/STO/{a}/packets");
+    let remote = format!("meshcore/GOT/{b}/vendor/extension");
+    let public_data = format!(r#"{{"origin_id":"{a}","RSSI":-40,"id":1}}"#);
+    let remote_data = format!(r#"{{"origin_id":"{b}"}}"#);
+    assert_eq!(subscribe(&mut obs, 1, &command).await, 0);
+    assert_eq!(subscribe(&mut other, 1, &remote_cmd).await, 0);
+    qos1_publish(
+        &mut regional,
+        &format!("meshcore/sto/{}/serial/commands", a.to_lowercase()),
+        b"read",
+        true,
+    )
+    .await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut obs).await),
+        (command.clone(), b"read".to_vec())
+    );
+    // A denied retained write cannot become a live command or a retained replay.
+    publish_with_retain(&mut regional, &remote_cmd, b"denied", true).await;
+    qos1_publish(&mut writer, &remote_cmd, b"sentinel", false).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut other).await),
+        (remote_cmd.clone(), b"sentinel".to_vec())
+    );
+    qos1_publish(&mut other, &remote, remote_data.as_bytes(), true).await;
+    let response = format!("meshcore/STO/{a}/serial/responses");
+    qos1_publish(&mut obs, &response, b"a.b.c", false).await;
+    qos1_publish(&mut obs, &public, public_data.as_bytes(), true).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut regional).await),
+        (response, b"a.b.c".to_vec())
+    );
+    let (topic, payload) = decode_publish(&read_packet(&mut regional).await);
+    assert_eq!(topic, public);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap(),
+        serde_json::json!({"origin_id":a,"id":1})
+    );
+    assert_eq!(
+        decode_publish(&read_packet(&mut device).await),
+        (public.clone(), public_data.into_bytes())
+    );
+    let mut replay = connect(broker.port, "replay", "regional", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut replay, 1, "meshcore/#").await, 0);
+    let pkt = read_packet(&mut replay).await;
+    assert_eq!(pkt[0] & 1, 1);
+    assert_eq!(decode_publish(&pkt), (public.clone(), payload));
+    let mut admin = connect(
+        broker.port,
+        "replay-admin",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut admin, 1, "#").await, 0);
+    let mut retained = HashSet::new();
+    for _ in 0..3 {
+        retained.insert(decode_publish(&read_packet(&mut admin).await).0);
+    }
+    assert_eq!(retained, HashSet::from([command, remote, public.clone()]));
+    qos1_publish(&mut obs, &public, b"", true).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut replay).await),
+        (public, vec![])
+    );
+}
+
+fn local_publish(
+    topic: &str,
+    qos: rmqtt::codec::types::QoS,
+    data: &'static [u8],
+) -> rmqtt::types::Publish {
+    rmqtt::types::CodecPublish {
+        topic: topic.to_owned().into(),
+        payload: Bytes::from_static(data),
+        qos,
+        retain: false,
+        dup: false,
+        packet_id: None,
+        properties: None,
+    }
+    .into()
+}
+
+async fn session(broker: &Broker, client: &str) -> rmqtt::session::Session {
+    broker
+        .scx
+        .extends
+        .shared()
+        .await
+        .entry(rmqtt::types::Id::from(0, client.to_owned().into()))
+        .session()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn direct_delivery_drop_precedes_packet_id_and_inflight_registration() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let mut socket = connect(
+        broker.port,
+        "destination",
+        "limited",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut socket, 1, "#").await, 0);
+    let dest = session(&broker, "destination").await;
+    let entry = broker.scx.extends.shared().await.entry(dest.id.clone());
+    let from = From::from_system(dest.id.clone());
+    let base = format!("meshcore/STO/{}", observer_identity().0);
+    for qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
+        for (sub, data) in [
+            ("serial/commands", &b"private"[..]),
+            ("neighbors", br#"{"neighbors":1}"#),
+        ] {
+            entry
+                .publish(
+                    from.clone(),
+                    local_publish(&format!("{base}/{sub}"), qos, data),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    entry
+        .publish(
+            from,
+            local_publish("heartbeat/", QoS::AtLeastOnce, b"sentinel"),
+        )
+        .await
+        .unwrap();
+    let received = read_packet(&mut socket).await;
+    assert_eq!(
+        decode_publish(&received),
+        ("heartbeat/".into(), b"sentinel".to_vec())
+    );
+    assert_eq!(wire_packet_id(&received), 1);
+    assert_eq!(dest.out_inflight().read().await.len(), 1);
+}
+
+fn wire_packet_id(packet: &[u8]) -> u16 {
+    let (_, n) = decode_remaining(&packet[1..]);
+    let body = &packet[1 + n..];
+    let i = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+    u16::from_be_bytes([body[i], body[i + 1]])
+}
+
+async fn persistent_connect(
+    port: u16,
+    id: &str,
+    user: &str,
+    password: &str,
+    v5: bool,
+    clean: bool,
+    present: bool,
+) -> Socket {
+    let mut s = websocket_path(port, if v5 { "/mqtt" } else { "/" }).await;
+    let mut body = b"\0\x04MQTT".to_vec();
+    body.extend([if v5 { 5 } else { 4 }, 0xc0 | (u8::from(clean) << 1), 0, 30]);
+    if v5 {
+        body.extend([5, 0x11, 0, 0, 0, 60]);
+    }
+    for t in [id, user, password] {
+        put_utf8(&mut body, t);
+    }
+    s.send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut s).await;
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(ack[0], 0x20);
+    assert_eq!(
+        &ack[1 + n..3 + n],
+        &[u8::from(present), 0],
+        "{id}, {user}, v5={v5}, clean={clean}"
+    );
+    s
+}
+
+async fn protocol_subscribe(s: &mut Socket, filter: &str, v5: bool, qos: u8) -> u8 {
+    let mut body = vec![0, 1];
+    if v5 {
+        body.push(0);
+    }
+    put_utf8(&mut body, filter);
+    body.push(qos);
+    s.send(Message::Binary(packet(0x82, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(s).await;
+    assert_eq!(ack[0], 0x90);
+    *ack.last().unwrap()
+}
+
+#[tokio::test]
+async fn same_identity_resumes_and_cross_identity_discards_all_protocol_state() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        for (previous, next, clean) in [
+            ("admin", "limited", false),
+            ("limited", "regional", false),
+            ("regional", "admin", true),
+            ("limited", "admin", false),
+        ] {
+            let client = format!("{previous}-{next}");
+            let mut first = persistent_connect(
+                broker.port,
+                &client,
+                previous,
+                broker.password.as_str(),
+                v5,
+                false,
+                false,
+            )
+            .await;
+            let name = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+            assert_eq!(protocol_subscribe(&mut first, &name, v5, 2).await, 2);
+            let dest = session(&broker, &client).await;
+            let from = From::from_system(dest.id.clone());
+            let emit = |qos, bytes| {
+                let from = from.clone();
+                let name = name.clone();
+                let scx = broker.scx.clone();
+                async move {
+                    scx.extends
+                        .shared()
+                        .await
+                        .forwards(None, from, local_publish(&name, qos, bytes))
+                        .await
+                        .unwrap();
+                }
+            };
+            emit(QoS::AtLeastOnce, b"unacked").await;
+            let qos1 = read_packet(&mut first).await;
+            assert_eq!(qos1[0], 0x32);
+            emit(QoS::ExactlyOnce, b"await-pubrec").await;
+            assert_eq!(read_packet(&mut first).await[0], 0x34);
+            emit(QoS::ExactlyOnce, b"await-pubcomp").await;
+            let id = wire_packet_id(&read_packet(&mut first).await).to_be_bytes();
+            first
+                .send(Message::Binary(vec![0x50, 2, id[0], id[1]].into()))
+                .await
+                .unwrap();
+            assert_eq!(read_packet(&mut first).await[0], 0x62);
+            drop(first);
+            timeout(Duration::from_secs(2), async {
+                while dest.connected().await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            emit(QoS::AtLeastOnce, b"offline").await;
+            let mut resumed = persistent_connect(
+                broker.port,
+                &client,
+                previous,
+                broker.password.as_str(),
+                v5,
+                false,
+                true,
+            )
+            .await;
+            let mut headers = Vec::new();
+            for _ in 0..4 {
+                headers.push(read_packet(&mut resumed).await[0]);
+            }
+            headers.sort();
+            assert_eq!(headers, [0x32, 0x3a, 0x3c, 0x62]);
+            drop(resumed);
+            let offline = session(&broker, &client).await;
+            timeout(Duration::from_secs(2), async {
+                while offline.connected().await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            emit(QoS::AtLeastOnce, b"old-queue").await;
+            let mut replaced = persistent_connect(
+                broker.port,
+                &client,
+                next,
+                broker.password.as_str(),
+                v5,
+                clean,
+                false,
+            )
+            .await;
+            let new_session = session(&broker, &client).await;
+            assert_eq!(
+                new_session
+                    .subscriptions()
+                    .await
+                    .unwrap()
+                    .read()
+                    .await
+                    .len(),
+                0
+            );
+            assert_eq!(new_session.out_inflight().read().await.len(), 0);
+            emit(QoS::AtLeastOnce, b"old-subscription").await;
+            assert_eq!(protocol_subscribe(&mut replaced, &name, v5, 0).await, 0);
+            emit(QoS::AtMostOnce, b"sentinel").await;
+            let data = read_packet(&mut replaced).await;
+            assert_eq!(data[0], 0x30);
+            assert!(data.ends_with(b"sentinel"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_replay_callback_and_fanout_snapshot_cannot_enqueue_after_takeover() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let mut broker = start_broker_with_heartbeat(None).await;
+    let client = "replay-generation";
+    let mut old = connect(broker.port, client, "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut old, 1, "#").await, 0);
+    let original = session(&broker, client).await;
+    let scx = broker.scx.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let callback = {
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            let from = From::from_system(original.id.clone());
+            let p = local_publish("heartbeat/", QoS::AtLeastOnce, b"stale");
+            let routes = scx
+                .extends
+                .router()
+                .await
+                .matches(original.id.clone(), &p.topic)
+                .await
+                .unwrap();
+            let rels = routes.into_values().flatten().collect::<Vec<_>>();
+            assert_eq!(rels.len(), 1);
+            let entry = scx.extends.shared().await.entry(original.id.clone());
+            barrier.wait().await;
+            barrier.wait().await;
+            assert!(entry.publish(from.clone(), p.clone()).await.is_err());
+            assert!(
+                scx.extends
+                    .shared()
+                    .await
+                    .forwards_to(from, &p, rels, None)
+                    .await
+                    .is_err()
+            );
+        })
+    };
+    barrier.wait().await;
+    let mut replacement = connect(broker.port, client, "limited", broker.password.as_str()).await;
+    barrier.wait().await;
+    callback.await.unwrap();
+    assert_eq!(subscribe(&mut replacement, 1, "heartbeat/").await, 0);
+    broker.spawn_heartbeat(Duration::from_secs(30));
+    let (topic, payload) = decode_publish(&read_packet(&mut replacement).await);
+    assert_eq!(topic, "heartbeat/");
+    assert_ne!(payload, b"stale");
+}
+
+#[tokio::test]
+async fn mqtt5_recipient_projection_strips_publisher_properties_on_live_and_replay() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (key, token) = observer_identity();
+    let mut observer = websocket_path(broker.port, "/mqtt").await;
+    let mut body = b"\0\x04MQTT\x05\xc2\0\x1e\0".to_vec();
+    for field in ["v5-source", &format!("v1_{key}"), &token] {
+        put_utf8(&mut body, field);
+    }
+    observer
+        .send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut observer).await[0], 0x20);
+    let mut limited = persistent_connect(
+        broker.port,
+        "private-fields",
+        "limited",
+        broker.password.as_str(),
+        true,
+        true,
+        false,
+    )
+    .await;
+    let mut full = persistent_connect(
+        broker.port,
+        "full-fields",
+        "full",
+        broker.password.as_str(),
+        true,
+        true,
+        false,
+    )
+    .await;
+    let topic = format!("meshcore/STO/{key}/PACKETS");
+    for socket in [&mut limited, &mut full] {
+        assert_eq!(protocol_subscribe(socket, "#", true, 0).await, 0);
+    }
+    let mut props = vec![2, 0, 0, 0, 60, 0x26]; // Message Expiry Interval and User Property
+    put_utf8(&mut props, "annotation");
+    put_utf8(&mut props, "private text");
+    props.push(8);
+    put_utf8(&mut props, "private/reply");
+    props.push(9);
+    put_bytes(&mut props, b"private correlation");
+    let payload = format!(r#"{{"origin_id":"{key}","rSsI":-3,"RSSI":-2,"ok":true}}"#);
+    let mut msg = vec![];
+    put_utf8(&mut msg, &topic);
+    encode_remaining(props.len(), &mut msg);
+    msg.extend(props);
+    msg.extend_from_slice(payload.as_bytes());
+    observer
+        .send(Message::Binary(packet(0x31, msg).into()))
+        .await
+        .unwrap();
+    let full_pkt = read_packet(&mut full).await;
+    let (_, body) = decode_publish(&full_pkt);
+    let (n, i) = decode_remaining(&body);
+    assert_eq!(&body[n + i..], payload.as_bytes());
+    for name in [&b"annotation"[..], b"private/reply", b"private correlation"] {
+        assert!(body[i..i + n].windows(name.len()).any(|w| w == name));
+    }
+    let mut replay = persistent_connect(
+        broker.port,
+        "v5-replay",
+        "limited",
+        broker.password.as_str(),
+        true,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(protocol_subscribe(&mut replay, &topic, true, 0).await, 0);
+    for (socket, retain) in [(&mut limited, 0), (&mut replay, 1)] {
+        let pkt = read_packet(socket).await;
+        assert_eq!(pkt[0] & 1, retain);
+        let (actual, body) = decode_publish(&pkt);
+        assert_eq!(actual, topic);
+        assert_eq!(&body[..2], &[5, 2]);
+        assert!((1..=60).contains(&u32::from_be_bytes(body[2..6].try_into().unwrap())));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body[6..]).unwrap(),
+            serde_json::json!({"origin_id":key,"ok":true})
+        );
+    }
+    let mut writer = persistent_connect(
+        broker.port,
+        "v5-writer",
+        "writer",
+        broker.password.as_str(),
+        true,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(protocol_subscribe(&mut writer, "#", true, 1).await, 0x87);
+}
+
+#[tokio::test]
+async fn scoped_subscriber_wills_enforce_command_acl_before_retention() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let key = observer_identity().0;
+    let allowed = format!("meshcore/STO/{key}/serial/commands");
+    let denied = format!("meshcore/GOT/{key}/serial/commands");
+    let mut monitor = connect(
+        broker.port,
+        "will-monitor",
+        "admin",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut monitor, 1, "#").await, 0);
+    for (id, user, topic) in [
+        ("wrong-region", "regional", &denied),
+        ("read-only", "limited", &allowed),
+        ("command", "regional", &allowed),
+    ] {
+        let mut s = websocket(broker.port).await;
+        s.send(Message::Binary(
+            mqtt_connect_with_will(
+                id,
+                user,
+                broker.password.as_str(),
+                topic,
+                id.as_bytes(),
+                true,
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_packet(&mut s).await, vec![0x20, 2, 0, 0]);
+        let dest = session(&broker, id).await;
+        drop(s);
+        timeout(Duration::from_secs(2), async {
+            while broker
+                .scx
+                .extends
+                .shared()
+                .await
+                .entry(dest.id.clone())
+                .id_same()
+                == Some(true)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        decode_publish(&read_packet(&mut monitor).await),
+        (allowed.clone(), b"command".to_vec())
+    );
+    let values = broker
+        .scx
+        .extends
+        .retain()
+        .await
+        .get(&"#".into())
+        .await
+        .unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].0.as_str(), allowed);
+    assert_eq!(values[0].1.publish.payload.as_ref(), b"command");
+}
+
+#[tokio::test]
+async fn malformed_retained_projection_is_dropped_and_full_value_survives() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (key, token) = observer_identity();
+    let mut obs = connect(broker.port, "shape-source", &format!("v1_{key}"), &token).await;
+    let bad = format!("meshcore/STO/{key}/neighbors");
+    let good = format!("meshcore/STO/{key}/status");
+    let malformed = format!(r#"{{"origin_id":"{key}","Neighbors":42}}"#);
+    let status = format!(r#"{{"origin_id":"{key}"}}"#);
+    qos1_publish(&mut obs, &bad, malformed.as_bytes(), true).await;
+    qos1_publish(&mut obs, &good, status.as_bytes(), true).await;
+    let mut limited = connect(
+        broker.port,
+        "shape-reader",
+        "limited",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut limited, 1, "#").await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut limited).await),
+        (good, status.into_bytes())
+    );
+    let mut full = connect(
+        broker.port,
+        "shape-control",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut full, 1, &bad).await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut full).await),
+        (bad.clone(), malformed.into_bytes())
+    );
+    qos1_publish(&mut obs, &bad, b"", true).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut limited).await),
+        (bad, vec![])
+    );
+}
+
+async fn start_small_queue_broker() -> Broker {
+    start_broker_inner(None, None, None, Some(2)).await
+}
+
+async fn unsubscribe(socket: &mut Socket, packet_id: u16, topic: &str) {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    put_utf8(&mut body, topic);
+    socket
+        .send(Message::Binary(packet(0xa2, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(socket).await;
+    assert_eq!(ack[0], 0xb0, "expected UNSUBACK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topic_depth_and_subscription_limits_are_enforced() {
+    use meshcore_mqtt_broker::config::MAX_SUBSCRIPTIONS_PER_SESSION;
+    let broker = start_broker_with_heartbeat(None).await;
+    let depth = |n: usize| vec!["d"; n].join("/");
+    // A filter with exactly the permitted number of levels is accepted.
+    let mut probe = connect(
+        broker.port,
+        "depth-client",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut probe, 1, &depth(32)).await, 0);
+    // A filter exceeding the limit is rejected without closing the connection.
+    assert_eq!(subscribe(&mut probe, 2, &depth(33)).await, 0x80);
+    // A deeply nested malicious filter cannot crash the broker.
+    assert_eq!(subscribe(&mut probe, 3, &depth(2000)).await, 0x80);
+    assert_eq!(subscribe(&mut probe, 4, "meshcore/#").await, 0);
+
+    // Topic depth is enforced on the publish path for both MQTT versions.
+    // Every message below is an otherwise valid retained observer
+    // publication; only the topic depth differs between the two cases.
+    for v5 in [false, true] {
+        let (public_key, token) = observer_identity();
+        let mut observer = if v5 {
+            observer_connect_v5(
+                broker.port,
+                "depth-obs-v5",
+                &format!("v1_{public_key}"),
+                &token,
+            )
+            .await
+        } else {
+            connect(
+                broker.port,
+                "depth-observer",
+                &format!("v1_{public_key}"),
+                &token,
+            )
+            .await
+        };
+        let accepted = format!("meshcore/STO/{public_key}/{}", vec!["x"; 29].join("/"));
+        let rejected = format!("meshcore/STO/{public_key}/{}", vec!["x"; 30].join("/"));
+        assert_eq!(meshcore_mqtt_broker::config::topic_levels(&accepted), 32);
+        assert_eq!(meshcore_mqtt_broker::config::topic_levels(&rejected), 33);
+        let payload = |id: u8| format!(r#"{{"origin_id":"{public_key}","id":{id}}}"#);
+        // Exactly 32 levels: accepted, delivered, and retained.
+        if v5 {
+            publish_v5(&mut observer, &accepted, payload(1).as_bytes(), true).await;
+        } else {
+            qos1_publish(&mut observer, &accepted, payload(1).as_bytes(), true).await;
+        }
+        assert_eq!(
+            decode_publish(&read_packet(&mut probe).await),
+            (accepted.clone(), payload(1).into_bytes())
+        );
+        {
+            use rmqtt::types::TopicFilter;
+            let stored = broker
+                .scx
+                .extends
+                .retain()
+                .await
+                .get(&TopicFilter::from(accepted.clone()))
+                .await
+                .unwrap();
+            assert_eq!(stored.len(), 1, "32-level publish must be retained");
+            assert_eq!(stored[0].1.publish.payload.as_ref(), payload(1).as_bytes());
+        }
+        // Exactly 33 levels: rejected before routing or retention, with the
+        // connection remaining usable afterwards.
+        if v5 {
+            publish_v5(&mut observer, &rejected, payload(2).as_bytes(), true).await;
+        } else {
+            publish_with_retain(&mut observer, &rejected, payload(2).as_bytes(), true).await;
+        }
+        assert_no_packet(&mut probe).await;
+        {
+            use rmqtt::types::TopicFilter;
+            let stored = broker
+                .scx
+                .extends
+                .retain()
+                .await
+                .get(&TopicFilter::from(rejected.clone()))
+                .await
+                .unwrap();
+            assert!(stored.is_empty(), "33-level publish must not be retained");
+        }
+    }
+    drop(probe);
+
+    // Last Will depth is enforced for both MQTT versions. Each observer uses
+    // its own identity so ownership takeover cannot interfere. Both wills
+    // are retained with valid JSON payloads; only the topic depth differs.
+    let mut watcher = connect(
+        broker.port,
+        "will-watcher",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+    // The watcher subscribed after the publish section, so first drain that
+    // section's retained replay (the single stored 32-level topic).
+    let (wtopic, wpayload) = decode_publish(&read_packet(&mut watcher).await);
+    assert!(wtopic.ends_with(&vec!["x"; 29].join("/")));
+    assert!(wpayload.starts_with(b"{\"origin_id\":"));
+    for v5 in [false, true] {
+        let (key, tok) = observer_with_seed(if v5 { 21 } else { 20 });
+        let username = format!("v1_{key}");
+        let will_32 = format!("meshcore/STO/{key}/{}", vec!["w"; 29].join("/"));
+        let will_33 = format!("meshcore/STO/{key}/{}", vec!["w"; 30].join("/"));
+        assert_eq!(meshcore_mqtt_broker::config::topic_levels(&will_32), 32);
+        assert_eq!(meshcore_mqtt_broker::config::topic_levels(&will_33), 33);
+        let will_payload = format!(r#"{{"origin_id":"{key}","will":1}}"#);
+        // Negative control first: a 33-level retained will is neither
+        // routed nor retained.
+        {
+            let will_client = if v5 { "will-deep-v5" } else { "will-deep" };
+            let mut will_conn = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+            let connect_packet = if v5 {
+                mqtt_connect_v5_with_will(
+                    will_client,
+                    &username,
+                    &tok,
+                    &will_33,
+                    will_payload.as_bytes(),
+                    true,
+                )
+            } else {
+                mqtt_connect_with_will(
+                    will_client,
+                    &username,
+                    &tok,
+                    &will_33,
+                    will_payload.as_bytes(),
+                    true,
+                )
+            };
+            will_conn
+                .send(Message::Binary(connect_packet.into()))
+                .await
+                .unwrap();
+            let ack = read_packet(&mut will_conn).await;
+            assert_eq!(ack[0], 0x20, "will connection must be accepted");
+            if v5 {
+                assert_eq!(ack[3], 0x00, "v5 will CONNACK must succeed");
+            }
+            drop(will_conn);
+            // Wait until the disconnect has been processed, then give the
+            // synchronous will handling a bounded window to run.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let gone = broker
+                        .scx
+                        .extends
+                        .shared()
+                        .await
+                        .entry(rmqtt::types::Id::from(0, will_client.to_owned().into()))
+                        .session()
+                        .is_none_or(|s| {
+                            s.connected()
+                                .now_or_never()
+                                .is_some_and(|r| !matches!(r, Ok(true)))
+                        });
+                    if gone {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_no_packet(&mut watcher).await;
+            {
+                use rmqtt::types::TopicFilter;
+                let stored = broker
+                    .scx
+                    .extends
+                    .retain()
+                    .await
+                    .get(&TopicFilter::from(will_33.clone()))
+                    .await
+                    .unwrap();
+                assert!(stored.is_empty(), "33-level will must not be retained");
+            }
+        }
+        // Positive control: an otherwise identical 32-level retained will
+        // is published on disconnect and retained in the store.
+        {
+            let client = if v5 { "will-ok-v5" } else { "will-ok" };
+            let mut will_conn = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+            let connect_packet = if v5 {
+                mqtt_connect_v5_with_will(
+                    client,
+                    &username,
+                    &tok,
+                    &will_32,
+                    will_payload.as_bytes(),
+                    true,
+                )
+            } else {
+                mqtt_connect_with_will(
+                    client,
+                    &username,
+                    &tok,
+                    &will_32,
+                    will_payload.as_bytes(),
+                    true,
+                )
+            };
+            will_conn
+                .send(Message::Binary(connect_packet.into()))
+                .await
+                .unwrap();
+            let ack = read_packet(&mut will_conn).await;
+            assert_eq!(ack[0], 0x20, "will connection must be accepted");
+            drop(will_conn);
+            // The will appearing in the store proves disconnect processing
+            // (including will handling) has completed.
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    use rmqtt::types::TopicFilter;
+                    let stored = broker
+                        .scx
+                        .extends
+                        .retain()
+                        .await
+                        .get(&TopicFilter::from(will_32.clone()))
+                        .await
+                        .unwrap();
+                    if !stored.is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                decode_publish(&read_packet(&mut watcher).await),
+                (will_32.clone(), will_payload.clone().into_bytes())
+            );
+        }
+    }
+
+    // Subscription counts are enforced per unique filter.
+    let mut cap = connect(broker.port, "cap-client", "full", broker.password.as_str()).await;
+    for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
+        assert_eq!(
+            subscribe(&mut cap, 1, &format!("cap/{i}")).await,
+            0,
+            "subscription {i}"
+        );
+    }
+    assert_eq!(subscribe(&mut cap, 2, "cap/overflow").await, 0x80);
+    // Resubscribing to an existing filter updates it without new capacity.
+    assert_eq!(subscribe(&mut cap, 3, "cap/0").await, 0);
+    assert_eq!(subscribe(&mut cap, 4, "cap/overflow").await, 0x80);
+    // Unsubscribing releases capacity.
+    unsubscribe(&mut cap, 5, "cap/0").await;
+    assert_eq!(subscribe(&mut cap, 6, "cap/overflow").await, 0);
+    drop(cap);
+
+    // Persistent-session restoration keeps the count and the bound.
+    let mut persistent = persistent_connect(
+        broker.port,
+        "persist-cap",
+        "full",
+        broker.password.as_str(),
+        false,
+        false,
+        false,
+    )
+    .await;
+    for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
+        assert_eq!(
+            protocol_subscribe(&mut persistent, &format!("restore/{i}"), false, 0).await,
+            0,
+            "restore subscription {i}"
+        );
+    }
+    drop(persistent);
+    let restored = session(&broker, "persist-cap").await;
+    timeout(Duration::from_secs(2), async {
+        while restored.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut resumed = persistent_connect(
+        broker.port,
+        "persist-cap",
+        "full",
+        broker.password.as_str(),
+        false,
+        false,
+        true,
+    )
+    .await;
+    // Restoration is applied asynchronously after CONNACK; wait for it.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let len = session(&broker, "persist-cap")
+                .await
+                .subscriptions()
+                .await
+                .unwrap()
+                .read()
+                .await
+                .len();
+            if len == MAX_SUBSCRIPTIONS_PER_SESSION {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session(&broker, "persist-cap")
+            .await
+            .subscriptions()
+            .await
+            .unwrap()
+            .read()
+            .await
+            .len(),
+        MAX_SUBSCRIPTIONS_PER_SESSION
+    );
+    assert_eq!(
+        protocol_subscribe(&mut resumed, "restore/overflow", false, 0).await,
+        0x80
+    );
+    // The broker remains responsive after every rejected request above.
+    let (public_key, token) = observer_identity();
+    let mut observer = connect(
+        broker.port,
+        "depth-responsive",
+        &format!("v1_{public_key}"),
+        &token,
+    )
+    .await;
+    let live = format!("meshcore/STO/{public_key}/packets");
+    let responsive = format!(r#"{{"origin_id":"{public_key}","id":2}}"#);
+    publish(&mut observer, &live, responsive.as_bytes()).await;
+    assert_eq!(decode_publish(&read_packet(&mut watcher).await).0, live);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_session_restoration_enforces_over_limit_state() {
+    use rmqtt::types::{SubscriptionOptions, TopicFilter};
+    let broker = start_broker_with_heartbeat(None).await;
+    // Start a persistent session with valid subscriptions.
+    let mut first = persistent_connect(
+        broker.port,
+        "restore-over",
+        "full",
+        broker.password.as_str(),
+        false,
+        false,
+        false,
+    )
+    .await;
+    for i in 0..3 {
+        assert_eq!(
+            protocol_subscribe(&mut first, &format!("restore/{i}"), false, 0).await,
+            0
+        );
+    }
+    // Inject over-limit state directly, bypassing admission: a deep filter
+    // (33 levels) plus enough extra valid filters to exceed 128 unique
+    // subscriptions, planted both in the session map and in router relations
+    // to simulate stale previous-generation state.
+    let deep = vec!["z"; 33].join("/");
+    let dest = session(&broker, "restore-over").await;
+    let router = broker.scx.extends.router().await;
+    router
+        .add(&deep, dest.id.clone(), SubscriptionOptions::default())
+        .await
+        .unwrap();
+    dest.subscriptions_extend(vec![(
+        TopicFilter::from(deep.as_str()),
+        SubscriptionOptions::default(),
+    )])
+    .await
+    .unwrap();
+    let mut injected = Vec::with_capacity(129);
+    for i in 3..132 {
+        let filter = format!("restore/{i}");
+        router
+            .add(&filter, dest.id.clone(), SubscriptionOptions::default())
+            .await
+            .unwrap();
+        injected.push((
+            TopicFilter::from(filter.as_str()),
+            SubscriptionOptions::default(),
+        ));
+    }
+    dest.subscriptions_extend(injected).await.unwrap();
+    assert_eq!(
+        dest.subscriptions().await.unwrap().read().await.len(),
+        3 + 1 + 129
+    );
+    // Disconnect without a clean session so the over-limit state is kept
+    // for restoration, then reconnect the same identity.
+    drop(first);
+    timeout(Duration::from_secs(2), async {
+        while session(&broker, "restore-over")
+            .await
+            .connected()
+            .await
+            .unwrap_or(false)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut resumed = persistent_connect(
+        broker.port,
+        "restore-over",
+        "full",
+        broker.password.as_str(),
+        false,
+        false,
+        true,
+    )
+    .await;
+    // Wait until the restored subscription set is visible.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let current = session(&broker, "restore-over").await;
+            let subs = current.subscriptions().await.unwrap();
+            let len = subs.read().await.len();
+            if len == 128 {
+                break;
+            }
+            // Restoration must converge at exactly the listener bound, never
+            // above it; fail fast on any other stable outcome.
+            assert!(
+                len < 128,
+                "restored {len} subscriptions, expected convergence at 128"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // The deep filter is gone from both the session map and router
+    // relations, and the total never exceeds the limit.
+    let current = session(&broker, "restore-over").await;
+    let filters = current
+        .subscriptions()
+        .await
+        .unwrap()
+        .to_topic_filters()
+        .await;
+    assert_eq!(filters.len(), 128);
+    assert!(!filters.iter().any(|f: &rmqtt::types::TopicFilter| {
+        <rmqtt::types::TopicFilter as AsRef<str>>::as_ref(f) == deep.as_str()
+    }));
+    let relations = broker
+        .scx
+        .extends
+        .router()
+        .await
+        .query_subscriptions(&rmqtt::types::SubsSearchParams {
+            _limit: usize::MAX,
+            clientid: Some("restore-over".into()),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        relations.len(),
+        128,
+        "router relations must match restored subs"
+    );
+    assert!(!relations.iter().any(|r| topic_filter_str(&r.topic) == deep));
+    // The final delivery gate stays active: the deep filter is still denied
+    // at admission, while a held filter keeps working.
+    assert_eq!(
+        protocol_subscribe(&mut resumed, &deep, false, 0).await,
+        0x80
+    );
+    assert_eq!(
+        protocol_subscribe(&mut resumed, "restore/0", false, 0).await,
+        0
+    );
+    drop(resumed);
+}
+
+fn topic_filter_str(filter: &rmqtt::types::TopicFilter) -> &str {
+    <rmqtt::types::TopicFilter as AsRef<str>>::as_ref(filter)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthorized_retained_never_reaches_the_delivery_queue() {
+    // The delivery queue holds only two messages while three dozen
+    // unauthorized retained publications match the subscriber's `#`
+    // filter: without pre-enqueue authorization the authorized replays
+    // would be displaced before the final gate ever sees them.
+    let broker = start_small_queue_broker().await;
+    let (a, t) = observer_identity();
+    let mut obs = connect(broker.port, "queue-obs", &format!("v1_{a}"), &t).await;
+    let mut regional = connect(
+        broker.port,
+        "queue-regional",
+        "regional",
+        broker.password.as_str(),
+    )
+    .await;
+    // Thirty retained serial commands under distinct low keys: every one
+    // matches `#` in storage order but none is receivable by the regional
+    // policy, which has no literal `serial` grant.
+    for i in 0..30u8 {
+        let key = format!("{:02X}{}", i, "0".repeat(62));
+        publish_with_retain(
+            &mut regional,
+            &format!("meshcore/STO/{key}/serial/commands"),
+            format!("cmd{i}").as_bytes(),
+            true,
+        )
+        .await;
+    }
+    // Five retained publications from a geographically unauthorized IATA.
+    // Ingress validation would reject these from any live publisher, so
+    // they are placed directly into retained storage to prove the
+    // recipient gate (not just ingress) excludes them from replay.
+    {
+        use rmqtt::codec::types::QoS;
+        use rmqtt::types::{CodecPublish, From, Retain, TopicName};
+        let injector = rmqtt::types::Id::from(0, "queue-injector".into());
+        for i in 0..5u8 {
+            let topic = format!("meshcore/ABC/{a}/packets{i}");
+            broker
+                .scx
+                .extends
+                .retain()
+                .await
+                .set(
+                    &TopicName::from(topic.clone()),
+                    Retain {
+                        msg_id: None,
+                        from: From::from_custom(injector.clone()),
+                        publish: CodecPublish {
+                            dup: false,
+                            retain: true,
+                            qos: QoS::AtMostOnce,
+                            topic: TopicName::from(topic.clone()),
+                            packet_id: None,
+                            payload: format!(r#"{{"origin_id":"{a}","n":{i}}}"#).into(),
+                            properties: None,
+                        }
+                        .into(),
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let own_command = format!("meshcore/STO/{a}/serial/commands");
+    publish_with_retain(&mut regional, &own_command, b"cmd-own", true).await;
+    let packets = format!("meshcore/STO/{a}/packets");
+    let packets_payload = format!(r#"{{"origin_id":"{a}","rssi":-40,"id":7}}"#);
+    publish_with_retain(&mut obs, &packets, packets_payload.as_bytes(), true).await;
+    let public = format!("meshcore/STO/{a}/vendor/zzz");
+    let public_payload = format!(r#"{{"origin_id":"{a}","id":8}}"#);
+    publish_with_retain(&mut obs, &public, public_payload.as_bytes(), true).await;
+
+    // Stall regional's delivery worker by exhausting its QoS1 inflight
+    // credit with live (non-retained) priming publications. The worker
+    // cannot drain while credit is exhausted, so every replayed message
+    // that passes the pre-enqueue gate stays observable in the delivery
+    // queue instead of racing the test assertions.
+    assert_eq!(
+        protocol_subscribe(
+            &mut regional,
+            &format!("meshcore/STO/{a}/priming"),
+            false,
+            1
+        )
+        .await,
+        1
+    );
+    let priming = format!("meshcore/STO/{a}/priming");
+    let mut primed_ids = Vec::new();
+    for n in 0..600u16 {
+        {
+            let dest = session(&broker, "queue-regional").await;
+            if !dest.out_inflight().read().await.has_credit() {
+                break;
+            }
+        }
+        qos1_publish(
+            &mut obs,
+            &priming,
+            format!(r#"{{"origin_id":"{a}","n":{n}}}"#).as_bytes(),
+            false,
+        )
+        .await;
+        primed_ids.push(wire_packet_id(&read_packet(&mut regional).await));
+    }
+    {
+        let dest = session(&broker, "queue-regional").await;
+        assert!(
+            !dest.out_inflight().read().await.has_credit(),
+            "priming must exhaust delivery credit"
+        );
+    }
+    // The regional subscriber receives only its authorized retained topics,
+    // with its own recipient-specific projection applied.
+    assert_eq!(subscribe(&mut regional, 1, "#").await, 0);
+    // The replay runs fire-and-forget; wait until both authorized
+    // publications sit in the stalled delivery queue. Unauthorized topics
+    // are skipped before enqueueing and can never occupy queue capacity.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if session(&broker, "queue-regional")
+                .await
+                .deliver_queue()
+                .len()
+                == 2
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("authorized replay never reached the delivery queue");
+    // Release credit so the worker drains exactly the two authorized
+    // publications stalled above.
+    for id in primed_ids {
+        puback(&mut regional, id).await;
+    }
+    let mut received = HashSet::new();
+    for _ in 0..2 {
+        let (topic, payload) = decode_publish(&read_packet(&mut regional).await);
+        received.insert(topic.clone());
+        if topic == packets {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&payload).unwrap(),
+                serde_json::json!({"origin_id": a, "id": 7})
+            );
+        } else {
+            assert_eq!(
+                (topic, payload),
+                (public.clone(), public_payload.clone().into_bytes())
+            );
+        }
+    }
+    assert_eq!(received, HashSet::from([packets.clone(), public.clone()]));
+    assert_no_packet(&mut regional).await;
+
+    // The observer still gets its own retained command replay.
+    assert_eq!(subscribe(&mut obs, 2, &own_command).await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut obs).await),
+        (own_command.clone(), b"cmd-own".to_vec())
+    );
+
+    // The early filter removed nothing from storage: read the retained store
+    // directly (a wire replay through the tiny test queue would be
+    // timing-dependent, while this asserts the exact stored set).
+    {
+        use rmqtt::types::TopicFilter;
+        let stored = broker
+            .scx
+            .extends
+            .retain()
+            .await
+            .get(&TopicFilter::from("#"))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 38);
+        let mut topics = HashSet::new();
+        let mut stored_payload = Vec::new();
+        let mut geo_payloads = Vec::new();
+        for (topic, retain) in &stored {
+            let name: &str = topic.as_ref();
+            topics.insert(name.to_owned());
+            if *name == packets {
+                stored_payload.push(retain.publish.payload.to_vec());
+            }
+            if name.starts_with("meshcore/ABC/") {
+                geo_payloads.push(retain.publish.payload.to_vec());
+            }
+        }
+        assert!(topics.contains(&own_command));
+        assert!(topics.contains(&packets));
+        assert!(topics.contains(&public));
+        // The original full payload is intact: redaction never touched it.
+        assert_eq!(stored_payload.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stored_payload[0]).unwrap()["rssi"],
+            -40
+        );
+        // The geographically unauthorized publications are stored intact
+        // (five of them) even though no recipient may receive them.
+        assert_eq!(geo_payloads.len(), 5);
+        for (i, payload) in geo_payloads.iter().enumerate() {
+            assert_eq!(
+                serde_json::from_slice::<Value>(payload).unwrap(),
+                serde_json::json!({"origin_id": a, "n": i})
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriber_command_case_wire_denies_mixed_case() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (a, t) = observer_identity();
+    let (b, u) = observer_with_seed(11);
+    let mut obs_a = connect(broker.port, "case-obs-a", &format!("v1_{a}"), &t).await;
+    let mut obs_b = connect(broker.port, "case-obs-b", &format!("v1_{b}"), &u).await;
+    assert_eq!(
+        subscribe(&mut obs_a, 1, &format!("meshcore/STO/{a}/serial/commands")).await,
+        0
+    );
+    assert_eq!(
+        subscribe(&mut obs_b, 1, &format!("meshcore/GOT/{b}/serial/commands")).await,
+        0
+    );
+    let mut admin = connect(broker.port, "case-admin", "admin", broker.password.as_str()).await;
+    let mut regional = connect(
+        broker.port,
+        "case-regional",
+        "regional",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut full = connect(broker.port, "case-full", "full", broker.password.as_str()).await;
+    // Mixed-case command subtopics are denied even for policy 1: the grant
+    // is the canonical lowercase filter and ACL matching is case-sensitive.
+    for topic in [
+        format!("meshcore/STO/{a}/SERIAL/COMMANDS"),
+        format!("meshcore/STO/{a}/Serial/Commands"),
+    ] {
+        publish(&mut admin, &topic, b"upper").await;
+        publish(&mut regional, &topic, b"upper").await;
+    }
+    // Read-only policies cannot publish commands at all.
+    publish(
+        &mut full,
+        &format!("meshcore/STO/{a}/serial/commands"),
+        b"reader",
+    )
+    .await;
+    // A regional policy cannot command outside its authorized IATA.
+    publish(
+        &mut regional,
+        &format!("meshcore/GOT/{b}/serial/commands"),
+        b"remote",
+    )
+    .await;
+    assert_no_packet(&mut obs_a).await;
+    assert_no_packet(&mut obs_b).await;
+    // The canonical command still works, proving the connection is usable.
+    publish(
+        &mut admin,
+        &format!("meshcore/STO/{a}/serial/commands"),
+        b"canonical",
+    )
+    .await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut obs_a).await),
+        (
+            format!("meshcore/STO/{a}/serial/commands"),
+            b"canonical".to_vec()
+        )
+    );
+    assert_no_packet(&mut obs_b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_authentication_cannot_remove_valid_session() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (public_key, token) = observer_identity();
+    let mut victim = connect(broker.port, "victim", "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut victim, 1, "meshcore/#").await, 0);
+    // Same client ID, wrong password: CONNACK 5 and the socket closes.
+    let mut attacker = websocket(broker.port).await;
+    attacker
+        .send(Message::Binary(
+            mqtt_connect("victim", "full", &wrong_password(&broker)).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut attacker).await,
+        vec![0x20, 0x02, 0x00, 0x05]
+    );
+    // A failed MQTT 5 handshake for the same client ID is equally isolated:
+    // CONNACK Not Authorized (0x87) without touching the live session.
+    let mut attacker_v5 = websocket(broker.port).await;
+    let mut v5_body = b"\0\x04MQTT".to_vec();
+    v5_body.extend([5, 0xc2, 0, 30]);
+    v5_body.extend([5, 0x11, 0, 0, 0, 60]);
+    let v5_wrong = wrong_password(&broker);
+    for part in ["victim", "full", v5_wrong.as_str()] {
+        put_utf8(&mut v5_body, part);
+    }
+    attacker_v5
+        .send(Message::Binary(packet(0x10, v5_body).into()))
+        .await
+        .unwrap();
+    let v5_ack = read_packet(&mut attacker_v5).await;
+    assert_eq!(v5_ack[0], 0x20);
+    assert_eq!(v5_ack[3], 0x87);
+    // The valid session survives the failed takeover with state intact.
+    let mut observer = connect(
+        broker.port,
+        "survivor-obs",
+        &format!("v1_{public_key}"),
+        &token,
+    )
+    .await;
+    let topic = format!("meshcore/STO/{public_key}/packets");
+    let payload = format!(r#"{{"origin_id":"{public_key}","id":3}}"#);
+    publish(&mut observer, &topic, payload.as_bytes()).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut victim).await),
+        (topic, payload.into_bytes())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_failed_handshakes_do_not_exhaust_connection_limit() {
+    let broker = start_broker_with_heartbeat(None).await;
+    // `device` allows two simultaneous connections by default.
+    let first = connect(broker.port, "limit-a", "device", broker.password.as_str()).await;
+    let mut second = connect(broker.port, "limit-b", "device", broker.password.as_str()).await;
+    // Failed password attempts never consume reservations.
+    for attempt in 0..3 {
+        let mut bad = websocket(broker.port).await;
+        bad.send(Message::Binary(
+            mqtt_connect(
+                &format!("limit-bad-{attempt}"),
+                "device",
+                &wrong_password(&broker),
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_packet(&mut bad).await, vec![0x20, 0x02, 0x00, 0x05]);
+    }
+    // At capacity: a third valid connection is still refused.
+    let mut overflow = websocket(broker.port).await;
+    overflow
+        .send(Message::Binary(
+            mqtt_connect("limit-c", "device", broker.password.as_str()).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut overflow).await,
+        vec![0x20, 0x02, 0x00, 0x05]
+    );
+    // Releasing one generation frees exactly one slot.
+    drop(first);
+    let mut replacement = connect(broker.port, "limit-c", "device", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut replacement, 1, "meshcore/#").await, 0);
+    assert_no_packet(&mut second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_failure_after_authentication_releases_reservation() {
+    use rmqtt::types::Id;
+    // `solo` allows exactly one simultaneous connection.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        for _ in 0..3 {
+            // Hold the shared client-ID entry lock so the handshake fails
+            // *after* successful authentication: the lock attempt happens
+            // after ClientAuthenticate in both the v3 and v5 paths. The
+            // attempt is retried until any previous disconnect has been
+            // processed server-side; a limit refusal meanwhile only proves
+            // the slot is still draining and consumes no reservation.
+            let failed_ack = timeout(Duration::from_secs(5), async {
+                loop {
+                    let _guard = broker
+                        .scx
+                        .extends
+                        .shared()
+                        .await
+                        .entry(Id::from(0, "hs-solo".into()))
+                        .try_lock()
+                        .await
+                        .expect("test entry lock");
+                    let ack = if v5 {
+                        let mut bad = websocket_path(broker.port, "/mqtt").await;
+                        bad.send(Message::Binary(
+                            raw_connect_v5("hs-solo", "solo", broker.password.as_str()).into(),
+                        ))
+                        .await
+                        .unwrap();
+                        read_packet(&mut bad).await
+                    } else {
+                        let mut bad = websocket(broker.port).await;
+                        bad.send(Message::Binary(
+                            mqtt_connect("hs-solo", "solo", broker.password.as_str()).into(),
+                        ))
+                        .await
+                        .unwrap();
+                        read_packet(&mut bad).await
+                    };
+                    // ServiceUnavailable proves authentication succeeded: an
+                    // authentication failure would be 0x05 (v3) or 0x87 (v5).
+                    // The failed handshake therefore consumed the single
+                    // reservation before failing.
+                    let expected = if v5 { 0x88 } else { 0x03 };
+                    if ack.len() > 3 && ack[0] == 0x20 && ack[3] == expected {
+                        break ack;
+                    }
+                    assert_eq!(ack[0], 0x20);
+                    assert_eq!(
+                        ack[3],
+                        if v5 { 0x87 } else { 0x05 },
+                        "unexpected CONNACK while waiting for slot drain"
+                    );
+                    drop(_guard);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("handshake never failed post-auth");
+            assert_eq!(failed_ack[0], 0x20);
+            // The guard is dropped here, so the real HandshakeFailed hook
+            // has already released the reservation (cleanup runs before the
+            // CONNACK above is sent): connecting with valid credentials
+            // succeeds again.
+            let ok = if v5 {
+                persistent_connect(
+                    broker.port,
+                    "hs-solo",
+                    "solo",
+                    broker.password.as_str(),
+                    true,
+                    true,
+                    false,
+                )
+                .await
+            } else {
+                connect(broker.port, "hs-solo", "solo", broker.password.as_str()).await
+            };
+            drop(ok);
+        }
+        // The limit itself still works after the churn.
+        let held = timeout(Duration::from_secs(5), async {
+            loop {
+                let mut candidate = if v5 {
+                    websocket_path(broker.port, "/mqtt").await
+                } else {
+                    websocket(broker.port).await
+                };
+                let connect_packet = if v5 {
+                    raw_connect_v5("hs-solo", "solo", broker.password.as_str())
+                } else {
+                    mqtt_connect("hs-solo", "solo", broker.password.as_str())
+                };
+                candidate
+                    .send(Message::Binary(connect_packet.into()))
+                    .await
+                    .unwrap();
+                let ack = read_packet(&mut candidate).await;
+                if ack.len() > 3 && ack[0] == 0x20 && ack[3] == 0x00 {
+                    break candidate;
+                }
+                assert_eq!(ack[0], 0x20);
+                assert_eq!(
+                    ack[3],
+                    if v5 { 0x87 } else { 0x05 },
+                    "unexpected CONNACK while waiting for slot drain"
+                );
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("slot never drained");
+        if v5 {
+            let mut extra = websocket_path(broker.port, "/mqtt").await;
+            extra
+                .send(Message::Binary(
+                    raw_connect_v5("hs-extra", "solo", broker.password.as_str()).into(),
+                ))
+                .await
+                .unwrap();
+            let ack = read_packet(&mut extra).await;
+            assert_eq!(ack[3], 0x87, "limit must still be enforced");
+        } else {
+            let mut extra = websocket(broker.port).await;
+            extra
+                .send(Message::Binary(
+                    mqtt_connect("hs-extra", "solo", broker.password.as_str()).into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(read_packet(&mut extra).await, vec![0x20, 0x02, 0x00, 0x05]);
+        }
+        drop(held);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_observer_handshake_restores_surviving_owner() {
+    use rmqtt::types::Id;
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        // A connects and owns the key.
+        let mut owner = if v5 {
+            observer_connect_v5(broker.port, "ownerc", &username, &token).await
+        } else {
+            connect(broker.port, "ownerc", &username, &token).await
+        };
+        let mut watcher = connect(
+            broker.port,
+            "owner-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let payload = |id: u8| format!(r#"{{"origin_id":"{public_key}","id":{id}}}"#);
+        if v5 {
+            publish_v5(&mut owner, &topic, payload(1).as_bytes(), false).await;
+        } else {
+            publish(&mut owner, &topic, payload(1).as_bytes()).await;
+        }
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), payload(1).into_bytes())
+        );
+        // B attempts the same client ID and key with a valid JWT but the
+        // handshake is forced to fail afterwards by holding the entry lock.
+        // Credential verification assigns nothing, so the failed handshake
+        // must leave A (still connected; the same client ID was never
+        // kicked) owning the key.
+        let _guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(Id::from(0, "ownerc".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        if v5 {
+            let mut failed = websocket_path(broker.port, "/mqtt").await;
+            failed
+                .send(Message::Binary(
+                    raw_connect_v5("ownerc", &username, &token).into(),
+                ))
+                .await
+                .unwrap();
+            let ack = read_packet(&mut failed).await;
+            assert_eq!(ack[0], 0x20);
+            assert_eq!(ack[3], 0x88, "v5 takeover must fail post-auth");
+        } else {
+            let mut failed = websocket(broker.port).await;
+            failed
+                .send(Message::Binary(
+                    mqtt_connect("ownerc", &username, &token).into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(read_packet(&mut failed).await, vec![0x20, 0x02, 0x00, 0x03]);
+        }
+        // A is still connected (same client ID was never kicked) and owns
+        // the key again: its publications are delivered, proving no ghost
+        // owner was left behind and the survivor was not stranded.
+        if v5 {
+            publish_v5(&mut owner, &topic, payload(2).as_bytes(), false).await;
+        } else {
+            publish(&mut owner, &topic, payload(2).as_bytes()).await;
+        }
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), payload(2).into_bytes())
+        );
+        drop(_guard);
+        // An ordinary successful reconnect still takes over ownership: the
+        // previous generation is kicked and the new one publishes.
+        let mut replacement = if v5 {
+            observer_connect_v5(broker.port, "ownerc", &username, &token).await
+        } else {
+            connect(broker.port, "ownerc", &username, &token).await
+        };
+        if v5 {
+            publish_v5(&mut replacement, &topic, payload(3).as_bytes(), false).await;
+        } else {
+            publish(&mut replacement, &topic, payload(3).as_bytes()).await;
+        }
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), payload(3).into_bytes())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_close_of_old_generation_cannot_kill_replacement() {
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        // A connects and triggers a delayed close by subscribing to a
+        // reserved topic (100ms flush delay in the notifier).
+        let mut old = if v5 {
+            observer_connect_v5(broker.port, "oldgen", &username, &token).await
+        } else {
+            connect(broker.port, "oldgen", &username, &token).await
+        };
+        let denied = if v5 {
+            protocol_subscribe(
+                &mut old,
+                &format!("meshcore/STO/{public_key}/status"),
+                true,
+                0,
+            )
+            .await
+        } else {
+            subscribe(&mut old, 1, &format!("meshcore/STO/{public_key}/status")).await
+        };
+        assert_eq!(
+            denied,
+            if v5 { 0x87 } else { 0x80 },
+            "reserved subscribe must be denied"
+        );
+        // B takes over the same client ID before the delayed close fires.
+        // The takeover kick is intended; the delayed cleanup of the old
+        // generation afterwards must be a generation-pinned no-op.
+        let mut replacement = if v5 {
+            observer_connect_v5(broker.port, "oldgen", &username, &token).await
+        } else {
+            connect(broker.port, "oldgen", &username, &token).await
+        };
+        // The old generation is gone via takeover, not via the delayed close.
+        let closed = timeout(Duration::from_secs(2), old.next())
+            .await
+            .expect("old session was not closed after takeover");
+        assert!(
+            closed.is_none()
+                || closed.is_some_and(|message| message.is_err() || message.unwrap().is_close())
+        );
+        // Wait out the delayed close, then prove the replacement is still
+        // connected, still owns the key, and still publishes.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut watcher = connect(
+            broker.port,
+            "oldgen-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let payload = format!(r#"{{"origin_id":"{public_key}","id":4}}"#);
+        if v5 {
+            publish_v5(&mut replacement, &topic, payload.as_bytes(), false).await;
+        } else {
+            publish(&mut replacement, &topic, payload.as_bytes()).await;
+        }
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic, payload.into_bytes())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_takeover_churn_keeps_single_owner() {
+    // Repeated same-key takeovers must never strand ownership: every
+    // generation publishes successfully immediately after taking over,
+    // proving no ghost owner blocks its successor.
+    let broker = start_broker_with_heartbeat(None).await;
+    let (public_key, token) = observer_identity();
+    let username = format!("v1_{public_key}");
+    let mut watcher = connect(
+        broker.port,
+        "churn-watcher",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+    let topic = format!("meshcore/STO/{public_key}/packets");
+    for generation in 0..5u8 {
+        let mut owner = connect(broker.port, "churn-obs", &username, &token).await;
+        let payload = format!(r#"{{"origin_id":"{public_key}","id":{generation}}}"#);
+        publish(&mut owner, &topic, payload.as_bytes()).await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), payload.into_bytes()),
+            "generation {generation} must own the key immediately"
+        );
+    }
+    // The final generation still owns the key after all the churn.
+    let mut owner = connect(broker.port, "churn-obs", &username, &token).await;
+    let payload = format!(r#"{{"origin_id":"{public_key}","id":9}}"#);
+    publish(&mut owner, &topic, payload.as_bytes()).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut watcher).await),
+        (topic, payload.into_bytes())
+    );
+}
+
+/// Non-panicking session lookup: `None` once the generation is gone.
+async fn session_opt(broker: &Broker, client: &str) -> Option<rmqtt::session::Session> {
+    broker
+        .scx
+        .extends
+        .shared()
+        .await
+        .entry(rmqtt::types::Id::from(0, client.to_owned().into()))
+        .session()
+}
+
+/// Wait until a generation is gone or, for persistent (v5) sessions,
+/// retained offline: either way the generation can no longer publish.
+async fn wait_session_ended(broker: &Broker, client: &str) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match session_opt(broker, client).await {
+                Some(session) if session.connected().await.unwrap_or(false) => {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
+    })
+    .await
+    .expect("session never ended");
+}
+
+/// A raw observer handshake attempt that is expected to be refused: sends
+/// CONNECT and returns the socket with the unread-refused CONNACK bytes.
+async fn refused_observer_attempt(
+    port: u16,
+    v5: bool,
+    client: &str,
+    username: &str,
+    token: &str,
+) -> (Socket, Vec<u8>) {
+    let mut socket = websocket_path(port, if v5 { "/mqtt" } else { "/" }).await;
+    let packet = if v5 {
+        raw_connect_v5(client, username, token)
+    } else {
+        mqtt_connect(client, username, token)
+    };
+    socket.send(Message::Binary(packet.into())).await.unwrap();
+    let ack = read_packet(&mut socket).await;
+    (socket, ack)
+}
+
+fn assert_post_auth_refusal(ack: &[u8], v5: bool, context: &str) {
+    assert_eq!(ack[0], 0x20, "{context}: expected CONNACK, got {ack:02X?}");
+    // The entry lock fails after credential verification: ServiceUnavailable
+    // (v3 0x03 / v5 0x88). An authentication failure would be 0x05 / 0x87.
+    assert_eq!(
+        ack[3],
+        if v5 { 0x88 } else { 0x03 },
+        "{context}: must fail after auth, got {ack:02X?}"
+    );
+}
+
+async fn assert_socket_closed(socket: &mut Socket, context: &str) {
+    let closed = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .expect("{context}: no close after refused handshake");
+    assert!(
+        closed.is_none()
+            || closed.is_some_and(|message| message.is_err() || message.unwrap().is_close()),
+        "{context}: expected connection close"
+    );
+}
+
+/// Test-only gate parked in the `PostAuthenticate` hook: it blocks one
+/// targeted handshake after credential verification but before any session
+/// state changes, enforcing exact interleavings without sleeps.
+/// Non-targeted handshakes pass through.
+#[derive(Clone)]
+struct HandshakeGate {
+    client_id: String,
+    username: String,
+    entered: Arc<tokio::sync::Barrier>,
+    release: Arc<tokio::sync::Barrier>,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl rmqtt::hook::Handler for HandshakeGate {
+    async fn hook(
+        &self,
+        param: &rmqtt::hook::Parameter,
+        acc: Option<rmqtt::hook::HookResult>,
+    ) -> rmqtt::hook::ReturnType {
+        if let rmqtt::hook::Parameter::PostAuthenticate(info) = param
+            && self.armed.load(Ordering::SeqCst)
+            && info.id().client_id.as_bytes() == self.client_id.as_bytes()
+            && info.id().username_ref() == self.username
+        {
+            timeout(Duration::from_secs(5), self.entered.wait())
+                .await
+                .expect("gated handshake never reached post-auth");
+            // The second barrier parks the handshake until the test has
+            // performed the racy step and is ready for the outcome.
+            let _ = timeout(Duration::from_secs(5), self.release.wait()).await;
+        }
+        (true, acc)
+    }
+}
+
+impl HandshakeGate {
+    fn post_auth(client_id: &str, username: &str) -> Self {
+        Self {
+            client_id: client_id.into(),
+            username: username.into(),
+            entered: Arc::new(tokio::sync::Barrier::new(2)),
+            release: Arc::new(tokio::sync::Barrier::new(2)),
+            armed: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+
+    async fn install(&self, broker: &Broker) -> Box<dyn rmqtt::hook::Register> {
+        let register = broker.scx.extends.hook_mgr().register();
+        register
+            .add_priority(
+                rmqtt::hook::Type::PostAuthenticate,
+                u32::MAX,
+                Box::new(self.clone()),
+            )
+            .await;
+        register.start().await;
+        register
+    }
+}
+
+// The pending-handshake tests gate on the post-authentication hook.
+type PostAuthGate = HandshakeGate;
+
+async fn connect_observer(
+    port: u16,
+    v5: bool,
+    client: &str,
+    username: &str,
+    token: &str,
+) -> Socket {
+    if v5 {
+        observer_connect_v5(port, client, username, token).await
+    } else {
+        connect(port, client, username, token).await
+    }
+}
+
+fn observer_payload(public_key: &str, n: u8) -> String {
+    format!(r#"{{"origin_id":"{public_key}","SNR":{n}}}"#)
+}
+
+async fn publish_observer(socket: &mut Socket, v5: bool, topic: &str, payload: &[u8]) {
+    if v5 {
+        publish_v5(socket, topic, payload, false).await;
+    } else {
+        publish(socket, topic, payload).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_observer_handshake_never_invalidates_the_survivor() {
+    // Exact interleaving enforced by a PostAuthenticate gate (no sleeps):
+    // 1. A is established with a valid JWT. 2. A publishes. 3. B (same
+    // public key AND same client ID, valid JWT) verifies credentials and
+    // parks before any session state changes. 4. While B is parked, A
+    // publishes again. 5. B is forced to fail at the entry lock. 6. A must
+    // still be connected, still own the key, and publish again; B must
+    // never have become an established owner.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "pending-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut survivor = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        let error_topic = format!("meshcore/STO/{public_key}/error");
+        assert_eq!(
+            protocol_subscribe(&mut survivor, &error_topic, v5, 0).await,
+            0,
+            "survivor subscribes to its error topic"
+        );
+        publish_observer(
+            &mut survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        // Park B after successful authentication, before session changes.
+        let gate = PostAuthGate::post_auth("shared", &username);
+        let _registration = gate.install(&broker).await;
+        let mut pending = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+        let connect_packet = if v5 {
+            raw_connect_v5("shared", &username, &token)
+        } else {
+            mqtt_connect("shared", &username, &token)
+        };
+        pending
+            .send(Message::Binary(connect_packet.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .expect("B never reached post-auth");
+        // The survivor publishes while B is parked post-auth: this must be
+        // accepted (pending authentication alone invalidates nothing) and
+        // must trigger no denial on the survivor.
+        publish_observer(
+            &mut survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: survivor publish during pending takeover must be accepted"
+        );
+        assert_no_packet(&mut survivor).await;
+        // Force B's handshake to fail at the entry lock.
+        let guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "shared".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("B never released");
+        let ack = read_packet(&mut pending).await;
+        assert_post_auth_refusal(&ack, v5, "pending observer");
+        assert_socket_closed(&mut pending, "pending observer").await;
+        drop(guard);
+        // The survivor is still connected, still owns the key, and the
+        // failed handshake left no ghost owner behind.
+        publish_observer(
+            &mut survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 3).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+            "v5={v5}: survivor must own the key after the failed takeover"
+        );
+        assert!(session_opt(&broker, "shared").await.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_restoration_cannot_overwrite_a_newer_successful_owner() {
+    // B verifies credentials for a key owned by an established generation
+    // and then fails at the entry lock. The failure cleanup must neither
+    // clear nor overwrite the newer owner's registration, whichever order
+    // the failure and the takeover happen in.
+    for v5 in [false, true] {
+        for newer_first in [false, true] {
+            let broker = start_broker_with_heartbeat(None).await;
+            let (public_key, token) = observer_identity();
+            let username = format!("v1_{public_key}");
+            let topic = format!("meshcore/STO/{public_key}/packets");
+            let mut watcher = connect(
+                broker.port,
+                "restore-watcher",
+                "full",
+                broker.password.as_str(),
+            )
+            .await;
+            assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+            let mut first = connect_observer(broker.port, v5, "first", &username, &token).await;
+            publish_observer(
+                &mut first,
+                v5,
+                &topic,
+                observer_payload(&public_key, 1).as_bytes(),
+            )
+            .await;
+            assert_eq!(
+                decode_publish(&read_packet(&mut watcher).await),
+                (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+            );
+            if newer_first {
+                // The newer generation takes over before B attempts.
+                let mut newer =
+                    connect_observer(broker.port, v5, "second", &username, &token).await;
+                publish_observer(
+                    &mut newer,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 2).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 2).into_bytes())
+                );
+                // B verifies credentials after the takeover, then fails.
+                let guard = broker
+                    .scx
+                    .extends
+                    .shared()
+                    .await
+                    .entry(rmqtt::types::Id::from(0, "intruder".into()))
+                    .try_lock()
+                    .await
+                    .expect("test entry lock");
+                let (mut intruder, ack) =
+                    refused_observer_attempt(broker.port, v5, "intruder", &username, &token).await;
+                assert_post_auth_refusal(&ack, v5, "intruder after takeover");
+                assert_socket_closed(&mut intruder, "intruder after takeover").await;
+                drop(guard);
+                // The newer owner is untouched by the failed attempt.
+                publish_observer(
+                    &mut newer,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 3).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+                    "v5={v5} newer_first: newer owner must survive the failed attempt"
+                );
+                assert!(session_opt(&broker, "second").await.is_some());
+                assert!(session_opt(&broker, "intruder").await.is_none());
+            } else {
+                // B fails first, then the newer generation takes over.
+                let guard = broker
+                    .scx
+                    .extends
+                    .shared()
+                    .await
+                    .entry(rmqtt::types::Id::from(0, "intruder".into()))
+                    .try_lock()
+                    .await
+                    .expect("test entry lock");
+                let (mut intruder, ack) =
+                    refused_observer_attempt(broker.port, v5, "intruder", &username, &token).await;
+                assert_post_auth_refusal(&ack, v5, "intruder before takeover");
+                assert_socket_closed(&mut intruder, "intruder before takeover").await;
+                drop(guard);
+                // The first owner is untouched by the failed attempt.
+                publish_observer(
+                    &mut first,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 2).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 2).into_bytes())
+                );
+                // Takeover afterwards works exactly once.
+                let mut newer =
+                    connect_observer(broker.port, v5, "second", &username, &token).await;
+                publish_observer(
+                    &mut newer,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 3).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+                    "v5={v5} newer_first=false: takeover after failure must own the key"
+                );
+                assert!(session_opt(&broker, "second").await.is_some());
+                assert!(session_opt(&broker, "intruder").await.is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_disconnect_during_failed_handshake_leaves_no_ghost_owner() {
+    // The old generation disconnects while a same-client-ID replacement is
+    // parked post-auth, then the replacement is forced to fail. No
+    // disconnected generation may be restored as the active owner, and the
+    // next generation must take over cleanly.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "ghost-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut old = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        publish_observer(
+            &mut old,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        // Park the replacement after credential verification.
+        let gate = PostAuthGate::post_auth("shared", &username);
+        let _registration = gate.install(&broker).await;
+        let mut pending = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+        let connect_packet = if v5 {
+            raw_connect_v5("shared", &username, &token)
+        } else {
+            mqtt_connect("shared", &username, &token)
+        };
+        pending
+            .send(Message::Binary(connect_packet.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .expect("replacement never reached post-auth");
+        // The old generation disconnects while the replacement is pending.
+        // (v5 handshakes carry a session-expiry interval, so the old
+        // generation may linger as an offline session: that is exactly the
+        // disconnected peer the failed-handshake restore must skip.)
+        drop(old);
+        wait_session_ended(&broker, "shared").await;
+        // Force the pending replacement to fail at the entry lock.
+        let guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "shared".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("replacement never released");
+        let ack = read_packet(&mut pending).await;
+        assert_post_auth_refusal(&ack, v5, "pending replacement");
+        assert_socket_closed(&mut pending, "pending replacement").await;
+        drop(guard);
+        // Disarm the gate so the next generation handshakes normally.
+        gate.disarm();
+        // No ghost owner persists: the next generation takes over the key
+        // cleanly and publishes immediately.
+        let mut next = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        publish_observer(
+            &mut next,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: next generation must own the key with no ghost owner"
+        );
+        assert!(session_opt(&broker, "shared").await.is_some());
+    }
+}
+
+/// Abortively destroy a client socket: the kernel sends RST, so the next
+/// server-side write fails deterministically (a graceful FIN would let one
+/// small write succeed first).
+async fn abort_socket(socket: Socket) {
+    match socket.into_inner() {
+        MaybeTlsStream::Plain(tcp) => {
+            let std_tcp = tcp.into_std().expect("plain test socket");
+            socket2::SockRef::from(&std_tcp)
+                .set_linger(Some(Duration::ZERO))
+                .expect("abortive linger");
+            // Dropped here: RST goes out immediately.
+        }
+        _ => panic!("expected a plain TCP test socket"),
+    }
+}
+/// Poll a socket once without blocking: true when the peer has closed it.
+async fn poll_closed(socket: &mut Socket) -> bool {
+    match timeout(Duration::from_millis(50), socket.next()).await {
+        Ok(None) => true,
+        Ok(Some(Err(_))) => true,
+        Ok(Some(Ok(message))) => message.is_close(),
+        Err(_) => false,
+    }
+}
+
+/// Wait until at least `count` of the sockets are closed.
+async fn wait_until_closed(sockets: &mut [Socket], count: usize, context: &str) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let mut closed = 0;
+            for socket in sockets.iter_mut() {
+                if poll_closed(socket).await {
+                    closed += 1;
+                }
+            }
+            if closed >= count {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect(context);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_takeovers_converge_on_exactly_one_owner() {
+    // Four generations race the same observer key with different client
+    // IDs. Whatever the interleaving, the single atomic registry converges
+    // on exactly one owner: exactly one publish is accepted, the observer
+    // count agrees with the registry, and every other generation is gone.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "storm-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let port = broker.port;
+        let mut handles = Vec::new();
+        for n in 0..4u8 {
+            let (username, token) = (username.clone(), token.clone());
+            handles.push(tokio::spawn(async move {
+                let socket =
+                    connect_observer(port, v5, &format!("storm-{n}"), &username, &token).await;
+                (n, socket)
+            }));
+        }
+        let mut contenders = Vec::new();
+        for handle in handles {
+            let (_, socket) = handle.await.expect("concurrent connect");
+            contenders.push(socket);
+        }
+        assert_eq!(broker.handler.observer_count(), 1);
+        // Settle first: three kicks observed means every activation ran, so
+        // ownership is final before anyone publishes. (A CONNACK receipt
+        // alone does not prove the establishment hook ran yet: a straggler
+        // could otherwise accept a second publish.)
+        wait_until_closed(&mut contenders, 3, "losers must be kicked").await;
+        // Every generation publishes; only the registry owner is accepted.
+        // Losers are already disconnected: their sends fail or vanish.
+        for (n, socket) in contenders.iter_mut().enumerate() {
+            let payload = observer_payload(&public_key, 10 + n as u8);
+            let packet = if v5 {
+                mqtt_publish_v5_qos0(&topic, payload.as_bytes(), false)
+            } else {
+                mqtt_publish(&topic, payload.as_bytes(), false)
+            };
+            let _ = socket.send(Message::Binary(packet.into())).await;
+        }
+        // Exactly one of the four payloads reaches the watcher.
+        let (delivered_topic, delivered) = decode_publish(&read_packet(&mut watcher).await);
+        assert_eq!(delivered_topic, topic);
+        let delivered: Value = serde_json::from_slice(&delivered).unwrap();
+        let snr = delivered["SNR"].as_u64().expect("SNR payload");
+        assert!((10..14).contains(&snr), "unexpected survivor payload {snr}");
+        assert_no_packet(&mut watcher).await;
+        // The three losers were kicked by later activations: their sessions
+        // are gone and the count still agrees.
+        assert_eq!(broker.handler.observer_count(), 1);
+        let winner = format!("storm-{}", snr - 10);
+        assert!(session_opt(&broker, &winner).await.is_some());
+        for n in 0..4u8 {
+            let client = format!("storm-{n}");
+            if client != winner {
+                assert!(session_opt(&broker, &client).await.is_none());
+            }
+        }
+        // The surviving generation still owns the key.
+        let survivor = contenders
+            .get_mut((snr - 10) as usize)
+            .expect("survivor socket");
+        publish_observer(
+            survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 42).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic, observer_payload(&public_key, 42).into_bytes())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_connack_cannot_transfer_ownership() {
+    // A gated handshake is released only after its socket died: CONNACK
+    // transmission fails, so the establishment hook never runs and the
+    // failed generation must never own the key — even though its session
+    // was briefly stored.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "connack-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut keeper = connect_observer(broker.port, v5, "kept", &username, &token).await;
+        publish_observer(
+            &mut keeper,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        // Park the contender after credential verification, then kill its
+        // socket before letting it proceed.
+        let gate = PostAuthGate::post_auth("doomed", &username);
+        let _registration = gate.install(&broker).await;
+        let mut doomed = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+        let connect_packet = if v5 {
+            raw_connect_v5("doomed", &username, &token)
+        } else {
+            mqtt_connect("doomed", &username, &token)
+        };
+        doomed
+            .send(Message::Binary(connect_packet.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .expect("doomed handshake never reached post-auth");
+        // Abort the socket and let the RST arrive before releasing the
+        // handshake: the CONNACK write below the test gate then fails for
+        // certain. (Not an ordering sleep — the handshake is parked.)
+        abort_socket(doomed).await;
+        sleep(Duration::from_millis(300)).await;
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("doomed handshake never released");
+        // The failed generation leaves no session and no ownership behind:
+        // the keeper still publishes and the count still agrees.
+        timeout(Duration::from_secs(5), async {
+            while session_opt(&broker, "doomed").await.is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("failed handshake session was not cleaned up");
+        publish_observer(
+            &mut keeper,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: keeper must own the key after the failed CONNACK"
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        assert!(session_opt(&broker, "kept").await.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_disconnect_cannot_remove_the_current_owner() {
+    // A owns, B (different client ID) takes over and kicks A, then A's
+    // disconnect cleanup lands. The pinned release must not disturb B:
+    // B keeps publishing and the count still agrees.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "stale-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut old = connect_observer(broker.port, v5, "old-a", &username, &token).await;
+        publish_observer(
+            &mut old,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        let mut newer = connect_observer(broker.port, v5, "new-b", &username, &token).await;
+        // The old generation is kicked and fully disconnected.
+        wait_session_ended(&broker, "old-a").await;
+        publish_observer(
+            &mut newer,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: takeover must own the key after stale cleanup"
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        assert!(session_opt(&broker, "new-b").await.is_some());
+        assert!(session_opt(&broker, "old-a").await.is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_established_callback_cannot_overwrite_newer_generation() {
+    // A ("shared") establishes and owns the key; its session handle is
+    // captured. B ("shared") then takes over: A is kicked and B activates.
+    // The older ClientEstablished callback for A's generation is driven
+    // directly through the production handler — once with a free entry
+    // lock (currency check must skip) and once with the entry lock held
+    // by the test (contention must skip). Neither may overwrite B: B keeps
+    // publishing and the count still agrees.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "stale-callback-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut old = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        let stale = session_opt(&broker, "shared")
+            .await
+            .expect("old generation session");
+        publish_observer(
+            &mut old,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        let mut newer = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        // The old generation is kicked by the takeover.
+        assert_socket_closed(&mut old, "superseded generation").await;
+        // Stale callback, free entry lock: skipped by the currency check.
+        broker
+            .handler
+            .hook(&rmqtt::hook::Parameter::ClientEstablished(&stale), None)
+            .await;
+        publish_observer(
+            &mut newer,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: newer generation must own the key after stale callback"
+        );
+        // Stale callback, contended entry lock: skipped without waiting.
+        let _guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "shared".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        broker
+            .handler
+            .hook(&rmqtt::hook::Parameter::ClientEstablished(&stale), None)
+            .await;
+        drop(_guard);
+        publish_observer(
+            &mut newer,
+            v5,
+            &topic,
+            observer_payload(&public_key, 3).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+            "v5={v5}: newer generation must own the key under contention"
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        assert!(session_opt(&broker, "shared").await.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_observer_handshake_cannot_steal_ownership() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (public_key, token) = observer_identity();
+    let username = format!("v1_{public_key}");
+    let mut owner = connect(broker.port, "owner-conn", &username, &token).await;
+    assert_eq!(
+        subscribe(&mut owner, 1, &format!("meshcore/STO/{public_key}/error")).await,
+        0
+    );
+    // A stale connection with a bad token cannot take over the key.
+    let mut stale = websocket(broker.port).await;
+    stale
+        .send(Message::Binary(
+            mqtt_connect("stale-conn", &username, &format!("{token}-invalid")).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut stale).await, vec![0x20, 0x02, 0x00, 0x05]);
+    // The owner keeps publishing and subscribers keep receiving.
+    let mut watcher = connect(
+        broker.port,
+        "owner-watcher",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+    let topic = format!("meshcore/STO/{public_key}/packets");
+    let payload = format!(r#"{{"origin_id":"{public_key}","id":9}}"#);
+    publish(&mut owner, &topic, payload.as_bytes()).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut watcher).await),
+        (topic, payload.into_bytes())
+    );
 }

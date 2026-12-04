@@ -3,12 +3,11 @@ mod publish;
 mod subscribe;
 mod topics;
 
-pub use delivery::{delivery_allows, filter_limited_payload, route_allows};
+pub(crate) use delivery::recipient_allows;
+pub use delivery::{delivery_allows, route_allows};
 pub use publish::{AllowedPublish, authorize_publish, authorize_publish_with_retain};
 pub use subscribe::authorize_subscribe;
-pub use topics::{
-    MeshcoreTopic, is_observer_error_topic, is_private_meshcore_topic, parse_meshcore_topic,
-};
+pub use topics::{MeshcoreTopic, parse_meshcore_topic};
 
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 use topics::normalized_topic;
@@ -34,7 +33,7 @@ fn denied_parsed(code: Code, message: impl Into<String>, parsed: &MeshcoreTopic)
 mod tests {
     use super::publish::{FIRMWARE_NEIGHBORS_JSON_BUFFER_BYTES, SERIAL_MAX_BYTES};
     use super::*;
-    use crate::config::{Config, Subscriber, SubscriberRole};
+    use crate::config::{Config, Subscriber, builtin};
     use crate::mqtt::auth::Principal;
     use std::collections::{HashMap, HashSet};
     use std::net::SocketAddr;
@@ -56,7 +55,7 @@ mod tests {
                     "admin".into(),
                     Subscriber {
                         password: "x".into(),
-                        role: SubscriberRole::Admin,
+                        policy: builtin("1"),
                         max_connections: 1,
                     },
                 ),
@@ -64,7 +63,7 @@ mod tests {
                     "full".into(),
                     Subscriber {
                         password: "x".into(),
-                        role: SubscriberRole::FullAccess,
+                        policy: builtin("2"),
                         max_connections: 1,
                     },
                 ),
@@ -294,14 +293,14 @@ mod tests {
     }
 
     #[test]
-    fn subscriber_role_subscription_matrix_matches_the_previous_broker() {
+    fn subscriber_admission_accepts_ordinary_filters_and_delivery_enforces_scope() {
         let admin = Principal::Subscriber {
             username: "admin".into(),
-            role: SubscriberRole::Admin,
+            policy: builtin("1"),
         };
         let full = Principal::Subscriber {
             username: "full".into(),
-            role: SubscriberRole::FullAccess,
+            policy: builtin("2"),
         };
         assert!(authorize_subscribe(&config(), &admin, true, "$SYS/#").is_ok());
         for accepted in [
@@ -322,10 +321,60 @@ mod tests {
             &format!("meshcore/STO/{KEY}/serial/#"),
         ] {
             assert!(
-                authorize_subscribe(&config(), &full, true, denied_topic).is_err(),
+                authorize_subscribe(&config(), &full, true, denied_topic).is_ok(),
                 "{denied_topic}"
             );
+            assert!(!route_allows(&full, denied_topic));
         }
+    }
+
+    #[test]
+    fn protected_roots_and_namespace_apply_even_to_wildcard_grants() {
+        let c = config();
+        for (root, admin, full) in [
+            ("serial", true, false),
+            ("sErIaL/a", true, false),
+            ("INTERNAL", true, false),
+            ("eRrOr/private", true, false),
+            ("RaW/a", false, false),
+            ("vendor/extension", true, true),
+            ("vendor/neighbors", true, true),
+            ("neighbors/extra", true, true),
+        ] {
+            let topic = format!("meshcore/STO/{KEY}/{root}");
+            for (id, expected) in [("1", admin), ("2", full), ("3", full)] {
+                let p = Principal::Subscriber {
+                    username: "test".into(),
+                    policy: builtin(id),
+                };
+                assert_eq!(
+                    recipient_allows(&c, &p, &topic, true, true),
+                    expected,
+                    "{id} {topic}"
+                );
+                for malformed in [
+                    "$meshcore/denied-will",
+                    "other/topic",
+                    "meshcore/AB/no-key/status",
+                ] {
+                    assert!(!recipient_allows(&c, &p, malformed, true, true));
+                }
+            }
+        }
+        let admin = Principal::Subscriber {
+            username: "admin".into(),
+            policy: builtin("1"),
+        };
+        let rejected_topic = format!("meshcore/XXX/{KEY}/error");
+        assert!(recipient_allows(&c, &admin, &rejected_topic, true, true));
+        assert!(!recipient_allows(&c, &admin, &rejected_topic, true, false));
+        assert!(!recipient_allows(
+            &c,
+            &admin,
+            &format!("meshcore/ARN/{KEY}/status"),
+            true,
+            true
+        ));
     }
 
     #[test]
@@ -420,6 +469,137 @@ mod tests {
             .code,
             Code::PublishPayloadTooLarge
         );
+    }
+
+    #[test]
+    fn topic_levels_count_empty_segments_with_mqtt_semantics() {
+        use crate::config::{MAX_TOPIC_LEVELS, topic_levels};
+        assert_eq!(topic_levels("#"), 1);
+        assert_eq!(topic_levels("heartbeat/"), 2);
+        assert_eq!(topic_levels("a//b"), 3);
+        assert_eq!(topic_levels("meshcore/STO/KEY/packets"), 4);
+        assert_eq!(topic_levels(&vec!["a"; 32].join("/")), 32);
+        assert_eq!(topic_levels(&vec!["a"; 33].join("/")), 33);
+        assert!(topic_levels(&vec!["a"; 32].join("/")) <= MAX_TOPIC_LEVELS);
+        assert!(topic_levels(&vec!["a"; 33].join("/")) > MAX_TOPIC_LEVELS);
+    }
+
+    #[test]
+    fn deep_topics_are_rejected_before_routing() {
+        use crate::config::topic_levels;
+        let deep_filter = vec!["f"; 33].join("/");
+        let deep_topic = format!("meshcore/STO/{KEY}/{}", vec!["x"; 30].join("/"));
+        let shallow_topic = format!("meshcore/STO/{KEY}/{}", vec!["x"; 29].join("/"));
+        assert_eq!(topic_levels(&deep_filter), 33);
+        assert_eq!(topic_levels(&deep_topic), 33);
+        assert_eq!(topic_levels(&shallow_topic), 32);
+        let admin = Principal::Subscriber {
+            username: "admin".into(),
+            policy: builtin("1"),
+        };
+        let full = Principal::Subscriber {
+            username: "full".into(),
+            policy: builtin("2"),
+        };
+        // Subscription admission rejects deep filters for every account.
+        for principal in [&admin, &full, &publisher()] {
+            assert!(
+                authorize_subscribe(&config(), principal, true, &deep_filter).is_err(),
+                "{deep_filter}"
+            );
+        }
+        // Publish authorization rejects deep topics on every path, including
+        // Last Wills which share this decision.
+        assert!(
+            authorize_publish_with_retain(
+                &config(),
+                &publisher(),
+                true,
+                &deep_topic,
+                &body(),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_publish_with_retain(&config(), &admin, true, &deep_topic, b"x", false)
+                .is_err()
+        );
+        // The final delivery gate also refuses deep topics.
+        assert!(!delivery_allows(&admin, &deep_topic, true));
+        assert!(!route_allows(&admin, &deep_topic));
+        assert!(delivery_allows(&admin, &shallow_topic, true));
+    }
+
+    #[test]
+    fn subscriber_command_case_sensitivity_matches_canonical_grant() {
+        let admin = Principal::Subscriber {
+            username: "admin".into(),
+            policy: builtin("1"),
+        };
+        let key_lower = KEY.to_ascii_lowercase();
+        // Existing IATA and public-key normalization still works.
+        let allowed = authorize_publish_with_retain(
+            &config(),
+            &admin,
+            true,
+            &format!("meshcore/sto/{key_lower}/serial/commands"),
+            b"a.b.c",
+            false,
+        )
+        .unwrap();
+        assert_eq!(allowed.topic, format!("meshcore/STO/{KEY}/serial/commands"));
+        // MQTT ACL filters are case-sensitive: the canonical built-in grant
+        // covers exactly `serial/commands`.
+        for denied_topic in [
+            format!("meshcore/STO/{KEY}/SERIAL/COMMANDS"),
+            format!("meshcore/STO/{KEY}/Serial/Commands"),
+            format!("meshcore/STO/{KEY}/serial/COMMANDS"),
+        ] {
+            let error = authorize_publish_with_retain(
+                &config(),
+                &admin,
+                true,
+                &denied_topic,
+                b"a.b.c",
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, Code::PublishReservedSubtopic, "{denied_topic}");
+        }
+        // A regional command policy cannot publish outside its IATA, and
+        // read-only policies cannot publish commands at all.
+        // Commands stay within the allowed IATA set even for administrators
+        // (the test config allows only STO).
+        assert!(
+            authorize_publish_with_retain(
+                &config(),
+                &admin,
+                true,
+                &format!("meshcore/GOT/{KEY}/serial/commands"),
+                b"a.b.c",
+                false
+            )
+            .is_err()
+        );
+        for (name, id) in [("full", "2"), ("limited", "3")] {
+            let reader = Principal::Subscriber {
+                username: name.into(),
+                policy: builtin(id),
+            };
+            assert!(
+                authorize_publish_with_retain(
+                    &config(),
+                    &reader,
+                    true,
+                    &format!("meshcore/STO/{KEY}/serial/commands"),
+                    b"a.b.c",
+                    false
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

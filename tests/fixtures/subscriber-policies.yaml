@@ -1,0 +1,20 @@
+mqtt: {host: 127.0.0.1, ws_port: 1883}
+auth: {expected_audience: integration}
+allowed_iata: [STO, GOT, MMX]
+subscribers:
+  default_max_connections: 2
+  policies:
+    regional:
+      subscribe: ['meshcore/STO/#', 'meshcore/STO/+/serial/responses']
+      publish: ['meshcore/STO/+/serial/commands']
+      redact: {'meshcore/+/+/packets': [rssi]}
+    device: {subscribe: ['meshcore/+/FD1724385AA0C75B64FB78CD602FA1D991FDEBF76B13C58ED702EAC835E9F618/#'], publish: [], redact: {}}
+    writer: {subscribe: [], publish: ['#'], redact: {}}
+  users:
+    - {username: full, password: secret, role: ' 2 '}
+    - {username: limited, password: secret}
+    - {username: admin, password: secret, policy: 1}
+    - {username: regional, password: secret, policy: regional}
+    - {username: writer, password: secret, policy: writer}
+    - {username: device, password: secret, policy: device}
+    - {username: solo, password: secret, max_connections: 1}

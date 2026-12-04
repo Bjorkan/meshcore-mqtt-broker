@@ -31,23 +31,10 @@ pub fn parse_meshcore_topic(topic: &str) -> Option<MeshcoreTopic> {
     })
 }
 
-pub fn is_private_meshcore_topic(topic: &str) -> bool {
-    let parts = topic.split('/').collect::<Vec<_>>();
-    parts.len() >= 4
-        && parts[0] == "meshcore"
-        && matches!(
-            parts[3].to_ascii_lowercase().as_str(),
-            "internal" | "serial"
-        )
-}
-
-pub fn is_observer_error_topic(topic: &str) -> bool {
-    let parts = topic.split('/').collect::<Vec<_>>();
-    parts.len() >= 4
-        && parts[0] == "meshcore"
-        && parts[3] == "error"
-        && parts[2].len() == 64
-        && parts[2].bytes().all(|value| value.is_ascii_hexdigit())
+pub(super) fn is_protected_root(root: &str) -> bool {
+    ["serial", "internal", "error"]
+        .iter()
+        .any(|name| root.eq_ignore_ascii_case(name))
 }
 
 pub(super) fn normalized_topic(parsed: &MeshcoreTopic) -> String {

@@ -8,8 +8,8 @@ and SUBSCRIBE authorization. It must not own RMQTT sessions or async tasks.
   subtopics.
 - Observers may access only their own private error/serial routes. Client
   publishes to broker-owned `/error`, `/internal` and `$SYS` stay forbidden.
-- ADMIN, FULL_ACCESS and LIMITED have distinct subscribe/delivery rules.
-  LIMITED projection must match for live traffic and retained replay.
+- Apply the compiled subscriber policy and protected-root rules on concrete topics.
+  Live, retained, queued and retransmitted deliveries require the same projection.
 - Subscribe permission and eventual delivery visibility are separate checks;
   do not infer one from the other.
 - Topic/parser changes require allowed, denied, malformed and normalized tests

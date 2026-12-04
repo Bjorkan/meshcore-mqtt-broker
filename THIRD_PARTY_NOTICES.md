@@ -3,3 +3,31 @@
 Rust dependency licenses are recorded by their Cargo package metadata and
 source distributions. RMQTT is distributed under MIT or Apache-2.0. Swedish
 IATA ingress configuration attribution remains as documented in `config.yaml`.
+
+The broker builds a local patch of the crates.io `rmqtt` 0.24.0 package.
+The published archive has SHA-256 `cfcb1b8c14ed8f7111a1a5abdf059b4fd42f11b2c3feceadb386f2aca7b27fc8`
+and records upstream commit `0bcef5df967441e6fe7ab587fdc2ceb5e788e5df`.
+The upstream repository's MIT license accompanies the vendored source.
+[Upstream license](vendor/rmqtt/LICENSE) · [Local changes against the registry archive](vendor/rmqtt.patch)
+
+The patch adds a recipient-aware delivery decision before packet-ID allocation,
+preserves original inflight content for reauthorization, pins router and retained
+senders to the matched session, and isolates client-ID takeover by exact
+authenticated username. It reports failed handshakes for admission cleanup,
+preserves the original retained-clear indicator on live deliveries, and aligns
+topic matching for empty levels and the leading dollar-sign rule. It bounds
+recursive trie processing with listener-checked topic depth (resubscribing a
+held filter does not consume capacity, deep unsubscribes are ignored, and
+persistent-session restoration applies the same limits), and it adds a
+recipient-aware retained pre-enqueue check so unauthorized retained topics never
+consume delivery-queue capacity; the final delivery gate still applies at send
+time. It also drops the redundant explicit username from one authentication
+debug log line (the connection identity is already logged); no passwords, JWTs
+or authentication secrets were or are logged. It adds a `PostAuthenticate`
+hook that fires after credential verification but before the entry lock is
+taken, the previous session is kicked, or any session state is stored, so a
+pending handshake can be observed without disturbing the established owner;
+and a `ClientEstablished` hook that fires after the CONNACK bytes have been
+accepted by the transport and before the session task starts processing
+normal traffic, which is the single point where established observer
+ownership activates.

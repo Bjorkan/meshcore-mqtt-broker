@@ -120,7 +120,7 @@ def decode_publish(packet: bytes) -> tuple[str, bytes]:
 def main() -> None:
     host = "127.0.0.1"
     port = int(sys.argv[1])
-    username = b"smoke-admin"
+    username = b"smoke-operator"
     password = b"smoke-password"
     topic = f"meshcore/STO/{'A' * 64}/serial/commands"
     payload = b"container-smoke"

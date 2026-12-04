@@ -119,6 +119,62 @@
       "rustResult": "the original RETAIN bit is forwarded unchanged",
       "test": "target_network::target_retained_state_is_independent_from_local_restart",
       "intentionalDifference": "The remote target broker owns its independent retained state."
+    },
+    {
+      "id": "subscriber-policy-admission",
+      "category": "acl",
+      "legacyExpectation": "Subscriber SUBACK could reject an inaccessible topic filter",
+      "rustResult": "Any ordinary filter is admitted for accounts with read grants",
+      "test": "named_policies_scope_live_delivery_retained_replay_and_commands",
+      "intentionalDifference": "Concrete destination ACLs run on live and retained PUBLISH."
+    },
+    {
+      "id": "recipient-projection",
+      "category": "acl",
+      "legacyExpectation": "Legacy projection handled standard LIMITED fields",
+      "rustResult": "Case variants are removed and invalid matching payloads are dropped",
+      "test": "malformed_retained_projection_is_dropped_and_full_value_survives",
+      "intentionalDifference": "Fail closed on ambiguous or incompatible data. MQTT 5 filtered copies also omit user properties, response topic and correlation data."
+    },
+    {
+      "id": "session-identity",
+      "category": "acl",
+      "legacyExpectation": "Legacy roles did not specify cross-account session resumption",
+      "rustResult": "Client-ID reuse with another username starts a clean session",
+      "test": "same_identity_resumes_and_cross_identity_discards_all_protocol_state",
+      "intentionalDifference": "Subscriptions, offline messages and QoS protocol state belong to the authenticated identity."
+    },
+    {
+      "id": "delegated-private-routes",
+      "category": "acl",
+      "legacyExpectation": "Private topics required an administrator",
+      "rustResult": "Named policies can explicitly delegate protected roots and scoped commands",
+      "test": "named_policies_scope_live_delivery_retained_replay_and_commands",
+      "intentionalDifference": "Generic grants remain public. Invalid namespaces and mixed-case protected topics are checked on all deliveries."
+    },
+    {
+      "id": "command-case-sensitivity",
+      "category": "acl",
+      "legacyExpectation": "Legacy administrator accepted mixed-case serial/commands subtopics",
+      "rustResult": "Policy 1 authorizes exactly meshcore/+/+/serial/commands; SERIAL/COMMANDS and Serial/Commands are denied",
+      "test": "subscriber_command_case_sensitivity_matches_canonical_grant",
+      "intentionalDifference": "MQTT ACL matching is case-sensitive; IATA and public-key normalization is unchanged."
+    },
+    {
+      "id": "topic-depth-and-subscription-limits",
+      "category": "resource",
+      "legacyExpectation": "Legacy broker did not bound topic depth or subscription counts",
+      "rustResult": "Topics and filters are limited to 32 levels; sessions to 128 unique subscriptions with resubscribe/update and unsubscribe/release semantics",
+      "test": "topic_depth_and_subscription_limits_are_enforced",
+      "intentionalDifference": "Deeper inputs are rejected before routing; persistent-session restoration applies the same limits."
+    },
+    {
+      "id": "retained-pre-enqueue-authorization",
+      "category": "acl",
+      "legacyExpectation": "Retained replay reached the delivery pipeline before recipient authorization",
+      "rustResult": "Unauthorized retained publications are skipped before enqueueing; final BeforeDelivery authorization still applies",
+      "test": "unauthorized_retained_never_reaches_the_delivery_queue",
+      "intentionalDifference": "Early filtering is resource protection only and never modifies stored retained data."
     }
   ]
 }

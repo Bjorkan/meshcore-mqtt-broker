@@ -1,4 +1,6 @@
-use serde::Deserialize;
+use super::policies::Definition;
+use serde::{Deserialize, Deserializer, de::Error};
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 #[derive(Deserialize)]
@@ -7,7 +9,7 @@ pub(super) struct Document {
     #[serde(default)]
     pub(super) broker: Broker,
     pub(super) auth: Auth,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     pub(super) subscribers: Subscribers,
     #[serde(default)]
     pub(super) iata: Iata,
@@ -161,68 +163,100 @@ pub(super) struct Auth {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Subscribers {
-    /// Required at resolution time; may come from the environment override.
+    #[serde(default, deserialize_with = "connection_limit")]
     pub(super) default_max_connections: Option<usize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "policy_definitions")]
+    pub(super) policies: BTreeMap<String, Definition>,
+    #[serde(default, deserialize_with = "present")]
     pub(super) users: Vec<SubscriberEntry>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SubscriberEntry {
     pub(super) username: String,
     pub(super) password: String,
-    #[serde(default = "default_role", deserialize_with = "number_or_string_u8")]
-    pub(super) role: u8,
-    /// The legacy `maxConnections` alias is accepted like the TS loader.
+    #[serde(default, deserialize_with = "legacy_role")]
+    pub(super) role: Option<u8>,
+    #[serde(default, deserialize_with = "policy_id")]
+    pub(super) policy: Option<String>,
     #[serde(
         default,
         alias = "maxConnections",
-        deserialize_with = "option_number_or_string_usize"
+        deserialize_with = "connection_limit"
     )]
     pub(super) max_connections: Option<usize>,
 }
-fn default_role() -> u8 {
-    3
+
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {
+    Option::<T>::deserialize(d)?.ok_or_else(|| D::Error::custom("null subscriber setting"))
+}
+
+fn policy_definitions<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Definition>, D::Error> {
+    // Mapping detects identical YAML keys before collection. Check again after
+    // normalizing integer keys to their string IDs.
+    let map: yaml_serde::Mapping = present(d)?;
+    let mut defs = BTreeMap::new();
+    for (key, value) in map {
+        let id = policy_id(key)
+            .map_err(D::Error::custom)?
+            .ok_or_else(|| D::Error::custom("missing ID"))?;
+        if contains_null(&value) {
+            return Err(D::Error::custom("null policy setting"));
+        }
+        let def = yaml_serde::from_value(value).map_err(D::Error::custom)?;
+        if defs.insert(id, def).is_some() {
+            return Err(D::Error::custom("duplicate policy ID"));
+        }
+    }
+    Ok(defs)
+}
+
+fn contains_null(value: &yaml_serde::Value) -> bool {
+    use yaml_serde::Value;
+    match value {
+        Value::Mapping(m) => m.iter().any(|(k, v)| contains_null(k) || contains_null(v)),
+        Value::Sequence(s) => s.iter().any(contains_null),
+        Value::Null | Value::Tagged(_) => true,
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-pub(super) enum NumberOrString {
+enum NumberOrString {
     Number(u64),
     Text(String),
 }
 
-fn number_or_string_u8<'de, D>(deserializer: D) -> Result<u8, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-    match NumberOrString::deserialize(deserializer)? {
-        NumberOrString::Number(value) => u8::try_from(value).map_err(D::Error::custom),
-        NumberOrString::Text(value) => value
-            .trim()
-            .parse::<u8>()
-            .map_err(|error| D::Error::custom(format!("invalid number {value:?}: {error}"))),
-    }
+fn policy_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(match NumberOrString::deserialize(d)? {
+        NumberOrString::Number(n) => n.to_string(),
+        NumberOrString::Text(s) => s,
+    }))
+}
+fn legacy_role<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    let n = match NumberOrString::deserialize(d)? {
+        NumberOrString::Number(n) => u8::try_from(n).ok(),
+        NumberOrString::Text(s) => s.trim().parse().ok(),
+    };
+    n.filter(|n| (1..=3).contains(n))
+        .map(Some)
+        .ok_or_else(|| D::Error::custom("invalid legacy role"))
 }
 
-fn option_number_or_string_usize<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    use serde::de::Error;
-    match Option::<NumberOrString>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(NumberOrString::Number(value)) => {
-            usize::try_from(value).map(Some).map_err(D::Error::custom)
-        }
-        Some(NumberOrString::Text(value)) => value
-            .trim()
-            .parse::<usize>()
-            .map(Some)
-            .map_err(|error| D::Error::custom(format!("invalid number {value:?}: {error}"))),
-    }
+fn connection_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    let n = match NumberOrString::deserialize(d)? {
+        NumberOrString::Number(n) => usize::try_from(n).ok(),
+        NumberOrString::Text(s) => s.trim().parse().ok(),
+    };
+    n.filter(|n| *n > 0)
+        .map(Some)
+        .ok_or_else(|| D::Error::custom("invalid subscriber connection limit"))
 }
 
 #[derive(Default, Deserialize)]

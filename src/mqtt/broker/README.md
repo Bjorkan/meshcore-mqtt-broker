@@ -11,7 +11,7 @@ CONNECT   → authenticate → register observer ownership
 SUBSCRIBE → policy check → RMQTT relation
 PUBLISH   → policy + status guard → local routing/retention
                                   → Target MQTT / MeshCore.io
-DELIVERY  → role filtering → client
+DELIVERY  → destination session ACL → recipient projection or drop → client
 ```
 
 Ordinary publishes and Last Wills share canonicalization, status freshness,

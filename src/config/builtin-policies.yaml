@@ -1,0 +1,36 @@
+# Built-in administrator
+"1":
+  subscribe:
+    - "#"
+    - "$SYS/#"
+  publish:
+    - "meshcore/+/+/serial/commands"
+  redact: {}
+
+# Built-in full public access
+"2":
+  subscribe:
+    - "meshcore/#"
+    - "heartbeat/"
+  publish: []
+  redact: {}
+
+# Built-in limited public access
+"3":
+  subscribe:
+    - "meshcore/#"
+    - "heartbeat/"
+  publish: []
+  redact:
+    "meshcore/+/+/status":
+      - stats
+      - model
+      - firmware_version
+    "meshcore/+/+/packets":
+      - snr
+      - rssi
+      - score
+    "meshcore/+/+/neighbors":
+      - "neighbors[*].snr"
+      - "neighbors[*].rssi"
+      - "neighbors[*].score"

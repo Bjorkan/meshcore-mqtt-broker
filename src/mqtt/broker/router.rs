@@ -1,5 +1,6 @@
+use super::observer::ObserverRegistry;
 use crate::config::Config;
-use crate::mqtt::auth::{ObserverOwnership, Principal, principal_from_username};
+use crate::mqtt::auth::{Principal, principal_from_username};
 use crate::mqtt::policy::delivery_allows;
 use async_trait::async_trait;
 use rmqtt::context::ServerContext;
@@ -16,27 +17,16 @@ pub const DENIED_WILL_SINK_TOPIC: &str = "$meshcore/denied-will";
 pub struct RoleRouter {
     inner: DefaultRouter,
     config: Arc<Config>,
-    ownership: ObserverOwnership,
+    ownership: ObserverRegistry,
 }
 
 impl RoleRouter {
-    pub fn new(scx: ServerContext, config: Arc<Config>, ownership: ObserverOwnership) -> Self {
+    pub fn new(scx: ServerContext, config: Arc<Config>, ownership: ObserverRegistry) -> Self {
         Self {
             inner: DefaultRouter::new(Some(scx)),
             config,
             ownership,
         }
-    }
-
-    fn principal_and_connection(
-        &self,
-        topic_filter: &str,
-        client_id: &str,
-    ) -> Option<(Principal, String)> {
-        let relations = self.inner.relations().get(topic_filter)?;
-        let (id, _) = relations.get(client_id)?;
-        let principal = principal_from_username(&self.config, id.username_ref())?;
-        Some((principal, id.to_string()))
     }
 }
 
@@ -61,15 +51,14 @@ impl Router for RoleRouter {
         }
         let mut matches = self.inner.matches(id, topic).await?;
         for relations in matches.values_mut() {
-            relations.retain(|(topic_filter, client_id, _, _, _)| {
-                let Some((principal, connection_id)) =
-                    self.principal_and_connection(topic_filter, client_id)
+            relations.retain(|(_, id, _, _, _)| {
+                let Some(principal) = principal_from_username(&self.config, id.username_ref())
                 else {
                     return false;
                 };
                 let is_owner = match &principal {
                     Principal::Publisher { public_key } => {
-                        self.ownership.is_owner(public_key, &connection_id)
+                        self.ownership.is_owner(public_key, &id.to_string())
                     }
                     _ => true,
                 };
@@ -132,15 +121,15 @@ impl Router for RoleRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SubscriberRole;
-    use crate::mqtt::policy::{filter_limited_payload, route_allows};
+    use crate::config::{Projection, builtin};
+    use crate::mqtt::policy::route_allows;
 
     const KEY: &str = "4852B69364572B52EFA1B6BB3E6D0ABED4F389A1CBFBB60A9BBA2CCE649CAF0E";
 
-    fn principal(role: SubscriberRole) -> Principal {
+    fn principal(policy: std::sync::Arc<crate::config::AccessPolicy>) -> Principal {
         Principal::Subscriber {
             username: "viewer".into(),
-            role,
+            policy,
         }
     }
 
@@ -150,7 +139,7 @@ mod tests {
         let internal = format!("meshcore/STO/{KEY}/internal/state");
         let serial = format!("meshcore/STO/{KEY}/serial/commands");
         let error = format!("meshcore/STO/{KEY}/error");
-        for role in [SubscriberRole::FullAccess, SubscriberRole::Limited] {
+        for role in [builtin("2"), builtin("3")] {
             let subscriber = principal(role);
             assert!(route_allows(&subscriber, &public));
             assert!(!route_allows(&subscriber, &internal));
@@ -158,7 +147,7 @@ mod tests {
             assert!(!route_allows(&subscriber, &error));
             assert!(!route_allows(&subscriber, "$SYS/broker/health"));
         }
-        let admin = principal(SubscriberRole::Admin);
+        let admin = principal(builtin("1"));
         for topic in [&public, &internal, &serial, &error] {
             assert!(route_allows(&admin, topic));
         }
@@ -221,7 +210,13 @@ mod tests {
 
     #[test]
     fn limited_role_filters_only_exact_canonical_subtopics() {
-        let status = filter_limited_payload(
+        let limited = builtin("3");
+        let project =
+            |topic: &str, data: &[u8]| match limited.projection(topic, data, false).unwrap() {
+                Projection::Unchanged => None,
+                Projection::Filtered(bytes) => bytes,
+            };
+        let status = project(
             &format!("meshcore/STO/{KEY}/STATUS"),
             br#"{"origin_id":"x","stats":{},"model":"m","firmware_version":"1","name":"kept"}"#,
         )
@@ -232,7 +227,7 @@ mod tests {
         assert!(status.get("model").is_none());
         assert!(status.get("firmware_version").is_none());
 
-        let packets = filter_limited_payload(
+        let packets = project(
             &format!("meshcore/STO/{KEY}/packets"),
             br#"{"SNR":1,"rssi":2,"Score":3,"raw":"kept"}"#,
         )
@@ -241,9 +236,9 @@ mod tests {
         assert_eq!(packets["raw"], "kept");
         assert_eq!(packets.as_object().unwrap().len(), 1);
 
-        let neighbors = filter_limited_payload(
+        let neighbors = project(
             &format!("meshcore/STO/{KEY}/neighbors"),
-            br#"{"neighbors":[{"id":"kept","snr":1,"RSSI":2,"score":3},"ignored"]}"#,
+            br#"{"neighbors":[{"id":"kept","snr":1,"RSSI":2,"score":3}]}"#,
         )
         .unwrap();
         let neighbors: serde_json::Value = serde_json::from_slice(&neighbors).unwrap();
@@ -251,7 +246,7 @@ mod tests {
         assert_eq!(neighbors["neighbors"][0].as_object().unwrap().len(), 1);
 
         assert!(
-            filter_limited_payload(
+            project(
                 &format!("meshcore/STO/{KEY}/vendor/neighbors"),
                 br#"{"neighbors":[{"snr":1}]}"#,
             )

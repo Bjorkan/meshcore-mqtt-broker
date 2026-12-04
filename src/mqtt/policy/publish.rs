@@ -1,6 +1,6 @@
 use super::topics::{MeshcoreTopic, normalized_topic, parse_meshcore_topic};
 use super::{denied, denied_parsed};
-use crate::config::{Config, SubscriberRole};
+use crate::config::{Config, MAX_TOPIC_LEVELS, topic_levels};
 use crate::mqtt::auth::Principal;
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 
@@ -32,23 +32,37 @@ pub fn authorize_publish_with_retain(
     payload: &[u8],
     retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
-    match principal {
-        Principal::Subscriber {
-            role: SubscriberRole::Admin,
-            ..
-        } => authorize_admin_publish(config, topic, payload, retain),
-        Principal::Subscriber { .. } => Err(denied(
-            Code::PublishReservedSubtopic,
-            "Subscriber clients are subscribe-only.",
+    // Bound recursive trie processing before any publish is routed or
+    // retained. This covers ordinary publishes, Last Wills (which share this
+    // decision) and topic-alias-resolved names, which reach this check after
+    // the codec resolves the alias to its concrete topic.
+    if topic_levels(topic) > MAX_TOPIC_LEVELS {
+        return Err(denied(
+            Code::PublishBadTopicShape,
+            format!("Publish topic exceeds the maximum of {MAX_TOPIC_LEVELS} topic levels."),
             topic,
-        )),
+        ));
+    }
+    match principal {
+        Principal::Subscriber { policy, .. } => {
+            let allowed = authorize_command_publish(config, topic, payload, retain)?;
+            if policy.can_publish(&allowed.topic) {
+                Ok(allowed)
+            } else {
+                Err(denied(
+                    Code::PublishReservedSubtopic,
+                    "Command is outside the subscriber policy.",
+                    topic,
+                ))
+            }
+        }
         Principal::Publisher { public_key } => {
             authorize_observer_publish(config, public_key, owns_observer, topic, payload, retain)
         }
     }
 }
 
-fn authorize_admin_publish(
+fn authorize_command_publish(
     config: &Config,
     topic: &str,
     payload: &[u8],
@@ -62,6 +76,7 @@ fn authorize_admin_publish(
         )
     })?;
     if !parsed.subtopic.eq_ignore_ascii_case("serial/commands")
+        || parsed.iata == "test"
         || !config.allowed_iata.contains(&parsed.iata)
     {
         return Err(denied(

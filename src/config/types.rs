@@ -11,13 +11,32 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("could not parse configuration {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        source: yaml_serde::Error,
-    },
+    #[error("could not parse configuration {path}{location}")]
+    Parse { path: PathBuf, location: String },
     #[error("invalid configuration: {0}")]
     Invalid(String),
+}
+
+/// Maximum MQTT topic levels accepted anywhere a client-controlled topic or
+/// filter enters recursive topic-trie processing.
+///
+/// Counted with MQTT semantics (`split('/')`, keeping empty levels, so
+/// `heartbeat/` is 2 levels and `a//b` is 3). The bound is enforced by the
+/// RMQTT listener settings and, independently, by every authorization and
+/// configuration check before routing, so no single misconfigured setting can
+/// expose unbounded trie recursion. Deep inputs are rejected, never
+/// truncated or rewritten.
+pub const MAX_TOPIC_LEVELS: usize = 32;
+
+/// Maximum unique subscriptions per session. Resubscribing to an already
+/// held filter updates its options without consuming additional capacity;
+/// unsubscribing releases capacity.
+pub const MAX_SUBSCRIPTIONS_PER_SESSION: usize = 128;
+
+/// Count MQTT topic levels with MQTT semantics: every `/`-separated
+/// segment counts, including empty levels.
+pub fn topic_levels(topic: &str) -> usize {
+    topic.split('/').count()
 }
 
 #[derive(Clone)]
@@ -196,15 +215,8 @@ impl Default for MeshcoreIoConfig {
 #[derive(Clone, Eq, PartialEq)]
 pub struct Subscriber {
     pub password: String,
-    pub role: SubscriberRole,
+    pub policy: std::sync::Arc<super::AccessPolicy>,
     pub max_connections: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubscriberRole {
-    Admin = 1,
-    FullAccess = 2,
-    Limited = 3,
 }
 
 impl fmt::Debug for Subscriber {
@@ -212,7 +224,7 @@ impl fmt::Debug for Subscriber {
         formatter
             .debug_struct("Subscriber")
             .field("password", &"<redacted>")
-            .field("role", &self.role)
+            .field("policy", &self.policy.id())
             .field("max_connections", &self.max_connections)
             .finish()
     }

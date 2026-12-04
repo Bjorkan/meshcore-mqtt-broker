@@ -1,9 +1,10 @@
 use meshcore_mqtt_broker::config::Config;
+use meshcore_mqtt_broker::config::{MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS};
 use meshcore_mqtt_broker::frontend::{
     StatusState, handle_frontend_connection, run_healthcheck, shutdown_signal,
 };
 use meshcore_mqtt_broker::meshcore_io::MeshcoreIoRuntime;
-use meshcore_mqtt_broker::mqtt::auth::ObserverOwnership;
+use meshcore_mqtt_broker::mqtt::broker::ObserverRegistry;
 use meshcore_mqtt_broker::mqtt::broker::{
     HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, RoleRouter,
 };
@@ -51,11 +52,11 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let (internal_reservation, internal_addr) = reserve_loopback_address()?;
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
     let scx = ServerContext::new().build().await;
-    let ownership = ObserverOwnership::default();
+    let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(RoleRouter::new(
         scx.clone(),
         config.clone(),
-        ownership.clone(),
+        observers.clone(),
     ));
 
     MemoryRetainStorage::new(scx.clone()).install().await;
@@ -70,9 +71,9 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
             return Err(error.into());
         }
     };
-    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), ownership)
+    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers)
         .with_integrations(target.clone(), meshcore_io.clone());
-    let registration = handler.register().await;
+    let _registration = handler.register().await;
     let heartbeat_task = HeartbeatPublisher::spawn(scx.clone());
     let status = StatusState::new(
         instance_id.clone(),
@@ -91,6 +92,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         .proxy_protocol(true)
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
+        .max_topic_levels(MAX_TOPIC_LEVELS)
+        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
         .bind()?
         .ws()?;
     // Both sockets use SO_REUSEPORT, so RMQTT binds while the reservation is
@@ -176,8 +179,6 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     {
         tracing::warn!(%error, "shutdown: heartbeat task did not join cleanly");
     }
-    registration.stop().await;
-    handler.stop_delayed_closes().await;
     if !mqtt_task_completed {
         mqtt_task.abort();
         if let Err(error) = mqtt_task.await
@@ -188,6 +189,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     }
     timed_shutdown("MQTT sessions", disconnect_sessions(&scx)).await;
     connections.shutdown().await;
+    handler.stop_delayed_closes().await;
     if let Some(runtime) = &meshcore_io {
         timed_shutdown("MeshCore.io", runtime.stop()).await;
     }

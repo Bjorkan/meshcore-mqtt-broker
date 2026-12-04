@@ -1,10 +1,7 @@
 mod jwt;
-mod ownership;
 mod subscribers;
 
-pub use ownership::ObserverOwnership;
-
-use crate::config::{Config, SubscriberRole};
+use crate::config::{AccessPolicy, Config};
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 use jwt::verify_token;
 use std::sync::Arc;
@@ -19,7 +16,7 @@ pub enum Principal {
     },
     Subscriber {
         username: String,
-        role: SubscriberRole,
+        policy: Arc<AccessPolicy>,
     },
 }
 
@@ -27,7 +24,7 @@ pub fn principal_from_username(config: &Config, username: &str) -> Option<Princi
     if let Some(subscriber) = config.subscribers.get(username) {
         return Some(Principal::Subscriber {
             username: username.to_owned(),
-            role: subscriber.role,
+            policy: subscriber.policy.clone(),
         });
     }
     let public_key = username.strip_prefix("v1_")?.trim().to_ascii_uppercase();
@@ -39,15 +36,13 @@ pub fn principal_from_username(config: &Config, username: &str) -> Option<Princi
 pub struct AuthService {
     config: Arc<Config>,
     subscribers: SubscriberConnections,
-    ownership: ObserverOwnership,
 }
 
 impl AuthService {
-    pub fn new(config: Arc<Config>, ownership: ObserverOwnership) -> Self {
+    pub fn new(config: Arc<Config>) -> Self {
         Self {
             config,
             subscribers: SubscriberConnections::default(),
-            ownership,
         }
     }
 
@@ -59,12 +54,12 @@ impl AuthService {
         now: i64,
     ) -> Result<Principal, ObserverError> {
         if let Some(subscriber) = self.config.subscribers.get(username) {
-            let role =
+            let policy =
                 self.subscribers
                     .authenticate(connection_id, username, password, subscriber)?;
             return Ok(Principal::Subscriber {
                 username: username.to_owned(),
-                role,
+                policy,
             });
         }
 
@@ -115,33 +110,37 @@ impl AuthService {
             ));
         }
 
-        self.ownership.set(&public_key, connection_id);
+        // Credential verification only: established ownership activates
+        // later, at the connection-establishment boundary (after CONNACK
+        // transmission), never here. A merely authenticated (pending)
+        // handshake must never invalidate a surviving established owner.
         Ok(Principal::Publisher { public_key })
-    }
-
-    pub fn is_observer_owner(&self, public_key: &str, connection_id: &str) -> bool {
-        self.ownership.is_owner(public_key, connection_id)
     }
 
     pub fn release(&self, connection_id: &str, username: &str) {
         self.subscribers.release(connection_id, username);
-        if let Some(Principal::Publisher { public_key }) =
-            principal_from_username(&self.config, username)
-        {
-            self.ownership.release(&public_key, connection_id);
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Subscriber, SubscriberRole};
+    use crate::config::{Subscriber, builtin};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::{HashMap, HashSet};
     use std::net::SocketAddr;
+    /// Runtime-generated test password shared by the unit-test fixture and
+    /// its assertions. Generated once per test process via uuid so no
+    /// credential literal appears in the source; each real broker test uses
+    /// its own per-broker password instead.
+    fn test_password() -> String {
+        static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PASSWORD
+            .get_or_init(|| format!("unit-{}", uuid::Uuid::new_v4()))
+            .clone()
+    }
     fn config() -> Arc<Config> {
         Arc::new(Config {
             listener: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -154,8 +153,8 @@ mod tests {
             subscribers: HashMap::from([(
                 "viewer".into(),
                 Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::Limited,
+                    password: test_password(),
+                    policy: builtin("3"),
                     max_connections: 1,
                 },
             )]),
@@ -172,26 +171,35 @@ mod tests {
     }
     #[test]
     fn subscriber_password_and_limit_are_enforced() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
+        let auth = AuthService::new(config());
         assert_eq!(
-            auth.authenticate("one", "viewer", b"secret", 0).unwrap(),
+            auth.authenticate("one", "viewer", test_password().as_bytes(), 0)
+                .unwrap(),
             Principal::Subscriber {
                 username: "viewer".into(),
-                role: SubscriberRole::Limited
+                policy: builtin("3")
             }
         );
         assert_eq!(
-            auth.authenticate("two", "viewer", b"secret", 0)
+            auth.authenticate("two", "viewer", test_password().as_bytes(), 0)
                 .unwrap_err()
                 .code,
             Code::SubscriberConnectionLimit
         );
         auth.release("one", "viewer");
-        assert!(auth.authenticate("two", "viewer", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("two", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         assert_eq!(
-            auth.authenticate("bad", "viewer", b"secrex", 0)
-                .unwrap_err()
-                .code,
+            auth.authenticate(
+                "bad",
+                "viewer",
+                format!("{}-bad", test_password()).as_bytes(),
+                0
+            )
+            .unwrap_err()
+            .code,
             Code::AuthInvalidPassword
         );
     }
@@ -218,35 +226,123 @@ mod tests {
     }
 
     #[test]
-    fn newer_observer_connection_owns_the_key_and_old_release_cannot_erase_it() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
+    fn handshake_failure_releases_the_reservation_exactly_once() {
+        let auth = AuthService::new(config());
+        // A successful authentication followed by a failed handshake (release)
+        // and the later disconnect (second release) must be idempotent: the
+        // slot is freed exactly once and reusable afterwards.
+        assert!(
+            auth.authenticate("conn-1", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        auth.release("conn-1", "viewer");
+        auth.release("conn-1", "viewer");
+        assert!(
+            auth.authenticate("conn-2", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        auth.release("conn-2", "viewer");
+    }
+
+    #[test]
+    fn failed_authentication_leaves_no_reservation_behind() {
+        let auth = AuthService::new(config());
+        assert_eq!(
+            auth.authenticate(
+                "bad",
+                "viewer",
+                format!("{}-bad", test_password()).as_bytes(),
+                0
+            )
+            .unwrap_err()
+            .code,
+            Code::AuthInvalidPassword
+        );
+        // Unknown users and repeated failures never consume capacity.
+        assert!(
+            auth.authenticate("ghost", "nobody", test_password().as_bytes(), 0)
+                .unwrap_err()
+                .code
+                == Code::AuthInvalidUsernameFormat
+        );
+        auth.release("bad", "viewer");
+        auth.release("ghost", "nobody");
+        assert!(
+            auth.authenticate("good", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        auth.release("good", "viewer");
+    }
+
+    #[test]
+    fn stale_subscriber_disconnect_cannot_release_a_replacement() {
+        let bounded = Arc::new(Config {
+            subscribers: HashMap::from([(
+                "shared".into(),
+                Subscriber {
+                    password: test_password(),
+                    policy: builtin("2"),
+                    max_connections: 2,
+                },
+            )]),
+            ..(*config()).clone()
+        });
+        let auth = AuthService::new(bounded);
+        assert!(
+            auth.authenticate("first", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate("second", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        // The stale disconnect frees only its own generation.
+        auth.release("first", "shared");
+        assert!(
+            auth.authenticate("third", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        // At capacity again: second + third are live, first is gone.
+        assert_eq!(
+            auth.authenticate("fourth", "shared", test_password().as_bytes(), 0)
+                .unwrap_err()
+                .code,
+            Code::SubscriberConnectionLimit
+        );
+        // Releasing the stale generation again is a safe no-op.
+        auth.release("first", "shared");
+        auth.release("second", "shared");
+        assert!(
+            auth.authenticate("fourth", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn authentication_alone_never_assigns_observer_ownership() {
+        // Credential verification succeeds and assigns nothing: there is no
+        // ownership state left in the authentication layer. Established
+        // ownership lives only in the broker's single observer registry and
+        // activates at the connection-establishment boundary.
+        let auth = AuthService::new(config());
         let (public_key, token) = observer_token(1_000);
         let username = format!("v1_{public_key}");
-
         assert!(
-            auth.authenticate("old-socket", &username, token.as_bytes(), 1_000)
+            auth.authenticate("pending-conn", &username, token.as_bytes(), 1_000)
                 .is_ok()
         );
-        assert!(auth.is_observer_owner(&public_key, "old-socket"));
-
+        auth.release("pending-conn", &username);
         assert!(
-            auth.authenticate("new-socket", &username, token.as_bytes(), 1_000)
+            auth.authenticate("pending-conn", &username, token.as_bytes(), 1_000)
                 .is_ok()
         );
-        assert!(!auth.is_observer_owner(&public_key, "old-socket"));
-        assert!(auth.is_observer_owner(&public_key, "new-socket"));
-
-        auth.release("old-socket", &username);
-        assert!(auth.is_observer_owner(&public_key, "new-socket"));
-        auth.release("new-socket", &username);
-        assert!(!auth.is_observer_owner(&public_key, "new-socket"));
     }
 
     #[test]
     fn token_time_boundaries_never_overflow_and_apply_clock_policy() {
         let mut bounded = (*config()).clone();
         bounded.token_max_age_seconds = 60;
-        let auth = AuthService::new(Arc::new(bounded), ObserverOwnership::default());
+        let auth = AuthService::new(Arc::new(bounded));
 
         let (key, token) = observer_token_with_claims(i64::MIN, None);
         assert_eq!(

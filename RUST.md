@@ -9,6 +9,15 @@ live only in process memory.
 
 Status: **in progress**
 
+- [x] Compile named subscriber policies, retain numeric role compatibility, and
+      authorize each destination session before live, retained or resumed PUBLISH.
+      Reset session state on cross-username client-ID takeover in MQTT 3.1.1 and 5.
+- [x] Bound resource exhaustion: limit topics and filters to 32 levels and
+      sessions to 128 unique subscriptions on the production and test
+      listeners, with the same checks before routing, retained storage and
+      session restoration; skip unauthorized retained publications before they
+      reach a delivery queue without touching stored data. Verify the vendored
+      RMQTT source against the registry archive plus patch in CI.
 - [x] Keep registry credentials out of pull-request jobs; PR images receive a
       token-free high/critical Trivy scan, while authenticated digest scanning
       and publishing run only for trusted repository events.
@@ -84,8 +93,9 @@ Status: **in progress**
       receive them via their own error subscription and admin meshcore/#
       subscribers keep full visibility, while limited/full roles stay
       protected; closing denials defer the disconnect behind a flush window.
-- [x] Port process-local observer session ownership: the newest authenticated
-      connection owns the public key and replaces the older connection.
+- [x] Port process-local observer session ownership: the newest established
+      (handshake-completed) connection owns the public key and replaces the
+      older connection; verified credentials alone never transfer ownership.
 - [x] Add MQTT-over-WebSocket integration tests against the Rust process for
       accepted, denied, filtered and private messages.
 - [x] Migrate GitHub Actions from Bun to locked Cargo checks and preserve a
@@ -233,7 +243,7 @@ unowned background work:
 
 | Runtime area | State/task owner | Stop admission/cancellation | Join evidence |
 | --- | --- | --- | --- |
-| RMQTT | `ServerContext` and the broker task | frontend admission closes, hooks unregister, sessions disconnect | `main` awaits the broker shutdown step with a bound |
+| RMQTT | `ServerContext` and the broker task | frontend admission closes, authorization stays active through session disconnect | `main` awaits the broker shutdown step with a bound |
 | Target MQTT | one FIFO worker owns its receiver; network sink owns its event loop | dropping the sender stops admission; shutdown drains to a deadline | worker and sink handles are joined or explicitly aborted after the deadline |
 | MeshCore.io | runtime owns ingress/upload workers and cleanup task | `stopping` rejects offers and `Notify` cancels waits/in-flight work | every stored task handle is joined by `stop()` |
 | Heartbeat/notifications | owning runtime stores each task handle | shutdown notification or explicit task stop | handles are awaited during broker shutdown |
@@ -244,11 +254,16 @@ therefore keeps the existing shared state rather than introducing a speculative
 actor or persistence layer.
 
 - RMQTT owns sockets, sessions, subscriptions, routing and retained packets
-  through `ServerContext`; shutdown stops admission, unregisters hooks, stops
+  through `ServerContext`; shutdown stops admission, keeps ACL hooks active, stops
   the broker task and explicitly disconnects the remaining sessions.
-- `ObserverOwnership` is shared only by authentication, publish ACL and route
-  filtering so all three observe the same current session. Its synchronous
-  critical sections contain no `.await`.
+- `ObserverRegistry` is the single authoritative registry of established
+  observer ownership: one map from public key to exact RMQTT connection
+  generation behind one lock, shared by activation, publish/subscribe ACL,
+  delivery authorization, route filtering and the observer count so no two
+  of them can diverge. Activation atomically replaces and returns the
+  displaced generation (disconnected only after the lock is released);
+  release removes only the exact generation. Its synchronous critical
+  sections contain no `.await`.
 - Target MQTT has one FIFO worker that owns its receiver and publish order.
   Producers hold only a bounded sender; `stop()` closes it, drains with a
   deadline, joins or aborts the owned task, then stops the network sink.

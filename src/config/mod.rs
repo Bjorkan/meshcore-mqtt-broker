@@ -1,6 +1,10 @@
 mod document;
 mod environment;
 mod iata;
+mod policies;
+mod redaction;
+pub use policies::AccessPolicy;
+pub(crate) use policies::{Projection, ordinary_filter};
 mod types;
 mod validation;
 
@@ -16,6 +20,14 @@ use validation::{
     resolve_expected_audience, resolve_listener, validate_healthcheck, validate_meshcore_io,
     validate_target_mqtt,
 };
+
+#[cfg(test)]
+pub(crate) fn builtin(id: &str) -> std::sync::Arc<AccessPolicy> {
+    policies::compile_policies(Default::default())
+        .unwrap()
+        .remove(id)
+        .unwrap()
+}
 
 impl Config {
     pub fn discover() -> Result<Self, ConfigError> {
@@ -42,7 +54,10 @@ impl Config {
         })?;
         let doc: Document = yaml_serde::from_str(&text).map_err(|source| ConfigError::Parse {
             path: path.into(),
-            source,
+            location: source
+                .location()
+                .map(|loc| format!(" at line {}, column {}", loc.line(), loc.column()))
+                .unwrap_or_default(),
         })?;
 
         // Resolve the IATA allowlist the way the legacy loader did:
@@ -207,6 +222,7 @@ impl Config {
             ));
         }
 
+        let policies = policies::compile_policies(doc.subscribers.policies)?;
         let mut subscribers = HashMap::new();
         let mut subscriber_names = HashSet::new();
         for user in doc.subscribers.users {
@@ -227,16 +243,21 @@ impl Config {
                     "duplicate subscriber username {username} (case-insensitive)"
                 )));
             }
-            let role = match user.role {
-                1 => SubscriberRole::Admin,
-                2 => SubscriberRole::FullAccess,
-                3 => SubscriberRole::Limited,
-                value => {
-                    return Err(ConfigError::Invalid(format!(
-                        "subscriber role must be 1, 2 or 3, got {value}"
-                    )));
+            let id = match (user.policy, user.role) {
+                (Some(_), Some(_)) => {
+                    return Err(ConfigError::Invalid(
+                        "specify only one of subscriber policy and role".into(),
+                    ));
                 }
+                (Some(id), None) => id,
+                (None, role) => role.unwrap_or(3).to_string(),
             };
+            let policy = policies
+                .get(&id)
+                .ok_or_else(|| {
+                    ConfigError::Invalid(format!("unknown policy for subscriber {username}"))
+                })?
+                .clone();
             let max_connections = user.max_connections.unwrap_or(default_max_connections);
             if max_connections == 0 {
                 return Err(ConfigError::Invalid(
@@ -245,7 +266,7 @@ impl Config {
             }
             let subscriber = Subscriber {
                 password,
-                role,
+                policy,
                 max_connections,
             };
             subscribers.insert(username, subscriber);
@@ -298,6 +319,120 @@ mod tests {
                 .map(|line| format!("  {line}\n"))
                 .collect::<String>(),
         )
+    }
+
+    #[test]
+    fn subscriber_schema_rejects_ambiguous_permissions_and_never_echoes_credentials() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("expected_audience: integration");
+        let account = "username: reader, password: synthetic-secret";
+        let empty = "{subscribe: [], publish: [], redact: {}}";
+        let mut invalid = vec![
+            "users: null".to_string(),
+            "unknown: true".into(),
+            "policies: null".into(),
+            format!("policies: {{x: {empty}, x: {empty}}}"),
+            format!("policies: {{1: {empty}, '1': {empty}}}"),
+            format!("policies: {{'4': {empty}}}"),
+            format!("policies: {{'2': {empty}}}"),
+            format!("policies: {{' bad': {empty}}}"),
+        ];
+        for settings in [
+            "policy: null",
+            "role: null",
+            "policy: nope",
+            "role: 4",
+            "role: named",
+            "role: 2, policy: 2",
+            "policy: 2, policy: 3",
+            "max_connections: 0",
+            "maxConnections: 2, max_connections: 4",
+            "pollicy: 2",
+            "policy: true",
+        ] {
+            invalid.push(format!("users: [{{{account}, {settings}}}]"));
+        }
+        for def in [
+            "{subscribe: [], publish: []}",
+            "{subscribe: [], publish: [], redact: []}",
+            "{subscribe: null, publish: [], redact: {}}",
+            "{subscribe: [12], publish: [], redact: {}}",
+            "{subscribe: [], publish: [], redact: {'a': null}}",
+            "{subscribe: [], publish: [], redact: {x: [], x: [a]}}",
+            "{subscribe: [], publish: [], redact: {}, extra: true}",
+            "{subscribe: [], publish: ['x/#/y'], redact: {}}",
+            "{subscribe: [], publish: [], redact: {x: ['a[1]']}}",
+        ] {
+            invalid.push(format!("policies: {{named: {def}}}"));
+        }
+        for setting in invalid {
+            let text = base.replace(
+                "default_max_connections: 2",
+                &format!("default_max_connections: 2\n  {setting}"),
+            );
+            let dir = write_config(&text);
+            let error = Config::load(dir.path().join("config.yaml")).expect_err(&setting);
+            assert!(
+                !format!("{error:?} {error}").contains("synthetic-secret"),
+                "{setting}"
+            );
+        }
+        for id in ["2", "'2'"] {
+            let replacement = format!(
+                "default_max_connections: '2'\n  policies: {{{id}: {{subscribe: ['heartbeat/', 'meshcore/#'], publish: [], redact: {{}}}}}}\n  users: [{{{account}, policy: {id}}}]"
+            );
+            let dir = write_config(&base.replace("default_max_connections: 2", &replacement));
+            assert_eq!(
+                Config::load(dir.path().join("config.yaml"))
+                    .unwrap()
+                    .subscribers["reader"]
+                    .policy
+                    .id(),
+                "2"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_topic_depth_is_bounded_at_startup() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("expected_audience: integration");
+        let depth = |n: usize| vec!["level"; n].join("/");
+        // Exactly 32 levels load; 33 are rejected in every filter list.
+        let valid = base.replace(
+            "default_max_connections: 2",
+            &format!(
+                "default_max_connections: 2\n  policies: {{deep: {{subscribe: ['{}'], publish: [], redact: {{}} }} }}",
+                depth(32)
+            ),
+        );
+        let dir = write_config(&valid);
+        assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+        for def in [
+            format!(
+                "{{subscribe: ['{}'], publish: [], redact: {{}}}}",
+                depth(33)
+            ),
+            format!(
+                "{{subscribe: [], publish: ['{}'], redact: {{}}}}",
+                depth(33)
+            ),
+            format!(
+                "{{subscribe: [], publish: [], redact: {{'{}': [stats]}}}}",
+                depth(33)
+            ),
+        ] {
+            let text = base.replace(
+                "default_max_connections: 2",
+                &format!("default_max_connections: 2\n  policies: {{deep: {def}}}"),
+            );
+            let dir = write_config(&text);
+            let error = Config::load(dir.path().join("config.yaml")).expect_err(&def);
+            assert!(
+                error.to_string().contains("subscriber policy"),
+                "{def}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -449,7 +584,7 @@ mod tests {
             "viewer".into(),
             Subscriber {
                 password: "subscriber-secret".into(),
-                role: SubscriberRole::Limited,
+                policy: builtin("3"),
                 max_connections: 1,
             },
         );
@@ -486,7 +621,7 @@ mod tests {
         let config = Config::load(dir.path().join("config.yaml")).unwrap();
         let subscriber = config.subscribers.get("reader").unwrap();
         assert_eq!(subscriber.password, "off");
-        assert_eq!(subscriber.role, SubscriberRole::FullAccess);
+        assert_eq!(subscriber.policy, builtin("2"));
         assert_eq!(subscriber.max_connections, 5);
     }
 
@@ -531,7 +666,7 @@ mod tests {
         assert_eq!(cfg.listener.ip(), std::net::Ipv4Addr::LOCALHOST);
         // maxConnections alias and string role are accepted.
         let admin = cfg.subscribers.get("admin").unwrap();
-        assert_eq!(admin.role, SubscriberRole::Admin);
+        assert_eq!(admin.policy, builtin("1"));
         assert_eq!(admin.max_connections, 5);
     }
 

@@ -1,95 +1,81 @@
-use super::{is_observer_error_topic, is_private_meshcore_topic, parse_meshcore_topic};
-use crate::config::SubscriberRole;
+use super::topics::is_protected_root;
+use crate::config::{Config, MAX_TOPIC_LEVELS};
 use crate::mqtt::auth::Principal;
 
 pub fn route_allows(principal: &Principal, topic: &str) -> bool {
-    match principal {
-        Principal::Subscriber {
-            role: SubscriberRole::Admin,
-            ..
-        } => true,
-        Principal::Subscriber { .. } => {
-            topic != "$SYS"
-                && !topic.starts_with("$SYS/")
-                && !is_private_meshcore_topic(topic)
-                && !is_observer_error_topic(topic)
-        }
-        Principal::Publisher { public_key } => parse_meshcore_topic(topic).is_some_and(|parsed| {
-            parsed.public_key == public_key.to_ascii_uppercase()
-                && matches!(
-                    parsed.subtopic.to_ascii_lowercase().as_str(),
-                    "error" | "serial/commands"
-                )
-        }),
-    }
+    delivery_allows(principal, topic, true)
 }
 
-/// Delivery filtering for one subscriber relation. Subscriber roles keep
-/// their normal visibility, while a stale observer (whose key now belongs to
-/// a newer connection) receives only its own exact `/error` topic so the
-/// STALE_CONNECTION notice stays observable. This mirrors the legacy
-/// authorizeForward ownership check at every forward.
+/// Early routing can check the recipient and topic. The final session gate
+/// also has the publication source and the broker's primary-IATA settings.
 pub fn delivery_allows(principal: &Principal, topic: &str, is_owner: bool) -> bool {
+    allows(principal, topic, is_owner, None)
+}
+
+pub(crate) fn recipient_allows(
+    config: &Config,
+    principal: &Principal,
+    topic: &str,
+    is_owner: bool,
+    system: bool,
+) -> bool {
+    allows(principal, topic, is_owner, Some((config, system)))
+}
+
+fn allows(
+    principal: &Principal,
+    topic: &str,
+    is_owner: bool,
+    source: Option<(&Config, bool)>,
+) -> bool {
+    if topic.len() > usize::from(u16::MAX)
+        || topic.contains(['+', '#', '\0'])
+        || topic.split('/').count() > MAX_TOPIC_LEVELS
+    {
+        return false;
+    }
+    if topic == "heartbeat/" || topic == "$SYS" || topic.starts_with("$SYS/") {
+        return matches!(principal, Principal::Subscriber{policy,..} if policy.can_receive(topic,None));
+    }
+    // Delivery only sees canonical topic names. Borrow all four parts directly
+    // because this check runs for every matching recipient.
+    let mut parts = topic.splitn(4, '/');
+    let (Some("meshcore"), Some(iata), Some(key), Some(subtopic)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !(iata == "test" || iata.len() == 3 && iata.bytes().all(|c| c.is_ascii_uppercase()))
+        || key.len() != 64
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase())
+        || subtopic.split('/').any(|s| s.trim().is_empty())
+    {
+        return false;
+    }
+    let root = subtopic.split('/').next().unwrap_or_default();
+    if root.eq_ignore_ascii_case("raw") {
+        return false;
+    }
+    if let Some((config, system)) = source {
+        let permitted = if root.eq_ignore_ascii_case("error") {
+            system
+        } else {
+            config.allowed_iata.contains(iata) || iata == "test" && config.allow_test_ingress
+        };
+        if !permitted {
+            return false;
+        }
+    }
     match principal {
-        Principal::Publisher { public_key } if !is_owner => {
-            is_own_observer_error(topic, public_key)
+        Principal::Subscriber { policy, .. } => {
+            policy.can_receive(topic, is_protected_root(root).then_some(root))
         }
-        _ => route_allows(principal, topic),
+        Principal::Publisher { public_key } => {
+            public_key.eq_ignore_ascii_case(key)
+                && (subtopic.eq_ignore_ascii_case("error")
+                    || is_owner && subtopic.eq_ignore_ascii_case("serial/commands"))
+        }
     }
-}
-
-fn is_own_observer_error(topic: &str, public_key: &str) -> bool {
-    parse_meshcore_topic(topic).is_some_and(|parsed| {
-        parsed.public_key == public_key.to_ascii_uppercase()
-            && parsed.subtopic.eq_ignore_ascii_case("error")
-    })
-}
-
-pub fn filter_limited_payload(topic: &str, payload: &[u8]) -> Option<Vec<u8>> {
-    let parsed = parse_meshcore_topic(topic)?;
-    let subtopic = parsed.subtopic.to_ascii_lowercase();
-    let mut value: serde_json::Value = serde_json::from_slice(payload).ok()?;
-    let object = value.as_object_mut()?;
-    let mut filtered = false;
-
-    match subtopic.as_str() {
-        "status" => {
-            for field in ["stats", "model", "firmware_version"] {
-                filtered |= object.remove(field).is_some();
-            }
-        }
-        "packets" => {
-            let keys = object
-                .keys()
-                .filter(|key| matches!(key.to_ascii_lowercase().as_str(), "snr" | "rssi" | "score"))
-                .cloned()
-                .collect::<Vec<_>>();
-            for key in keys {
-                filtered |= object.remove(&key).is_some();
-            }
-        }
-        "neighbors" => {
-            let neighbors = object
-                .get_mut("neighbors")
-                .and_then(|value| value.as_array_mut())?;
-            for neighbor in neighbors {
-                let Some(neighbor) = neighbor.as_object_mut() else {
-                    continue;
-                };
-                let keys = neighbor
-                    .keys()
-                    .filter(|key| {
-                        matches!(key.to_ascii_lowercase().as_str(), "snr" | "rssi" | "score")
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for key in keys {
-                    filtered |= neighbor.remove(&key).is_some();
-                }
-            }
-        }
-        _ => return None,
-    }
-
-    filtered.then(|| serde_json::to_vec(&value).expect("filtered JSON serializes"))
 }

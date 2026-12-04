@@ -1,6 +1,6 @@
-use super::topics::{is_private_meshcore_topic, parse_meshcore_topic};
+use super::topics::parse_meshcore_topic;
 use super::{denied, denied_iata};
-use crate::config::{Config, SubscriberRole};
+use crate::config::{Config, MAX_TOPIC_LEVELS, ordinary_filter, topic_levels};
 use crate::mqtt::auth::Principal;
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 
@@ -10,27 +10,30 @@ pub fn authorize_subscribe(
     owns_observer: bool,
     topic: &str,
 ) -> Result<(), ObserverError> {
+    // Bound recursive trie processing before any subscription is admitted.
+    // The RMQTT listener enforces the same bound; this check keeps the
+    // authorization decision independent of listener configuration.
+    if topic_levels(topic) > MAX_TOPIC_LEVELS {
+        return Err(denied(
+            Code::PublishReservedSubtopic,
+            format!("Subscription exceeds the maximum of {MAX_TOPIC_LEVELS} topic levels."),
+            topic,
+        ));
+    }
     match principal {
         Principal::Publisher { public_key } => {
             authorize_observer_subscribe(config, public_key, owns_observer, topic)
         }
-        Principal::Subscriber {
-            role: SubscriberRole::Admin,
-            ..
-        } => Ok(()),
-        Principal::Subscriber { .. } => {
-            let public = topic == "meshcore/#"
-                || topic.starts_with("meshcore/") && !is_private_meshcore_topic(topic);
-            if (public || topic == "heartbeat/") && !topic.starts_with("$SYS/") {
-                Ok(())
-            } else {
-                Err(denied(
-                    Code::PublishReservedSubtopic,
-                    "Only public meshcore topics and heartbeat are available for this role.",
-                    topic,
-                ))
-            }
+        Principal::Subscriber { policy, .. }
+            if policy.has_read_grant() && ordinary_filter(topic) =>
+        {
+            Ok(())
         }
+        Principal::Subscriber { .. } => Err(denied(
+            Code::PublishReservedSubtopic,
+            "Subscription is not authorized.",
+            topic,
+        )),
     }
 }
 
