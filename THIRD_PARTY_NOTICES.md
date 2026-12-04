@@ -21,4 +21,6 @@ held filter does not consume capacity, deep unsubscribes are ignored, and
 persistent-session restoration applies the same limits), and it adds a
 recipient-aware retained pre-enqueue check so unauthorized retained topics never
 consume delivery-queue capacity; the final delivery gate still applies at send
-time.
+time. It also drops the redundant explicit username from one authentication
+debug log line (the connection identity is already logged); no passwords, JWTs
+or authentication secrets were or are logged.

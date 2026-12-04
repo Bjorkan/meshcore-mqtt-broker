@@ -154,6 +154,16 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
     use std::collections::{HashMap, HashSet};
     use std::net::SocketAddr;
+    /// Runtime-generated test password shared by the unit-test fixture and
+    /// its assertions. Generated once per test process via uuid so no
+    /// credential literal appears in the source; each real broker test uses
+    /// its own per-broker password instead.
+    fn test_password() -> String {
+        static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PASSWORD
+            .get_or_init(|| format!("unit-{}", uuid::Uuid::new_v4()))
+            .clone()
+    }
     fn config() -> Arc<Config> {
         Arc::new(Config {
             listener: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
@@ -166,7 +176,7 @@ mod tests {
             subscribers: HashMap::from([(
                 "viewer".into(),
                 Subscriber {
-                    password: "secret".into(),
+                    password: test_password(),
                     policy: builtin("3"),
                     max_connections: 1,
                 },
@@ -186,24 +196,33 @@ mod tests {
     fn subscriber_password_and_limit_are_enforced() {
         let auth = AuthService::new(config(), ObserverOwnership::default());
         assert_eq!(
-            auth.authenticate("one", "viewer", b"secret", 0).unwrap(),
+            auth.authenticate("one", "viewer", test_password().as_bytes(), 0)
+                .unwrap(),
             Principal::Subscriber {
                 username: "viewer".into(),
                 policy: builtin("3")
             }
         );
         assert_eq!(
-            auth.authenticate("two", "viewer", b"secret", 0)
+            auth.authenticate("two", "viewer", test_password().as_bytes(), 0)
                 .unwrap_err()
                 .code,
             Code::SubscriberConnectionLimit
         );
         auth.release("one", "viewer");
-        assert!(auth.authenticate("two", "viewer", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("two", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         assert_eq!(
-            auth.authenticate("bad", "viewer", b"secrex", 0)
-                .unwrap_err()
-                .code,
+            auth.authenticate(
+                "bad",
+                "viewer",
+                format!("{}-bad", test_password()).as_bytes(),
+                0
+            )
+            .unwrap_err()
+            .code,
             Code::AuthInvalidPassword
         );
     }
@@ -235,10 +254,16 @@ mod tests {
         // A successful authentication followed by a failed handshake (release)
         // and the later disconnect (second release) must be idempotent: the
         // slot is freed exactly once and reusable afterwards.
-        assert!(auth.authenticate("conn-1", "viewer", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("conn-1", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         auth.release("conn-1", "viewer");
         auth.release("conn-1", "viewer");
-        assert!(auth.authenticate("conn-2", "viewer", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("conn-2", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         auth.release("conn-2", "viewer");
     }
 
@@ -246,21 +271,29 @@ mod tests {
     fn failed_authentication_leaves_no_reservation_behind() {
         let auth = AuthService::new(config(), ObserverOwnership::default());
         assert_eq!(
-            auth.authenticate("bad", "viewer", b"wrong-password", 0)
-                .unwrap_err()
-                .code,
+            auth.authenticate(
+                "bad",
+                "viewer",
+                format!("{}-bad", test_password()).as_bytes(),
+                0
+            )
+            .unwrap_err()
+            .code,
             Code::AuthInvalidPassword
         );
         // Unknown users and repeated failures never consume capacity.
         assert!(
-            auth.authenticate("ghost", "nobody", b"secret", 0)
+            auth.authenticate("ghost", "nobody", test_password().as_bytes(), 0)
                 .unwrap_err()
                 .code
                 == Code::AuthInvalidUsernameFormat
         );
         auth.release("bad", "viewer");
         auth.release("ghost", "nobody");
-        assert!(auth.authenticate("good", "viewer", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("good", "viewer", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         auth.release("good", "viewer");
     }
 
@@ -270,7 +303,7 @@ mod tests {
             subscribers: HashMap::from([(
                 "shared".into(),
                 Subscriber {
-                    password: "secret".into(),
+                    password: test_password(),
                     policy: builtin("2"),
                     max_connections: 2,
                 },
@@ -278,14 +311,23 @@ mod tests {
             ..(*config()).clone()
         });
         let auth = AuthService::new(bounded, ObserverOwnership::default());
-        assert!(auth.authenticate("first", "shared", b"secret", 0).is_ok());
-        assert!(auth.authenticate("second", "shared", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("first", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
+        assert!(
+            auth.authenticate("second", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         // The stale disconnect frees only its own generation.
         auth.release("first", "shared");
-        assert!(auth.authenticate("third", "shared", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("third", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
         // At capacity again: second + third are live, first is gone.
         assert_eq!(
-            auth.authenticate("fourth", "shared", b"secret", 0)
+            auth.authenticate("fourth", "shared", test_password().as_bytes(), 0)
                 .unwrap_err()
                 .code,
             Code::SubscriberConnectionLimit
@@ -293,7 +335,10 @@ mod tests {
         // Releasing the stale generation again is a safe no-op.
         auth.release("first", "shared");
         auth.release("second", "shared");
-        assert!(auth.authenticate("fourth", "shared", b"secret", 0).is_ok());
+        assert!(
+            auth.authenticate("fourth", "shared", test_password().as_bytes(), 0)
+                .is_ok()
+        );
     }
 
     #[test]

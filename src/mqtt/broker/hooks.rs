@@ -571,7 +571,8 @@ mod tests {
         subscribers.insert(
             "full".into(),
             Subscriber {
-                password: "secret".into(),
+                // Runtime-generated: no credential literal in test code.
+                password: format!("hook-{}", uuid::Uuid::new_v4()),
                 policy: crate::config::builtin("2"),
                 max_connections: 2,
             },

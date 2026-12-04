@@ -775,7 +775,9 @@ impl HookManager for DefaultHookManager {
             _ => ConnectAckReason::V3(v3::ConnectAckReason::ConnectionAccepted),
         };
 
-        log::debug!("{:?} username: {:?}", connect_info.id(), connect_info.username());
+        // The connection identity is sufficient for debugging authentication;
+        // usernames are not logged explicitly here.
+        log::debug!("{:?} authenticating", connect_info.id());
         if connect_info.username().is_none() && allow_anonymous {
             return (ok(), false, None);
         }

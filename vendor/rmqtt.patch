@@ -146,7 +146,18 @@
  /// Internal registry entry for a single hook handler.
  ///
  /// Tracks the handler instance and its enabled state.
-@@ -774,6 +827,19 @@
+@@ -722,7 +775,9 @@
+             _ => ConnectAckReason::V3(v3::ConnectAckReason::ConnectionAccepted),
+         };
+ 
+-        log::debug!("{:?} username: {:?}", connect_info.id(), connect_info.username());
++        // The connection identity is sufficient for debugging authentication;
++        // usernames are not logged explicitly here.
++        log::debug!("{:?} authenticating", connect_info.id());
+         if connect_info.username().is_none() && allow_anonymous {
+             return (ok(), false, None);
+         }
+@@ -774,6 +829,19 @@
          (ok(), false, None)
      }
  
@@ -166,7 +177,7 @@
      ///When sending mqtt:: connectack message
      async fn client_connack(
          &self,
-@@ -1017,6 +1083,15 @@
+@@ -1017,6 +1085,15 @@
      }
  
      #[inline]
