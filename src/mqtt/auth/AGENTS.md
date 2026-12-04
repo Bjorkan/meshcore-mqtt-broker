@@ -6,7 +6,7 @@ connection limits, and process-local observer ownership/takeover.
 - Observer usernames are `v1_<64-hex-public-key>`. JWT header is exactly
   Ed25519/JWT; claims bind `publicKey` and enforce `iat`, optional `exp`,
   configured audience and clock policy. Preserve stable `AUTH_*` errors.
-- Subscriber passwords use constant-time comparison and configured role/count
+- Subscriber passwords use constant-time comparison and configured policy/connection
   limits. Subscriber names cannot shadow the `v1_` namespace.
 - The newest observer connection owns a public key. Disconnect from a stale
   connection must never remove the replacement owner's registration.

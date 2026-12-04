@@ -8,6 +8,8 @@ overrides and builds the validated runtime configuration. Follow
   Preserve `allowed_regions`, `IATA_whitelist`, `secondary_region`,
   `maxConnections` and numeric-string compatibility unless migration is
   explicitly approved.
+- Compile every subscriber policy before accepting connections. Reject normalized
+  ID collisions, unknown keys, null settings and mutations of numeric built-ins.
 - Environment values override YAML. Missing or whitespace-only variables do
   not override file values; malformed booleans and numbers must be explicit
   configuration errors.

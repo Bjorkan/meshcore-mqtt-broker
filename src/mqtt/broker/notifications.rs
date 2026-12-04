@@ -65,10 +65,7 @@ impl DenialNotifier {
         let scx = self.scx.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(ERROR_NOTIFY_FLUSH).await;
-            let mut entry = scx.extends.shared().await.entry(id);
-            if let Err(error) = entry.kick(true, true, false).await {
-                tracing::debug!(%error, "denial close: session already gone");
-            }
+            super::kick_session(&scx, id).await;
         });
         let mut tasks = self.delayed_closes.lock().expect("delayed close task lock");
         tasks.retain(|task| !task.is_finished());

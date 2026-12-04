@@ -3,3 +3,16 @@
 Rust dependency licenses are recorded by their Cargo package metadata and
 source distributions. RMQTT is distributed under MIT or Apache-2.0. Swedish
 IATA ingress configuration attribution remains as documented in `config.yaml`.
+
+The broker builds a local patch of the crates.io `rmqtt` 0.24.0 package.
+The published archive has SHA-256 `cfcb1b8c14ed8f7111a1a5abdf059b4fd42f11b2c3feceadb386f2aca7b27fc8`
+and records upstream commit `0bcef5df967441e6fe7ab587fdc2ceb5e788e5df`.
+The upstream repository's MIT license accompanies the vendored source.
+[Upstream license](vendor/rmqtt/LICENSE) · [Local changes against the registry archive](vendor/rmqtt.patch)
+
+The patch adds a recipient-aware delivery decision before packet-ID allocation,
+preserves original inflight content for reauthorization, pins router and retained
+senders to the matched session, and isolates client-ID takeover by exact
+authenticated username. It reports failed handshakes for admission cleanup,
+preserves the original retained-clear indicator on live deliveries, and aligns
+topic matching for empty levels and the leading dollar-sign rule.

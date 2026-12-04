@@ -9,10 +9,15 @@ auth:
 
 subscribers:
   default_max_connections: 2
+  policies:
+    smoke_operator:
+      subscribe: ["meshcore/STO/+/serial/commands"]
+      publish: ["meshcore/STO/+/serial/commands"]
+      redact: {}
   users:
-    - username: smoke-admin
+    - username: smoke-operator
       password: smoke-password
-      role: 1
+      policy: smoke_operator
       max_connections: 2
 
 iata:

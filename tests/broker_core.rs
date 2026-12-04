@@ -3,9 +3,7 @@ use base64::Engine;
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
-use meshcore_mqtt_broker::config::{
-    Config, MeshcoreIoConfig, Subscriber, SubscriberRole, TargetMqttConfig,
-};
+use meshcore_mqtt_broker::config::{Config, MeshcoreIoConfig, TargetMqttConfig};
 use meshcore_mqtt_broker::meshcore_io::{
     MeshcoreIoRuntime, MeshcorePoster, PosterResult, UploadJob,
 };
@@ -87,32 +85,9 @@ async fn start_broker_with_integrations(
         broker_name: "integration".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
-        subscribers: HashMap::from([
-            (
-                "full".into(),
-                Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::FullAccess,
-                    max_connections: 2,
-                },
-            ),
-            (
-                "limited".into(),
-                Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::Limited,
-                    max_connections: 2,
-                },
-            ),
-            (
-                "admin".into(),
-                Subscriber {
-                    password: "secret".into(),
-                    role: SubscriberRole::Admin,
-                    max_connections: 2,
-                },
-            ),
-        ]),
+        subscribers: Config::load("tests/fixtures/subscriber-policies.yaml")
+            .unwrap()
+            .subscribers,
         allowed_iata: HashSet::from(["GOT".into(), "MMX".into(), "STO".into()]),
         secondary_iata: HashMap::from([("ARN".into(), "STO".into())]),
         allow_test_ingress: false,
@@ -395,7 +370,11 @@ fn decode_remaining(bytes: &[u8]) -> (usize, usize) {
 }
 
 fn observer_identity() -> (String, String) {
-    let signing_key = SigningKey::from_bytes(&[9; 32]);
+    observer_with_seed(9)
+}
+
+fn observer_with_seed(seed: u8) -> (String, String) {
+    let signing_key = SigningKey::from_bytes(&[seed; 32]);
     let public_key = hex::encode_upper(signing_key.verifying_key().to_bytes());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1317,4 +1296,509 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     let mut new_late = connect(replacement.port, "fresh-ram", "full", "secret").await;
     assert_eq!(subscribe(&mut new_late, 1, &topic).await, 0);
     assert_no_packet(&mut new_late).await;
+}
+
+async fn qos1_publish(socket: &mut Socket, topic: &str, data: &[u8], retain: bool) {
+    socket
+        .send(Message::Binary(
+            mqtt_publish_qos1(7, topic, data, retain).into(),
+        ))
+        .await
+        .unwrap();
+    read_puback(socket, 7).await;
+}
+
+#[tokio::test]
+async fn named_policies_scope_live_delivery_retained_replay_and_commands() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (a, t) = observer_identity();
+    let (b, u) = observer_with_seed(10);
+    let mut obs = connect(broker.port, "observer-a", &format!("v1_{a}"), &t).await;
+    let mut other = connect(broker.port, "observer-b", &format!("v1_{b}"), &u).await;
+    let mut regional = connect(broker.port, "subscriber-r", "regional", "secret").await;
+    let mut device = connect_path(broker.port, "/mqtt", "subscriber-d", "device", "secret").await;
+    let mut writer = connect(broker.port, "subscriber-w", "writer", "secret").await;
+    assert_eq!(subscribe(&mut writer, 1, "#").await, 0x80);
+    for reader in [&mut regional, &mut device] {
+        assert_eq!(subscribe(reader, 1, "#").await, 0);
+    }
+    assert_eq!(subscribe(&mut regional, 2, "$share/group/#").await, 0x80);
+    let command = format!("meshcore/STO/{a}/serial/commands");
+    let remote_cmd = format!("meshcore/GOT/{b}/serial/commands");
+    let public = format!("meshcore/STO/{a}/packets");
+    let remote = format!("meshcore/GOT/{b}/vendor/extension");
+    let public_data = format!(r#"{{"origin_id":"{a}","RSSI":-40,"id":1}}"#);
+    let remote_data = format!(r#"{{"origin_id":"{b}"}}"#);
+    assert_eq!(subscribe(&mut obs, 1, &command).await, 0);
+    assert_eq!(subscribe(&mut other, 1, &remote_cmd).await, 0);
+    qos1_publish(
+        &mut regional,
+        &format!("meshcore/sto/{}/serial/commands", a.to_lowercase()),
+        b"read",
+        true,
+    )
+    .await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut obs).await),
+        (command.clone(), b"read".to_vec())
+    );
+    // A denied retained write cannot become a live command or a retained replay.
+    publish_with_retain(&mut regional, &remote_cmd, b"denied", true).await;
+    qos1_publish(&mut writer, &remote_cmd, b"sentinel", false).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut other).await),
+        (remote_cmd.clone(), b"sentinel".to_vec())
+    );
+    qos1_publish(&mut other, &remote, remote_data.as_bytes(), true).await;
+    let response = format!("meshcore/STO/{a}/serial/responses");
+    qos1_publish(&mut obs, &response, b"a.b.c", false).await;
+    qos1_publish(&mut obs, &public, public_data.as_bytes(), true).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut regional).await),
+        (response, b"a.b.c".to_vec())
+    );
+    let (topic, payload) = decode_publish(&read_packet(&mut regional).await);
+    assert_eq!(topic, public);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&payload).unwrap(),
+        serde_json::json!({"origin_id":a,"id":1})
+    );
+    assert_eq!(
+        decode_publish(&read_packet(&mut device).await),
+        (public.clone(), public_data.into_bytes())
+    );
+    let mut replay = connect(broker.port, "replay", "regional", "secret").await;
+    assert_eq!(subscribe(&mut replay, 1, "meshcore/#").await, 0);
+    let pkt = read_packet(&mut replay).await;
+    assert_eq!(pkt[0] & 1, 1);
+    assert_eq!(decode_publish(&pkt), (public.clone(), payload));
+    let mut admin = connect(broker.port, "replay-admin", "admin", "secret").await;
+    assert_eq!(subscribe(&mut admin, 1, "#").await, 0);
+    let mut retained = HashSet::new();
+    for _ in 0..3 {
+        retained.insert(decode_publish(&read_packet(&mut admin).await).0);
+    }
+    assert_eq!(retained, HashSet::from([command, remote, public.clone()]));
+    qos1_publish(&mut obs, &public, b"", true).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut replay).await),
+        (public, vec![])
+    );
+}
+
+fn local_publish(
+    topic: &str,
+    qos: rmqtt::codec::types::QoS,
+    data: &'static [u8],
+) -> rmqtt::types::Publish {
+    rmqtt::types::CodecPublish {
+        topic: topic.to_owned().into(),
+        payload: Bytes::from_static(data),
+        qos,
+        retain: false,
+        dup: false,
+        packet_id: None,
+        properties: None,
+    }
+    .into()
+}
+
+async fn session(broker: &Broker, client: &str) -> rmqtt::session::Session {
+    broker
+        .scx
+        .extends
+        .shared()
+        .await
+        .entry(rmqtt::types::Id::from(0, client.to_owned().into()))
+        .session()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn direct_delivery_drop_precedes_packet_id_and_inflight_registration() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let mut socket = connect(broker.port, "destination", "limited", "secret").await;
+    assert_eq!(subscribe(&mut socket, 1, "#").await, 0);
+    let dest = session(&broker, "destination").await;
+    let entry = broker.scx.extends.shared().await.entry(dest.id.clone());
+    let from = From::from_system(dest.id.clone());
+    let base = format!("meshcore/STO/{}", observer_identity().0);
+    for qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
+        for (sub, data) in [
+            ("serial/commands", &b"private"[..]),
+            ("neighbors", br#"{"neighbors":1}"#),
+        ] {
+            entry
+                .publish(
+                    from.clone(),
+                    local_publish(&format!("{base}/{sub}"), qos, data),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    entry
+        .publish(
+            from,
+            local_publish("heartbeat/", QoS::AtLeastOnce, b"sentinel"),
+        )
+        .await
+        .unwrap();
+    let received = read_packet(&mut socket).await;
+    assert_eq!(
+        decode_publish(&received),
+        ("heartbeat/".into(), b"sentinel".to_vec())
+    );
+    assert_eq!(wire_packet_id(&received), 1);
+    assert_eq!(dest.out_inflight().read().await.len(), 1);
+}
+
+fn wire_packet_id(packet: &[u8]) -> u16 {
+    let (_, n) = decode_remaining(&packet[1..]);
+    let body = &packet[1 + n..];
+    let i = 2 + usize::from(u16::from_be_bytes([body[0], body[1]]));
+    u16::from_be_bytes([body[i], body[i + 1]])
+}
+
+async fn persistent_connect(
+    port: u16,
+    id: &str,
+    user: &str,
+    v5: bool,
+    clean: bool,
+    present: bool,
+) -> Socket {
+    let mut s = websocket_path(port, if v5 { "/mqtt" } else { "/" }).await;
+    let mut body = b"\0\x04MQTT".to_vec();
+    body.extend([if v5 { 5 } else { 4 }, 0xc0 | (u8::from(clean) << 1), 0, 30]);
+    if v5 {
+        body.extend([5, 0x11, 0, 0, 0, 60]);
+    }
+    for t in [id, user, "secret"] {
+        put_utf8(&mut body, t);
+    }
+    s.send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut s).await;
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(ack[0], 0x20);
+    assert_eq!(
+        &ack[1 + n..3 + n],
+        &[u8::from(present), 0],
+        "{id}, {user}, v5={v5}, clean={clean}"
+    );
+    s
+}
+
+async fn protocol_subscribe(s: &mut Socket, filter: &str, v5: bool, qos: u8) -> u8 {
+    let mut body = vec![0, 1];
+    if v5 {
+        body.push(0);
+    }
+    put_utf8(&mut body, filter);
+    body.push(qos);
+    s.send(Message::Binary(packet(0x82, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(s).await;
+    assert_eq!(ack[0], 0x90);
+    *ack.last().unwrap()
+}
+
+#[tokio::test]
+async fn same_identity_resumes_and_cross_identity_discards_all_protocol_state() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        for (previous, next, clean) in [
+            ("admin", "limited", false),
+            ("limited", "regional", false),
+            ("regional", "admin", true),
+            ("limited", "admin", false),
+        ] {
+            let client = format!("{previous}-{next}");
+            let mut first =
+                persistent_connect(broker.port, &client, previous, v5, false, false).await;
+            let name = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+            assert_eq!(protocol_subscribe(&mut first, &name, v5, 2).await, 2);
+            let dest = session(&broker, &client).await;
+            let from = From::from_system(dest.id.clone());
+            let emit = |qos, bytes| {
+                let from = from.clone();
+                let name = name.clone();
+                let scx = broker.scx.clone();
+                async move {
+                    scx.extends
+                        .shared()
+                        .await
+                        .forwards(None, from, local_publish(&name, qos, bytes))
+                        .await
+                        .unwrap();
+                }
+            };
+            emit(QoS::AtLeastOnce, b"unacked").await;
+            let qos1 = read_packet(&mut first).await;
+            assert_eq!(qos1[0], 0x32);
+            emit(QoS::ExactlyOnce, b"await-pubrec").await;
+            assert_eq!(read_packet(&mut first).await[0], 0x34);
+            emit(QoS::ExactlyOnce, b"await-pubcomp").await;
+            let id = wire_packet_id(&read_packet(&mut first).await).to_be_bytes();
+            first
+                .send(Message::Binary(vec![0x50, 2, id[0], id[1]].into()))
+                .await
+                .unwrap();
+            assert_eq!(read_packet(&mut first).await[0], 0x62);
+            drop(first);
+            timeout(Duration::from_secs(2), async {
+                while dest.connected().await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            emit(QoS::AtLeastOnce, b"offline").await;
+            let mut resumed =
+                persistent_connect(broker.port, &client, previous, v5, false, true).await;
+            let mut headers = Vec::new();
+            for _ in 0..4 {
+                headers.push(read_packet(&mut resumed).await[0]);
+            }
+            headers.sort();
+            assert_eq!(headers, [0x32, 0x3a, 0x3c, 0x62]);
+            drop(resumed);
+            let offline = session(&broker, &client).await;
+            timeout(Duration::from_secs(2), async {
+                while offline.connected().await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            emit(QoS::AtLeastOnce, b"old-queue").await;
+            let mut replaced =
+                persistent_connect(broker.port, &client, next, v5, clean, false).await;
+            let new_session = session(&broker, &client).await;
+            assert_eq!(
+                new_session
+                    .subscriptions()
+                    .await
+                    .unwrap()
+                    .read()
+                    .await
+                    .len(),
+                0
+            );
+            assert_eq!(new_session.out_inflight().read().await.len(), 0);
+            emit(QoS::AtLeastOnce, b"old-subscription").await;
+            assert_eq!(protocol_subscribe(&mut replaced, &name, v5, 0).await, 0);
+            emit(QoS::AtMostOnce, b"sentinel").await;
+            let data = read_packet(&mut replaced).await;
+            assert_eq!(data[0], 0x30);
+            assert!(data.ends_with(b"sentinel"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_replay_callback_and_fanout_snapshot_cannot_enqueue_after_takeover() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let mut broker = start_broker_with_heartbeat(None).await;
+    let client = "replay-generation";
+    let mut old = connect(broker.port, client, "full", "secret").await;
+    assert_eq!(subscribe(&mut old, 1, "#").await, 0);
+    let original = session(&broker, client).await;
+    let scx = broker.scx.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let callback = {
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            let from = From::from_system(original.id.clone());
+            let p = local_publish("heartbeat/", QoS::AtLeastOnce, b"stale");
+            let routes = scx
+                .extends
+                .router()
+                .await
+                .matches(original.id.clone(), &p.topic)
+                .await
+                .unwrap();
+            let rels = routes.into_values().flatten().collect::<Vec<_>>();
+            assert_eq!(rels.len(), 1);
+            let entry = scx.extends.shared().await.entry(original.id.clone());
+            barrier.wait().await;
+            barrier.wait().await;
+            assert!(entry.publish(from.clone(), p.clone()).await.is_err());
+            assert!(
+                scx.extends
+                    .shared()
+                    .await
+                    .forwards_to(from, &p, rels, None)
+                    .await
+                    .is_err()
+            );
+        })
+    };
+    barrier.wait().await;
+    let mut replacement = connect(broker.port, client, "limited", "secret").await;
+    barrier.wait().await;
+    callback.await.unwrap();
+    assert_eq!(subscribe(&mut replacement, 1, "heartbeat/").await, 0);
+    broker.spawn_heartbeat(Duration::from_secs(30));
+    let (topic, payload) = decode_publish(&read_packet(&mut replacement).await);
+    assert_eq!(topic, "heartbeat/");
+    assert_ne!(payload, b"stale");
+}
+
+#[tokio::test]
+async fn mqtt5_recipient_projection_strips_publisher_properties_on_live_and_replay() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (key, token) = observer_identity();
+    let mut observer = websocket_path(broker.port, "/mqtt").await;
+    let mut body = b"\0\x04MQTT\x05\xc2\0\x1e\0".to_vec();
+    for field in ["v5-source", &format!("v1_{key}"), &token] {
+        put_utf8(&mut body, field);
+    }
+    observer
+        .send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut observer).await[0], 0x20);
+    let mut limited =
+        persistent_connect(broker.port, "private-fields", "limited", true, true, false).await;
+    let mut full = persistent_connect(broker.port, "full-fields", "full", true, true, false).await;
+    let topic = format!("meshcore/STO/{key}/PACKETS");
+    for socket in [&mut limited, &mut full] {
+        assert_eq!(protocol_subscribe(socket, "#", true, 0).await, 0);
+    }
+    let mut props = vec![2, 0, 0, 0, 60, 0x26]; // Message Expiry Interval and User Property
+    put_utf8(&mut props, "annotation");
+    put_utf8(&mut props, "private text");
+    props.push(8);
+    put_utf8(&mut props, "private/reply");
+    props.push(9);
+    put_bytes(&mut props, b"private correlation");
+    let payload = format!(r#"{{"origin_id":"{key}","rSsI":-3,"RSSI":-2,"ok":true}}"#);
+    let mut msg = vec![];
+    put_utf8(&mut msg, &topic);
+    encode_remaining(props.len(), &mut msg);
+    msg.extend(props);
+    msg.extend_from_slice(payload.as_bytes());
+    observer
+        .send(Message::Binary(packet(0x31, msg).into()))
+        .await
+        .unwrap();
+    let full_pkt = read_packet(&mut full).await;
+    let (_, body) = decode_publish(&full_pkt);
+    let (n, i) = decode_remaining(&body);
+    assert_eq!(&body[n + i..], payload.as_bytes());
+    for name in [&b"annotation"[..], b"private/reply", b"private correlation"] {
+        assert!(body[i..i + n].windows(name.len()).any(|w| w == name));
+    }
+    let mut replay =
+        persistent_connect(broker.port, "v5-replay", "limited", true, true, false).await;
+    assert_eq!(protocol_subscribe(&mut replay, &topic, true, 0).await, 0);
+    for (socket, retain) in [(&mut limited, 0), (&mut replay, 1)] {
+        let pkt = read_packet(socket).await;
+        assert_eq!(pkt[0] & 1, retain);
+        let (actual, body) = decode_publish(&pkt);
+        assert_eq!(actual, topic);
+        assert_eq!(&body[..2], &[5, 2]);
+        assert!((1..=60).contains(&u32::from_be_bytes(body[2..6].try_into().unwrap())));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body[6..]).unwrap(),
+            serde_json::json!({"origin_id":key,"ok":true})
+        );
+    }
+    let mut writer =
+        persistent_connect(broker.port, "v5-writer", "writer", true, true, false).await;
+    assert_eq!(protocol_subscribe(&mut writer, "#", true, 1).await, 0x87);
+}
+
+#[tokio::test]
+async fn scoped_subscriber_wills_enforce_command_acl_before_retention() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let key = observer_identity().0;
+    let allowed = format!("meshcore/STO/{key}/serial/commands");
+    let denied = format!("meshcore/GOT/{key}/serial/commands");
+    let mut monitor = connect(broker.port, "will-monitor", "admin", "secret").await;
+    assert_eq!(subscribe(&mut monitor, 1, "#").await, 0);
+    for (id, user, topic) in [
+        ("wrong-region", "regional", &denied),
+        ("read-only", "limited", &allowed),
+        ("command", "regional", &allowed),
+    ] {
+        let mut s = websocket(broker.port).await;
+        s.send(Message::Binary(
+            mqtt_connect_with_will(id, user, "secret", topic, id.as_bytes(), true).into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_packet(&mut s).await, vec![0x20, 2, 0, 0]);
+        let dest = session(&broker, id).await;
+        drop(s);
+        timeout(Duration::from_secs(2), async {
+            while broker
+                .scx
+                .extends
+                .shared()
+                .await
+                .entry(dest.id.clone())
+                .id_same()
+                == Some(true)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        decode_publish(&read_packet(&mut monitor).await),
+        (allowed.clone(), b"command".to_vec())
+    );
+    let values = broker
+        .scx
+        .extends
+        .retain()
+        .await
+        .get(&"#".into())
+        .await
+        .unwrap();
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].0.as_str(), allowed);
+    assert_eq!(values[0].1.publish.payload.as_ref(), b"command");
+}
+
+#[tokio::test]
+async fn malformed_retained_projection_is_dropped_and_full_value_survives() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (key, token) = observer_identity();
+    let mut obs = connect(broker.port, "shape-source", &format!("v1_{key}"), &token).await;
+    let bad = format!("meshcore/STO/{key}/neighbors");
+    let good = format!("meshcore/STO/{key}/status");
+    let malformed = format!(r#"{{"origin_id":"{key}","Neighbors":42}}"#);
+    let status = format!(r#"{{"origin_id":"{key}"}}"#);
+    qos1_publish(&mut obs, &bad, malformed.as_bytes(), true).await;
+    qos1_publish(&mut obs, &good, status.as_bytes(), true).await;
+    let mut limited = connect(broker.port, "shape-reader", "limited", "secret").await;
+    assert_eq!(subscribe(&mut limited, 1, "#").await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut limited).await),
+        (good, status.into_bytes())
+    );
+    let mut full = connect(broker.port, "shape-control", "full", "secret").await;
+    assert_eq!(subscribe(&mut full, 1, &bad).await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut full).await),
+        (bad.clone(), malformed.into_bytes())
+    );
+    qos1_publish(&mut obs, &bad, b"", true).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut limited).await),
+        (bad, vec![])
+    );
 }

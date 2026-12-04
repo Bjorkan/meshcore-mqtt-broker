@@ -67,10 +67,10 @@ subscribers:
   users:
     - username: viewer
       password: "replace-this-with-a-long-unique-password"
-      role: 3
+      policy: 3
 ```
 
-Change the sample password before starting the broker. The roles are explained [below](#subscriber-access-levels).
+Change the sample password before starting the broker. The built-in policies are explained [below](#subscriber-access-levels).
 
 If you are connecting an actual MeshCore observer, also set `auth.expected_audience` to the audience expected by that observer's authentication token. The included `mqtt.yourdomain.com` value is only a placeholder. The `auth.expected_audience` setting must be present.
 
@@ -154,15 +154,42 @@ Common subtopics include `status`, `packets`, and `neighbors`.
 
 ### Subscriber access levels
 
-Each subscriber account is configured in `config.yaml`:
+Assign each account one `policy` under `subscribers.users`. Existing configurations using `role: 1`, `2` or `3` continue to work, including quoted numeric roles. Omitting both settings selects policy 3. Specifying both is a startup error.
 
-| Role | Value | Intended use |
+| Built-in policy | Read access | Publish access |
 | --- | --- | --- |
-| **LIMITED** | `3` | Read public messages with certain detailed fields removed |
-| **FULL_ACCESS** | `2` | Read public messages with their full payloads |
-| **ADMIN** | `1` | Administration and private-topic access, including sending serial commands |
+| `1` (ADMIN) | Public and private observer topics, heartbeat and explicitly subscribed `$SYS` topics | Serial commands |
+| `2` (FULL_ACCESS, used by Beacon) | Full public observer data, including extension topics, and heartbeat | None |
+| `3` (LIMITED, default) | Policy 2 topics with detailed status and signal fields removed | None |
 
-For most dashboards and monitoring clients, start with **LIMITED (`3`)**. Subscriber accounts are read-only unless they have the administrator role. Administrators should be trusted and used sparingly.
+The broker supplies these three policies on every startup. The template shows their reserved definitions. To change access, create a named policy with all three settings. Names start with an ASCII letter and contain up to 64 letters, digits, underscores or hyphens. Names and ACL filters are case-sensitive. Empty grant lists deny the corresponding operation.
+
+```yaml
+subscribers:
+  default_max_connections: 2
+  policies:
+    local_dashboard:
+      subscribe: ["meshcore/JKG/#", "heartbeat/"]
+      publish: []
+      redact:
+        "meshcore/+/+/packets": [snr, rssi, score]
+  users:
+    - username: dashboard
+      password: "<replace-with-unique-secret>"
+      policy: local_dashboard
+```
+
+For one observer, replace the key wildcard with its full 64-character uppercase public key. MQTT `+` matches one level, including an empty level. A final `#` matches zero or more levels. The trailing slash in `heartbeat/` matters. Clients with a read grant can subscribe to ordinary filters such as `#` or an inaccessible exact topic and receive a successful SUBACK. Each live delivery, retained replay and resumed PUBLISH still requires permission for the concrete topic. Shared subscriptions are disabled.
+
+A wildcard such as `meshcore/JKG/#` includes public extension topics. Reading `serial`, `internal` or `error` requires a matching grant naming that fourth level literally, except for built-in administrator access. For example, grant `meshcore/JKG/+/serial/responses` to read responses in JKG. Subscribe separately to `$SYS/#` for system messages. The deprecated `raw` namespace and the denied-Will sink are inaccessible to every account.
+
+A publish grant can delegate serial commands to allowed primary IATAs. Use `meshcore/JKG/+/serial/commands` for a regional operator. Commands and Wills share the 4,096-byte limit and policy checks. A retained command can execute again when an observer reconnects. Clear it by publishing an authorized empty retained message on that same topic.
+
+Redaction combines matching paths. Use a field name, a dotted path such as `stats.battery`, or an array selector such as `neighbors[*].snr`. A terminal `[*]` clears the array. Redaction compares field keys and the MeshCore subtopic using ASCII-insensitive matching. Missing fields are allowed. A matching rule drops malformed JSON, duplicate keys, non-object payloads and incompatible field shapes for that recipient. Authorized retained clears still pass. Use `redact: {}` for the original payload.
+
+Each policy supports 128 filters across the three settings and 256 selectors total. A selector supports 16 segments and 256 bytes. Traversal has a 65,536-unit budget per delivery, counting one unit per visited object plus one per key on each validation or removal pass. Exceeding it drops that copy. For a redacted topic the broker also removes MQTT 5 User Properties, Response Topic and Correlation Data. Other payload fields, raw packet bytes, extension payloads and other MQTT properties can still carry sensitive information. Target MQTT and MeshCore.io receive their independently authorized original input.
+
+An MQTT 3.1.1 or MQTT 5 persistent session can resume under the same exact authenticated username. Reusing the client ID with another username replaces the session, clears its subscriptions, offline queue and inflight packets, and reports Session Present false. This also applies to a different spelling of the same observer key. A client-ID collision can still disconnect the previous connection.
 
 MeshCore **observers** use a different sign-in method: a username in the form `v1_<64-character-public-key>` and a signed MeshCore token as the password. They must publish under their own public key and an allowed IATA area code. These credentials are supplied by the observer's configuration; they are **not** created as ordinary `subscribers.users` accounts.
 
@@ -174,6 +201,7 @@ The complete configuration template is [config.yaml](config.yaml). These are the
 | --- | --- |
 | `mqtt.host` / `mqtt.ws_port` | Local address and port on which the broker listens |
 | `auth.expected_audience` | Audience validation for observer authentication; required even when intentionally set to `""` |
+| `subscribers.policies` | Named subscribe, publish and redaction rules |
 | `subscribers.users` | Accounts used by dashboards, tools, and other MQTT readers |
 | `subscribers.default_max_connections` | Default simultaneous-connection limit per subscriber |
 | `allowed_iata` | Geographic codes from which observers may publish |

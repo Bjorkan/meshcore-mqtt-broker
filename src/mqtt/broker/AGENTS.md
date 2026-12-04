@@ -12,6 +12,8 @@ the pure auth and policy modules. Follow the parent MQTT instructions.
 - `retained.rs` is RAM-only: incoming RETAIN controls store/replace/clear,
   explicit MQTT 5 expiry is honored, and there is no implicit TTL or topic
   cap. LIMITED projection happens at delivery, never by mutating stored data.
+- The final BeforeDelivery hook authorizes the actual session and returns an explicit
+  drop on policy or redaction failure. Preserve this gate through shutdown.
 - `router.rs` applies policy to RMQTT relations, including stale observers
   receiving only their own error notification. `status_guard.rs` preserves
   per-key timestamp ordering and bounded process-local state.

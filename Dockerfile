@@ -2,6 +2,7 @@ FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY vendor/rmqtt ./vendor/rmqtt
 COPY src ./src
 RUN set -eux; \
   cargo build --locked --release; \

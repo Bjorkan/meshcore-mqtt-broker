@@ -1,20 +1,19 @@
 use super::notifications::DenialNotifier;
 use super::router::DENIED_WILL_SINK_TOPIC;
 use super::status_guard::StatusGuard;
-use crate::config::{Config, SubscriberRole};
+use crate::config::{Config, Projection};
 use crate::meshcore_io::MeshcoreIoRuntime;
 use crate::mqtt::auth::{AuthService, ObserverOwnership, Principal, principal_from_username};
 use crate::mqtt::errors::ObserverError;
 use crate::mqtt::policy::{
-    authorize_publish_with_retain, authorize_subscribe, filter_limited_payload,
-    parse_meshcore_topic,
+    authorize_publish_with_retain, authorize_subscribe, parse_meshcore_topic, recipient_allows,
 };
 use crate::target_mqtt::TargetBridge;
 use async_trait::async_trait;
 use bytes::Bytes;
 use rmqtt::codec::v5::SubscribeAckReason;
 use rmqtt::context::ServerContext;
-use rmqtt::hook::{Handler, HookResult, Parameter, Register, ReturnType, Type};
+use rmqtt::hook::{DeliveryDecision, Handler, HookResult, Parameter, Register, ReturnType, Type};
 use rmqtt::types::{AuthResult, FromType, Publish, PublishAclResult, SubscribeReturn};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -67,10 +66,11 @@ impl MeshcoreHandler {
         let register = self.scx.extends.hook_mgr().register();
         for typ in [
             Type::ClientAuthenticate,
+            Type::HandshakeFailed,
             Type::ClientSubscribeCheckAcl,
             Type::MessagePublishCheckAcl,
             Type::MessagePublish,
-            Type::MessageDelivered,
+            Type::BeforeDelivery,
             Type::ClientDisconnected,
             Type::SessionTerminated,
         ] {
@@ -126,6 +126,71 @@ impl MeshcoreHandler {
         Ok(changed)
     }
 
+    fn delivery_decision(
+        &self,
+        id: &rmqtt::types::Id,
+        from: &rmqtt::types::From,
+        publish: &Publish,
+    ) -> DeliveryDecision {
+        let Some(principal) = self.principal(id.username_ref()) else {
+            return DeliveryDecision::Drop;
+        };
+        let owns = match &principal {
+            Principal::Publisher { public_key } => {
+                self.auth.is_observer_owner(public_key, &id.to_string())
+            }
+            _ => true,
+        };
+        let topic = publish.topic.as_ref();
+        if !recipient_allows(
+            &self.config,
+            &principal,
+            topic,
+            owns,
+            matches!(from.typ(), FromType::System),
+        ) {
+            return DeliveryDecision::Drop;
+        }
+        let Principal::Subscriber { policy, .. } = principal else {
+            return DeliveryDecision::Unchanged;
+        };
+        match policy.projection(
+            topic,
+            &publish.payload,
+            publish.retained_clear || publish.retain,
+        ) {
+            Err(()) => DeliveryDecision::Drop,
+            Ok(Projection::Unchanged) => DeliveryDecision::Unchanged,
+            Ok(Projection::Filtered(payload)) => {
+                let mut filtered = publish.clone();
+                if let Some(payload) = payload {
+                    filtered.payload = payload.into();
+                }
+                if let Some(props) = &mut filtered.properties {
+                    props.user_properties.clear();
+                    props.response_topic = None;
+                    props.correlation_data = None;
+                }
+                DeliveryDecision::Replace(filtered)
+            }
+        }
+    }
+
+    fn release(&self, id: &rmqtt::types::Id) {
+        let connection_id = id.to_string();
+        let principal = self.principal(id.username_ref());
+        self.auth.release(&connection_id, id.username_ref());
+        if let Some(Principal::Publisher { public_key }) = principal {
+            let mut sessions = self
+                .observer_sessions
+                .lock()
+                .expect("observer session lock");
+            if sessions.get(&public_key) == Some(id) {
+                sessions.remove(&public_key);
+            }
+        }
+    }
+
     fn validate_status(
         &self,
         principal: &Principal,
@@ -170,7 +235,7 @@ impl Handler for MeshcoreHandler {
                     .authenticate(&info.id().to_string(), username, password, now)
                 {
                     Ok(principal) => {
-                        tracing::info!(client = %info.id(), ?principal, "client authenticated");
+                        tracing::info!(client = %info.id(), "client authenticated");
                         if let Principal::Publisher { public_key } = &principal {
                             let previous = self
                                 .observer_sessions
@@ -178,13 +243,9 @@ impl Handler for MeshcoreHandler {
                                 .expect("observer session lock")
                                 .insert(public_key.clone(), info.id().clone());
                             if let Some(previous) =
-                                previous.filter(|id| id.to_string() != info.id().to_string())
+                                previous.filter(|id| id.client_id != info.id().client_id)
                             {
-                                let mut entry =
-                                    self.scx.extends.shared().await.entry(previous.clone());
-                                if let Err(error) = entry.kick(true, true, false).await {
-                                    tracing::warn!(client = %previous, %error, "could not close replaced observer connection");
-                                }
+                                super::kick_session(&self.scx, previous).await;
                             }
                         }
                         (
@@ -336,7 +397,11 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::MessagePublish(Some(session), _, publish) => {
                 let Some(principal) = self.principal(session.id.username_ref()) else {
-                    return (false, Some(HookResult::Publish((*publish).clone())));
+                    let mut denied = (*publish).clone();
+                    denied.topic = DENIED_WILL_SINK_TOPIC.into();
+                    denied.payload = Bytes::new();
+                    denied.retain = false;
+                    return (false, Some(HookResult::Publish(denied)));
                 };
                 let owns = match &principal {
                     Principal::Publisher { public_key } => self
@@ -350,40 +415,17 @@ impl Handler for MeshcoreHandler {
                     (false, None)
                 }
             }
-            Parameter::MessageDelivered(session, _, publish) => {
-                let principal = self.principal(session.id.username_ref());
-                if matches!(
-                    principal,
-                    Some(Principal::Subscriber {
-                        role: SubscriberRole::Limited,
-                        ..
-                    })
-                ) && let Some(payload) =
-                    filter_limited_payload(publish.topic.as_ref(), publish.payload.as_ref())
-                {
-                    let mut filtered = (*publish).clone();
-                    filtered.payload = Bytes::from(payload);
-                    return (false, Some(HookResult::Publish(filtered)));
-                }
+            Parameter::BeforeDelivery(session, from, publish) => {
+                let decision = self.delivery_decision(&session.id, from, publish);
+                (false, Some(HookResult::Delivery(decision)))
+            }
+            Parameter::HandshakeFailed(id) => {
+                self.release(id);
                 (true, acc)
             }
             Parameter::ClientDisconnected(session, _)
             | Parameter::SessionTerminated(session, _) => {
-                let connection_id = session.id.to_string();
-                let principal = self.principal(session.id.username_ref());
-                self.auth.release(&connection_id, session.id.username_ref());
-                if let Some(Principal::Publisher { public_key }) = principal {
-                    let mut sessions = self
-                        .observer_sessions
-                        .lock()
-                        .expect("observer session lock");
-                    if sessions
-                        .get(&public_key)
-                        .is_some_and(|id| id == &session.id)
-                    {
-                        sessions.remove(&public_key);
-                    }
-                }
+                self.release(&session.id);
                 (true, acc)
             }
             _ => (true, acc),

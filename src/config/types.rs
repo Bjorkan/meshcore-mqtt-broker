@@ -11,11 +11,8 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("could not parse configuration {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        source: yaml_serde::Error,
-    },
+    #[error("could not parse configuration {path}{location}")]
+    Parse { path: PathBuf, location: String },
     #[error("invalid configuration: {0}")]
     Invalid(String),
 }
@@ -196,15 +193,8 @@ impl Default for MeshcoreIoConfig {
 #[derive(Clone, Eq, PartialEq)]
 pub struct Subscriber {
     pub password: String,
-    pub role: SubscriberRole,
+    pub policy: std::sync::Arc<super::AccessPolicy>,
     pub max_connections: usize,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubscriberRole {
-    Admin = 1,
-    FullAccess = 2,
-    Limited = 3,
 }
 
 impl fmt::Debug for Subscriber {
@@ -212,7 +202,7 @@ impl fmt::Debug for Subscriber {
         formatter
             .debug_struct("Subscriber")
             .field("password", &"<redacted>")
-            .field("role", &self.role)
+            .field("policy", &self.policy.id())
             .field("max_connections", &self.max_connections)
             .finish()
     }

@@ -119,6 +119,38 @@
       "rustResult": "the original RETAIN bit is forwarded unchanged",
       "test": "target_network::target_retained_state_is_independent_from_local_restart",
       "intentionalDifference": "The remote target broker owns its independent retained state."
+    },
+    {
+      "id": "subscriber-policy-admission",
+      "category": "acl",
+      "legacyExpectation": "Subscriber SUBACK could reject an inaccessible topic filter",
+      "rustResult": "Any ordinary filter is admitted for accounts with read grants",
+      "test": "named_policies_scope_live_delivery_retained_replay_and_commands",
+      "intentionalDifference": "Concrete destination ACLs run on live and retained PUBLISH."
+    },
+    {
+      "id": "recipient-projection",
+      "category": "acl",
+      "legacyExpectation": "Legacy projection handled standard LIMITED fields",
+      "rustResult": "Case variants are removed and invalid matching payloads are dropped",
+      "test": "malformed_retained_projection_is_dropped_and_full_value_survives",
+      "intentionalDifference": "Fail closed on ambiguous or incompatible data. MQTT 5 filtered copies also omit user properties, response topic and correlation data."
+    },
+    {
+      "id": "session-identity",
+      "category": "acl",
+      "legacyExpectation": "Legacy roles did not specify cross-account session resumption",
+      "rustResult": "Client-ID reuse with another username starts a clean session",
+      "test": "same_identity_resumes_and_cross_identity_discards_all_protocol_state",
+      "intentionalDifference": "Subscriptions, offline messages and QoS protocol state belong to the authenticated identity."
+    },
+    {
+      "id": "delegated-private-routes",
+      "category": "acl",
+      "legacyExpectation": "Private topics required an administrator",
+      "rustResult": "Named policies can explicitly delegate protected roots and scoped commands",
+      "test": "named_policies_scope_live_delivery_retained_replay_and_commands",
+      "intentionalDifference": "Generic grants remain public. Invalid namespaces and mixed-case protected topics are checked on all deliveries."
     }
   ]
 }

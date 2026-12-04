@@ -6,6 +6,12 @@ Use GitHub private vulnerability reporting for
 `Bjorkan/meshcore-mqtt-broker`. Do not publish subscriber credentials,
 JWTs, signing keys, target-MQTT passwords or sensitive configuration.
 
+## Subscriber access
+
+Subscriber wildcard policies include public observer extension topics. Scope private grants to the intended IATA, observer key and fourth-level root. Redaction removes configured fields and three publisher-controlled MQTT 5 properties on the recipient copy. Other fields, including raw radio packets, remain visible. Review each integration's access independently. A retained serial command can replay after reconnect and requires an authorized retained clear. Keep subscriber credentials and control-plane grants restricted to their intended operators.
+
+The broker verifies the destination session on every outbound PUBLISH. Session takeover under another authenticated username discards subscriptions and all queued and inflight state. Clients still need distinct client IDs to avoid disconnecting each other.
+
 ## Deployment considerations
 
 - The broker listens for **plain MQTT-over-WebSocket**. Terminate public

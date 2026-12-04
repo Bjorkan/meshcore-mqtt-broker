@@ -1,4 +1,4 @@
-use crate::config::{Subscriber, SubscriberRole};
+use crate::config::{AccessPolicy, Subscriber};
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,7 @@ impl SubscriberConnections {
         username: &str,
         password: &[u8],
         subscriber: &Subscriber,
-    ) -> Result<SubscriberRole, ObserverError> {
+    ) -> Result<Arc<AccessPolicy>, ObserverError> {
         let expected = subscriber.password.as_bytes();
         let matches = expected.len() == password.len() && bool::from(expected.ct_eq(password));
         if !matches {
@@ -38,7 +38,7 @@ impl SubscriberConnections {
             ));
         }
         connections.insert(connection_id.to_owned());
-        Ok(subscriber.role)
+        Ok(subscriber.policy.clone())
     }
 
     pub(super) fn release(&self, connection_id: &str, username: &str) {

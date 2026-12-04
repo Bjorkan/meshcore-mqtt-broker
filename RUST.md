@@ -9,6 +9,9 @@ live only in process memory.
 
 Status: **in progress**
 
+- [x] Compile named subscriber policies, retain numeric role compatibility, and
+      authorize each destination session before live, retained or resumed PUBLISH.
+      Reset session state on cross-username client-ID takeover in MQTT 3.1.1 and 5.
 - [x] Keep registry credentials out of pull-request jobs; PR images receive a
       token-free high/critical Trivy scan, while authenticated digest scanning
       and publishing run only for trusted repository events.
@@ -233,7 +236,7 @@ unowned background work:
 
 | Runtime area | State/task owner | Stop admission/cancellation | Join evidence |
 | --- | --- | --- | --- |
-| RMQTT | `ServerContext` and the broker task | frontend admission closes, hooks unregister, sessions disconnect | `main` awaits the broker shutdown step with a bound |
+| RMQTT | `ServerContext` and the broker task | frontend admission closes, authorization stays active through session disconnect | `main` awaits the broker shutdown step with a bound |
 | Target MQTT | one FIFO worker owns its receiver; network sink owns its event loop | dropping the sender stops admission; shutdown drains to a deadline | worker and sink handles are joined or explicitly aborted after the deadline |
 | MeshCore.io | runtime owns ingress/upload workers and cleanup task | `stopping` rejects offers and `Notify` cancels waits/in-flight work | every stored task handle is joined by `stop()` |
 | Heartbeat/notifications | owning runtime stores each task handle | shutdown notification or explicit task stop | handles are awaited during broker shutdown |
@@ -244,7 +247,7 @@ therefore keeps the existing shared state rather than introducing a speculative
 actor or persistence layer.
 
 - RMQTT owns sockets, sessions, subscriptions, routing and retained packets
-  through `ServerContext`; shutdown stops admission, unregisters hooks, stops
+  through `ServerContext`; shutdown stops admission, keeps ACL hooks active, stops
   the broker task and explicitly disconnects the remaining sessions.
 - `ObserverOwnership` is shared only by authentication, publish ACL and route
   filtering so all three observe the same current session. Its synchronous

@@ -1,6 +1,6 @@
 use super::topics::{MeshcoreTopic, normalized_topic, parse_meshcore_topic};
 use super::{denied, denied_parsed};
-use crate::config::{Config, SubscriberRole};
+use crate::config::Config;
 use crate::mqtt::auth::Principal;
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 
@@ -33,22 +33,25 @@ pub fn authorize_publish_with_retain(
     retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     match principal {
-        Principal::Subscriber {
-            role: SubscriberRole::Admin,
-            ..
-        } => authorize_admin_publish(config, topic, payload, retain),
-        Principal::Subscriber { .. } => Err(denied(
-            Code::PublishReservedSubtopic,
-            "Subscriber clients are subscribe-only.",
-            topic,
-        )),
+        Principal::Subscriber { policy, .. } => {
+            let allowed = authorize_command_publish(config, topic, payload, retain)?;
+            if policy.can_publish(&allowed.topic) {
+                Ok(allowed)
+            } else {
+                Err(denied(
+                    Code::PublishReservedSubtopic,
+                    "Command is outside the subscriber policy.",
+                    topic,
+                ))
+            }
+        }
         Principal::Publisher { public_key } => {
             authorize_observer_publish(config, public_key, owns_observer, topic, payload, retain)
         }
     }
 }
 
-fn authorize_admin_publish(
+fn authorize_command_publish(
     config: &Config,
     topic: &str,
     payload: &[u8],
@@ -62,6 +65,7 @@ fn authorize_admin_publish(
         )
     })?;
     if !parsed.subtopic.eq_ignore_ascii_case("serial/commands")
+        || parsed.iata == "test"
         || !config.allowed_iata.contains(&parsed.iata)
     {
         return Err(denied(

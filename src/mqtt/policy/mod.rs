@@ -3,12 +3,11 @@ mod publish;
 mod subscribe;
 mod topics;
 
-pub use delivery::{delivery_allows, filter_limited_payload, route_allows};
+pub(crate) use delivery::recipient_allows;
+pub use delivery::{delivery_allows, route_allows};
 pub use publish::{AllowedPublish, authorize_publish, authorize_publish_with_retain};
 pub use subscribe::authorize_subscribe;
-pub use topics::{
-    MeshcoreTopic, is_observer_error_topic, is_private_meshcore_topic, parse_meshcore_topic,
-};
+pub use topics::{MeshcoreTopic, parse_meshcore_topic};
 
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 use topics::normalized_topic;
@@ -34,7 +33,7 @@ fn denied_parsed(code: Code, message: impl Into<String>, parsed: &MeshcoreTopic)
 mod tests {
     use super::publish::{FIRMWARE_NEIGHBORS_JSON_BUFFER_BYTES, SERIAL_MAX_BYTES};
     use super::*;
-    use crate::config::{Config, Subscriber, SubscriberRole};
+    use crate::config::{Config, Subscriber, builtin};
     use crate::mqtt::auth::Principal;
     use std::collections::{HashMap, HashSet};
     use std::net::SocketAddr;
@@ -56,7 +55,7 @@ mod tests {
                     "admin".into(),
                     Subscriber {
                         password: "x".into(),
-                        role: SubscriberRole::Admin,
+                        policy: builtin("1"),
                         max_connections: 1,
                     },
                 ),
@@ -64,7 +63,7 @@ mod tests {
                     "full".into(),
                     Subscriber {
                         password: "x".into(),
-                        role: SubscriberRole::FullAccess,
+                        policy: builtin("2"),
                         max_connections: 1,
                     },
                 ),
@@ -294,14 +293,14 @@ mod tests {
     }
 
     #[test]
-    fn subscriber_role_subscription_matrix_matches_the_previous_broker() {
+    fn subscriber_admission_accepts_ordinary_filters_and_delivery_enforces_scope() {
         let admin = Principal::Subscriber {
             username: "admin".into(),
-            role: SubscriberRole::Admin,
+            policy: builtin("1"),
         };
         let full = Principal::Subscriber {
             username: "full".into(),
-            role: SubscriberRole::FullAccess,
+            policy: builtin("2"),
         };
         assert!(authorize_subscribe(&config(), &admin, true, "$SYS/#").is_ok());
         for accepted in [
@@ -322,10 +321,60 @@ mod tests {
             &format!("meshcore/STO/{KEY}/serial/#"),
         ] {
             assert!(
-                authorize_subscribe(&config(), &full, true, denied_topic).is_err(),
+                authorize_subscribe(&config(), &full, true, denied_topic).is_ok(),
                 "{denied_topic}"
             );
+            assert!(!route_allows(&full, denied_topic));
         }
+    }
+
+    #[test]
+    fn protected_roots_and_namespace_apply_even_to_wildcard_grants() {
+        let c = config();
+        for (root, admin, full) in [
+            ("serial", true, false),
+            ("sErIaL/a", true, false),
+            ("INTERNAL", true, false),
+            ("eRrOr/private", true, false),
+            ("RaW/a", false, false),
+            ("vendor/extension", true, true),
+            ("vendor/neighbors", true, true),
+            ("neighbors/extra", true, true),
+        ] {
+            let topic = format!("meshcore/STO/{KEY}/{root}");
+            for (id, expected) in [("1", admin), ("2", full), ("3", full)] {
+                let p = Principal::Subscriber {
+                    username: "test".into(),
+                    policy: builtin(id),
+                };
+                assert_eq!(
+                    recipient_allows(&c, &p, &topic, true, true),
+                    expected,
+                    "{id} {topic}"
+                );
+                for malformed in [
+                    "$meshcore/denied-will",
+                    "other/topic",
+                    "meshcore/AB/no-key/status",
+                ] {
+                    assert!(!recipient_allows(&c, &p, malformed, true, true));
+                }
+            }
+        }
+        let admin = Principal::Subscriber {
+            username: "admin".into(),
+            policy: builtin("1"),
+        };
+        let rejected_topic = format!("meshcore/XXX/{KEY}/error");
+        assert!(recipient_allows(&c, &admin, &rejected_topic, true, true));
+        assert!(!recipient_allows(&c, &admin, &rejected_topic, true, false));
+        assert!(!recipient_allows(
+            &c,
+            &admin,
+            &format!("meshcore/ARN/{KEY}/status"),
+            true,
+            true
+        ));
     }
 
     #[test]

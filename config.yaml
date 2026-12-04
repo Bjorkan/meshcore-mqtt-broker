@@ -50,13 +50,90 @@ auth:
 
 subscribers:
   default_max_connections: 2
-  # Add accounts before exposing the service. Example:
-  # users:
-  #   - username: admin
-  #     password: replace-with-a-long-random-password
-  #     role: 1
-  #     max_connections: 10
+
+  # Numeric built-ins are always available. Their definitions are reserved.
+  # Define a named policy for different grants or redaction.
+  policies:
+    # Built-in administrator
+    "1":
+      subscribe:
+        - "#"
+        - "$SYS/#"
+      publish:
+        - "meshcore/+/+/serial/commands"
+      redact: {}
+
+    # Built-in full public access
+    "2":
+      subscribe:
+        - "meshcore/#"
+        - "heartbeat/"
+      publish: []
+      redact: {}
+
+    # Built-in limited public access
+    "3":
+      subscribe:
+        - "meshcore/#"
+        - "heartbeat/"
+      publish: []
+      redact:
+        "meshcore/+/+/status":
+          - stats
+          - model
+          - firmware_version
+        "meshcore/+/+/packets":
+          - snr
+          - rssi
+          - score
+        "meshcore/+/+/neighbors":
+          - "neighbors[*].snr"
+          - "neighbors[*].rssi"
+          - "neighbors[*].score"
+
+    # Example custom policy: local telemetry, excluding private topics
+    jonkoping:
+      subscribe:
+        - "meshcore/JKG/#"
+        - "heartbeat/"
+      publish: []
+      redact: {}
+
+    # Example custom policy: packets from any permitted IATA, without metrics
+    packet_analyzer:
+      subscribe:
+        - "meshcore/+/+/packets"
+      publish: []
+      redact:
+        "meshcore/+/+/packets":
+          - snr
+          - rssi
+          - score
+
+    # Example custom policy: regional serial-command operator
+    jonkoping_operator:
+      subscribe:
+        - "meshcore/JKG/#"
+        - "meshcore/JKG/+/serial/responses"
+      publish:
+        - "meshcore/JKG/+/serial/commands"
+      redact: {}
+
   users: []
+  # Example accounts
+  #  - username: admin
+  #    password: "<replace-with-unique-secret>"
+  #    policy: 1
+  #    max_connections: 10
+  #  - username: beacon
+  #    password: "<replace-with-unique-secret>"
+  #    policy: 2
+  #  - username: viewer
+  #    password: "<replace-with-unique-secret>"
+  #    policy: 3
+  #  - username: local_dashboard
+  #    password: "<replace-with-unique-secret>"
+  #    policy: jonkoping
 
 healthcheck:
   # Docker HEALTHCHECK probes GET /status on the shared listener, no MQTT

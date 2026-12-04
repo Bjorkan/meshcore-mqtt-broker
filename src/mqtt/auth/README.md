@@ -14,7 +14,7 @@ optional expiry, configured audience, and clock policy.
 ### Subscribers
 
 Named subscribers are loaded from configuration. Passwords are compared in
-constant time, roles are attached to the resulting principal, and each account
+constant time, compiled policies are attached to the resulting principal, and each account
 has a process-local connection limit.
 
 ## Files

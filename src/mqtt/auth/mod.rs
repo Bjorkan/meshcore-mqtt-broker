@@ -4,7 +4,7 @@ mod subscribers;
 
 pub use ownership::ObserverOwnership;
 
-use crate::config::{Config, SubscriberRole};
+use crate::config::{AccessPolicy, Config};
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 use jwt::verify_token;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ pub enum Principal {
     },
     Subscriber {
         username: String,
-        role: SubscriberRole,
+        policy: Arc<AccessPolicy>,
     },
 }
 
@@ -27,7 +27,7 @@ pub fn principal_from_username(config: &Config, username: &str) -> Option<Princi
     if let Some(subscriber) = config.subscribers.get(username) {
         return Some(Principal::Subscriber {
             username: username.to_owned(),
-            role: subscriber.role,
+            policy: subscriber.policy.clone(),
         });
     }
     let public_key = username.strip_prefix("v1_")?.trim().to_ascii_uppercase();
@@ -59,12 +59,12 @@ impl AuthService {
         now: i64,
     ) -> Result<Principal, ObserverError> {
         if let Some(subscriber) = self.config.subscribers.get(username) {
-            let role =
+            let policy =
                 self.subscribers
                     .authenticate(connection_id, username, password, subscriber)?;
             return Ok(Principal::Subscriber {
                 username: username.to_owned(),
-                role,
+                policy,
             });
         }
 
@@ -136,7 +136,7 @@ impl AuthService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Subscriber, SubscriberRole};
+    use crate::config::{Subscriber, builtin};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ed25519_dalek::{Signer, SigningKey};
@@ -155,7 +155,7 @@ mod tests {
                 "viewer".into(),
                 Subscriber {
                     password: "secret".into(),
-                    role: SubscriberRole::Limited,
+                    policy: builtin("3"),
                     max_connections: 1,
                 },
             )]),
@@ -177,7 +177,7 @@ mod tests {
             auth.authenticate("one", "viewer", b"secret", 0).unwrap(),
             Principal::Subscriber {
                 username: "viewer".into(),
-                role: SubscriberRole::Limited
+                policy: builtin("3")
             }
         );
         assert_eq!(

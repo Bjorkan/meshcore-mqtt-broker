@@ -1,0 +1,617 @@
+--- a/rmqtt-0.24.0/src/hook.rs
++++ b/vendor/rmqtt/src/hook.rs
+@@ -65,7 +65,7 @@
+ use crate::inflight::OutInflightMessage;
+ use crate::session::Session;
+ use crate::types::{
+-    AuthResult, ConnectAckReason, ConnectInfo, DashMap, DashSet, From, IsPing, MessageExpiryCheckResult,
++    AuthResult, ConnectAckReason, ConnectInfo, DashMap, DashSet, From, Id, IsPing, MessageExpiryCheckResult,
+     Publish, PublishAclResult, Reason, Subscribe, SubscribeAclResult, Superuser, To, TopicFilter,
+     Unsubscribe,
+ };
+@@ -139,6 +139,9 @@
+     /// in the CONNACK response to the client.
+     async fn client_connect(&self, connect_info: &ConnectInfo) -> Option<UserProperties>;
+ 
++    /// Release any admission reservations if the handshake fails.
++    async fn handshake_failed(&self, _id: &Id) {}
++
+     /// Authenticate a connecting client.
+     ///
+     /// Returns a triple of (connection acknowledgment reason,
+@@ -311,6 +314,12 @@
+     /// or `None` to drop the message silently.
+     async fn message_publish(&self, from: From, p: &Publish) -> Option<Publish>;
+ 
++    /// An installed policy owns the final wire copy. Without one, use the
++    /// original MessageDelivered chain with its normal packet-ID semantics.
++    async fn before_delivery(&self, _from: &From, _publish: &Publish) -> Option<DeliveryDecision> {
++        None
++    }
++
+     /// A message has been delivered to the client.
+     ///
+     /// Returns `Some(Publish)` to replace the delivered message,
+@@ -370,6 +379,8 @@
+     /// A subscription has been removed from a session.
+     SessionUnsubscribed,
+ 
++    /// An identified connection failed to complete its handshake.
++    HandshakeFailed,
+     /// Authenticate a connecting client.
+     ClientAuthenticate,
+     /// Process a received CONNECT packet.
+@@ -393,6 +404,8 @@
+     MessagePublishCheckAcl,
+     /// Process an incoming PUBLISH packet.
+     MessagePublish,
++    /// Explicit final outbound decision for this destination.
++    BeforeDelivery,
+     /// A message was delivered to a subscriber.
+     MessageDelivered,
+     /// A message was acknowledged by the subscriber.
+@@ -423,6 +436,7 @@
+             "session_subscribed" => Type::SessionSubscribed,
+             "session_unsubscribed" => Type::SessionUnsubscribed,
+ 
++            "handshake_failed" => Type::HandshakeFailed,
+             "client_authenticate" => Type::ClientAuthenticate,
+             "client_connect" => Type::ClientConnect,
+             "client_connack" => Type::ClientConnack,
+@@ -435,6 +449,7 @@
+ 
+             "message_publish_check_acl" => Type::MessagePublishCheckAcl,
+             "message_publish" => Type::MessagePublish,
++            "before_delivery" => Type::BeforeDelivery,
+             "message_delivered" => Type::MessageDelivered,
+             "message_acked" => Type::MessageAcked,
+             "message_dropped" => Type::MessageDropped,
+@@ -480,6 +495,8 @@
+     ClientConnect(&'a ConnectInfo),
+     /// A CONNACK is about to be sent.
+     ClientConnack(&'a ConnectInfo, &'a ConnectAckReason),
++    /// An identified connection failed to complete its handshake.
++    HandshakeFailed(&'a Id),
+     /// Authentication request.
+     ClientAuthenticate(&'a ConnectInfo),
+     /// A client connection was established.
+@@ -499,6 +516,8 @@
+     MessagePublishCheckAcl(&'a Session, &'a Publish),
+     /// An incoming PUBLISH packet.
+     MessagePublish(Option<&'a Session>, From, &'a Publish),
++    /// Explicit final outbound decision for this destination.
++    BeforeDelivery(&'a Session, &'a From, &'a Publish),
+     /// A message was delivered to a subscriber.
+     MessageDelivered(&'a Session, From, &'a Publish),
+     /// A message was acknowledged.
+@@ -529,6 +548,7 @@
+             Parameter::SessionSubscribed(_, _) => Type::SessionSubscribed,
+             Parameter::SessionUnsubscribed(_, _) => Type::SessionUnsubscribed,
+ 
++            Parameter::HandshakeFailed(_) => Type::HandshakeFailed,
+             Parameter::ClientAuthenticate(_) => Type::ClientAuthenticate,
+             Parameter::ClientConnect(_) => Type::ClientConnect,
+             Parameter::ClientConnack(_, _) => Type::ClientConnack,
+@@ -541,6 +561,7 @@
+ 
+             Parameter::MessagePublishCheckAcl(_, _) => Type::MessagePublishCheckAcl,
+             Parameter::MessagePublish(_, _, _) => Type::MessagePublish,
++            Parameter::BeforeDelivery(_, _, _) => Type::BeforeDelivery,
+             Parameter::MessageDelivered(_, _, _) => Type::MessageDelivered,
+             Parameter::MessageAcked(_, _, _) => Type::MessageAcked,
+             Parameter::MessageDropped(_, _, _, _) => Type::MessageDropped,
+@@ -583,6 +604,7 @@
+     PublishAclResult(PublishAclResult),
+     /// Modified publish message from publish/delivery hooks.
+     Publish(Publish),
++    Delivery(DeliveryDecision),
+     /// Indicates the message has expired.
+     MessageExpiry,
+     /// Reply to a gRPC cluster message.
+@@ -590,6 +612,14 @@
+     GrpcMessageReply(Result<grpc::MessageReply>),
+ }
+ 
++/// Decision taken on the actual destination session before packet ID allocation.
++#[derive(Debug)]
++pub enum DeliveryDecision {
++    Unchanged,
++    Replace(Publish),
++    Drop,
++}
++
+ /// Internal registry entry for a single hook handler.
+ ///
+ /// Tracks the handler instance and its enabled state.
+@@ -774,6 +804,10 @@
+         (ok(), false, None)
+     }
+ 
++    async fn handshake_failed(&self, id: &Id) {
++        self.exec(Type::HandshakeFailed, Parameter::HandshakeFailed(id)).await;
++    }
++
+     ///When sending mqtt:: connectack message
+     async fn client_connack(
+         &self,
+@@ -1017,6 +1051,15 @@
+     }
+ 
+     #[inline]
++    async fn before_delivery(&self, from: &From, publish: &Publish) -> Option<DeliveryDecision> {
++        match self.manager.exec(Type::BeforeDelivery, Parameter::BeforeDelivery(&self.s, from, publish)).await {
++            Some(HookResult::Delivery(decision)) => Some(decision),
++            _ if self.manager.handlers.contains_key(&Type::BeforeDelivery) => Some(DeliveryDecision::Drop),
++            _ => None,
++        }
++    }
++
++    #[inline]
+     async fn message_delivered(&self, from: From, publish: &Publish) -> Option<Publish> {
+         let result = self
+             .manager
+--- a/rmqtt-0.24.0/src/router.rs
++++ b/vendor/rmqtt/src/router.rs
+@@ -184,7 +184,7 @@
+                 SharedGroup,
+                 Vec<(
+                     NodeId,
+-                    ClientId,
++                    Id,
+                     SubscriptionOptions,
+                     Option<Vec<SubscriptionIdentifier>>,
+                     Option<IsOnline>,
+@@ -192,7 +192,7 @@
+             > = HashMap::default();
+ 
+             if let Some(rels) = self.relations.get(&topic_filter) {
+-                for (client_id, (id, opts)) in rels.iter() {
++                for (id, opts) in rels.values() {
+                     if let Some(no_local) = opts.no_local() {
+                         //MQTT V5: No Local
+                         if no_local && &this_id == id {
+@@ -205,15 +205,15 @@
+                             let router = self.context().extends.router().await;
+                             groups.entry(group.clone()).or_default().push((
+                                 id.node_id,
+-                                client_id.clone(),
++                                id.clone(),
+                                 opts.clone(),
+                                 None,
+-                                Some(router.is_online(id.node_id, client_id).await),
++                                Some(router.is_online(id.node_id, &id.client_id).await),
+                             ));
+                         } else {
+                             collector_map.entry(id.node_id).or_default().add(
+                                 &topic_filter,
+-                                client_id.clone(),
++                                id.clone(),
+                                 opts.clone(),
+                                 None,
+                             );
+@@ -223,7 +223,7 @@
+                     {
+                         collector_map.entry(id.node_id).or_default().add(
+                             &topic_filter,
+-                            client_id.clone(),
++                            id.clone(),
+                             opts.clone(),
+                             None,
+                         );
+@@ -235,7 +235,7 @@
+             #[cfg(feature = "shared-subscription")]
+             for (group, mut s_subs) in groups.drain() {
+                 log::debug!("group: {group}, s_subs: {s_subs:?}");
+-                let group_cids = s_subs.iter().map(|(_, cid, _, _, _)| cid.clone()).collect();
++                let group_cids = s_subs.iter().map(|(_, id, _, _, _)| id.client_id.clone()).collect();
+                 if let Some((idx, is_online)) = self
+                     .context()
+                     .extends
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1566,6 +1566,15 @@
+             return Ok(());
+         }
+ 
++        use crate::hook::DeliveryDecision;
++        let decision = self.hook.before_delivery(&from, &publish).await;
++        let legacy_delivery = decision.is_none();
++        let original = match decision {
++            Some(DeliveryDecision::Drop) => return Ok(()),
++            Some(DeliveryDecision::Replace(replacement)) => Some(std::mem::replace(&mut publish, replacement)),
++            Some(DeliveryDecision::Unchanged) | None => None,
++        };
++
+         //generate packet_id
+         if matches!(publish.qos, QoS::AtLeastOnce | QoS::ExactlyOnce)
+             && (!publish.dup || publish.packet_id.is_none())
+@@ -1574,7 +1583,9 @@
+         }
+ 
+         //hook, message_delivered
+-        let publish = self.hook.message_delivered(from.clone(), &publish).await.unwrap_or(publish);
++        if legacy_delivery {
++            publish = self.hook.message_delivered(from.clone(), &publish).await.unwrap_or(publish);
++        }
+ 
+         //send message
+         sink.publish(
+@@ -1592,6 +1603,13 @@
+         };
+ 
+         if let Some(moment_status) = moment_status {
++            // Retries pass the original content through the destination policy again.
++            let publish = if let Some(mut original) = original {
++                original.packet_id = publish.packet_id;
++                original
++            } else {
++                publish
++            };
+             self.out_inflight().write().await.push_back(OutInflightMessage::new(
+                 moment_status,
+                 from,
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -365,9 +365,6 @@
+     #[inline]
+     async fn _unsubscribe(&self, id: Id, topic_filter: &str) -> Result<()> {
+         self.shared.context().extends.router().await.remove(topic_filter, id).await?;
+-        if let Some(s) = self.session() {
+-            s.subscriptions_remove(topic_filter).await?;
+-        }
+         Ok(())
+     }
+ 
+@@ -558,6 +555,7 @@
+             .shared
+             .peers
+             .get(&self.id.client_id)
++            .filter(|peer| peer.s.id == self.id)
+             .map(|peer| peer.value().clone())
+             .ok_or_else(|| anyhow!("session is not exist"))?;
+ 
+@@ -579,6 +577,7 @@
+             .shared
+             .peers
+             .get(&self.id.client_id)
++            .filter(|peer| peer.s.id == self.id)
+             .map(|peer| peer.value().clone())
+             .ok_or_else(|| anyhow!("session is not exist"))?;
+ 
+@@ -593,7 +592,7 @@
+ 
+     #[inline]
+     async fn publish(&self, from: From, p: Publish) -> std::result::Result<(), (From, Publish, Reason)> {
+-        let tx = if let Some(tx) = self.tx() {
++        let tx = if let Some((tx, _)) = self.shared.tx(&self.id.client_id).filter(|(_, id)| id == &self.id) {
+             tx
+         } else {
+             log::warn!("{:?} forward, from:{:?}, error: Tx is None", self.id, from);
+@@ -679,7 +678,8 @@
+         relations_map
+             .values()
+             .flat_map(|subs| {
+-                subs.iter().flat_map(|(tf, cid, _, _, group_shared)| {
++                subs.iter().flat_map(|(tf, id, _, _, group_shared)| {
++                    let cid = &id.client_id;
+                     log::debug!(
+                         "_collect_subscription_client_ids, tf: {tf:?}, cid {cid:?}, group_shared: {group_shared:?}"
+                     );
+@@ -743,7 +743,9 @@
+         let recipients_count = if let Some(target_clientid) = &publish.target_clientid {
+             let mut opts = SubscriptionOptions::default();
+             opts.set_qos(publish.qos);
+-            let relations = vec![(publish.topic.clone(), target_clientid.clone(), opts, None, None)];
++            let intended = self.tx(target_clientid).map(|(_, id)| id)
++                .unwrap_or_else(|| Id::from(0, target_clientid.clone()));
++            let relations = vec![(publish.topic.clone(), intended, opts, None, None)];
+             let recipients =
+                 self.forwards_to(from, &publish, relations, None).await.map_err(|(_, errs)| (0, errs))?;
+ 
+@@ -831,7 +833,9 @@
+         if let Some(target_clientid) = &publish.target_clientid {
+             let mut opts = SubscriptionOptions::default();
+             opts.set_qos(publish.qos);
+-            let relations = vec![(publish.topic.clone(), target_clientid.clone(), opts, None, None)];
++            let intended = self.tx(target_clientid).map(|(_, id)| id)
++                .unwrap_or_else(|| Id::from(0, target_clientid.clone()));
++            let relations = vec![(publish.topic.clone(), intended, opts, None, None)];
+             let recipients = self.forwards_to(from, &publish, relations, None).await?;
+             Ok((SubRelationsMap::default(), recipients))
+         } else {
+@@ -884,7 +888,8 @@
+         let mut errs = Vec::new();
+         let mut ok_recipients: ForwardedRecipients = Vec::new();
+ 
+-        for (topic_filter, client_id, opts, sub_ids, group_shared) in relations.drain(..) {
++        for (topic_filter, intended, opts, sub_ids, group_shared) in relations.drain(..) {
++            let client_id = intended.client_id.clone();
+             let retain = if let Some(retain_as_published) = opts.retain_as_published() {
+                 //MQTT V5: Retain As Publish
+                 if retain_as_published {
+@@ -898,6 +903,7 @@
+ 
+             let mut p = publish.clone();
+             p.dup = false;
++            p.retained_clear = publish.retain && publish.payload.is_empty();
+             p.retain = retain;
+             p.qos = p.qos.less_value(opts.qos());
+             p.packet_id = None;
+@@ -908,7 +914,7 @@
+             }
+             // p.properties.subscription_ids = sub_ids;
+ 
+-            let (tx, to) = if let Some((tx, to)) = self.tx(&client_id) {
++            let (tx, to) = if let Some((tx, to)) = self.tx(&client_id).filter(|(_, actual)| actual == &intended) {
+                 (tx, to)
+             } else {
+                 log::debug!(
+--- a/rmqtt-0.24.0/src/subscribe.rs
++++ b/vendor/rmqtt/src/subscribe.rs
+@@ -85,7 +85,7 @@
+         _topic: &TopicName,
+         _ncs: &[(
+             NodeId,
+-            ClientId,
++            Id,
+             SubscriptionOptions,
+             Option<Vec<SubscriptionIdentifier>>,
+             Option<IsOnline>,
+--- a/rmqtt-0.24.0/src/topic.rs
++++ b/vendor/rmqtt/src/topic.rs
+@@ -186,15 +186,15 @@
+     ($topic:expr, $levels:expr) => {{
+         let mut lhs = $topic.0.iter();
+ 
+-        for rhs in $levels {
++        for (depth, rhs) in ($levels).into_iter().enumerate() {
+             match lhs.next() {
+                 Some(&Level::SingleWildcard) => {
+-                    if !rhs.match_level(&Level::SingleWildcard) {
+-                        break;
++                    if depth == 0 && !rhs.match_level(&Level::SingleWildcard) {
++                        return false;
+                     }
+                 }
+                 Some(&Level::MultiWildcard) => {
+-                    return rhs.match_level(&Level::MultiWildcard);
++                    return depth > 0 || rhs.match_level(&Level::MultiWildcard);
+                 }
+                 Some(level) if rhs.match_level(level) => continue,
+                 _ => return false,
+@@ -235,7 +235,6 @@
+             .or_else(|| {
+                 self.0.iter().enumerate().position(|(pos, level)| match *level {
+                     Level::MultiWildcard => pos != self.0.len() - 1,
+-                    Level::Metadata(_) => pos != 0,
+                     _ => false,
+                 })
+             })
+@@ -337,7 +336,7 @@
+                     false
+                 }
+             }
+-            Level::Blank => true,
++            Level::Blank => std::matches!(self, Level::Blank),
+             Level::SingleWildcard | Level::MultiWildcard => !self.is_metadata(),
+         }
+     }
+@@ -513,7 +512,8 @@
+             Level::normal("player1").unwrap()
+         ])
+         .is_valid());
+-        assert!(!Topic(vec![
++        // The dollar-sign wildcard exception applies only to the first level.
++        assert!(Topic(vec![
+             Level::normal("sport").unwrap(),
+             Level::metadata("$SYS").unwrap(),
+             Level::normal("player1").unwrap()
+--- a/rmqtt-0.24.0/src/types.rs
++++ b/vendor/rmqtt/src/types.rs
+@@ -477,7 +477,7 @@
+ 
+ pub type SubRelation = (
+     TopicFilter,
+-    ClientId,
++    Id,
+     SubscriptionOptions,
+     Option<Vec<SubscriptionIdentifier>>,
+     Option<SharedGroupType>,
+@@ -503,7 +503,7 @@
+ pub struct SubscriptioRelationsCollector {
+     v3_rels: Vec<SubRelation>,
+     v5_rels: HashMap<
+-        ClientId,
++        Id,
+         (TopicFilter, SubscriptionOptions, Option<Vec<SubscriptionIdentifier>>, Option<SharedGroupType>),
+     >,
+ }
+@@ -513,7 +513,7 @@
+     pub fn add(
+         &mut self,
+         topic_filter: &TopicFilter,
+-        client_id: ClientId,
++        client_id: Id,
+         opts: SubscriptionOptions,
+         group: Option<SharedGroupType>,
+     ) {
+@@ -1250,6 +1250,10 @@
+ /// This wraps a low-level `CodecPublish` packet and adds
+ /// extra metadata such as the target client identifier.
+ pub struct Publish {
++    /// An empty retained publication whose wire RETAIN flag may have been cleared for live delivery.
++    #[serde(default)]
++    pub retained_clear: bool,
++
+     /// The raw publish packet decoded from the codec layer.
+     pub inner: Box<CodecPublish>,
+ 
+@@ -1290,7 +1294,7 @@
+         delay_interval: Option<u32>,
+         create_time: Option<i64>,
+     ) -> Self {
+-        Publish { inner, target_clientid, delay_interval, create_time }
++        Publish { retained_clear: false, inner, target_clientid, delay_interval, create_time }
+     }
+ 
+     #[inline]
+@@ -1326,13 +1330,13 @@
+ 
+ impl std::convert::From<CodecPublish> for Publish {
+     fn from(p: CodecPublish) -> Self {
+-        Publish { inner: Box::new(p), target_clientid: None, delay_interval: None, create_time: None }
++        Publish { retained_clear: false, inner: Box::new(p), target_clientid: None, delay_interval: None, create_time: None }
+     }
+ }
+ 
+ impl std::convert::From<Box<CodecPublish>> for Publish {
+     fn from(p: Box<CodecPublish>) -> Self {
+-        Publish { inner: p, target_clientid: None, delay_interval: None, create_time: None }
++        Publish { retained_clear: false, inner: p, target_clientid: None, delay_interval: None, create_time: None }
+     }
+ }
+ 
+--- a/rmqtt-0.24.0/src/v3.rs
++++ b/vendor/rmqtt/src/v3.rs
+@@ -171,29 +171,39 @@
+ 
+     let now = std::time::Instant::now();
+     let exec = scx.handshake_exec.get(sink.cfg.laddr.port(), &sink.cfg);
+-    match _handshake(scx.clone(), id.clone(), c, sink.cfg.clone(), now).spawn(&exec).result().await {
+-        Ok(Ok((state, keep_alive))) => {
+-            let session_present = state
+-                .session_present()
+-                .await
+-                .map_err(|e| (ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e))?;
+-            sink.send_connect_ack(ConnectAckReasonV3::ConnectionAccepted, session_present)
+-                .await
+-                .map_err(|e| (ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e))?;
+-            Ok((state, keep_alive))
+-        }
+-        Ok(Err((ack_code, e))) => {
+-            log::info!("{id:?} Connection Refused, handshake error, reason: {ack_code:?}, {e}");
+-            Err((ack_code, e))
++    let result = async {
++        match _handshake(scx.clone(), id.clone(), c, sink.cfg.clone(), now).spawn(&exec).result().await {
++            Ok(Ok((state, keep_alive))) => {
++                let session_present = state
++                    .session_present()
++                    .await
++                    .map_err(|e| (ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e))?;
++                sink.send_connect_ack(ConnectAckReasonV3::ConnectionAccepted, session_present)
++                    .await
++                    .map_err(|e| (ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e))?;
++                Ok((state, keep_alive))
++            }
++            Ok(Err((ack_code, e))) => {
++                log::info!("{id:?} Connection Refused, handshake error, reason: {ack_code:?}, {e}");
++                Err((ack_code, e))
++            }
++            Err(e) => {
++                #[cfg(feature = "metrics")]
++                scx.metrics.client_handshaking_timeout_inc();
++                let err = anyhow!("Connection Refused, execute handshake timeout");
++                log::info!("{:?} {:?}, reason: {:?}", id, err, e.to_string(),);
++                Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), err))
++            }
+         }
+-        Err(e) => {
+-            #[cfg(feature = "metrics")]
+-            scx.metrics.client_handshaking_timeout_inc();
+-            let err = anyhow!("Connection Refused, execute handshake timeout");
+-            log::info!("{:?} {:?}, reason: {:?}", id, err, e.to_string(),);
+-            Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), err))
++    }.await;
++    if result.is_err() {
++        scx.extends.hook_mgr().handshake_failed(&id).await;
++        let mut entry = scx.extends.shared().await.entry(id.clone());
++        if let Err(e) = entry.remove_with(&id).await {
++            log::warn!("{id:?} failed handshake cleanup: {e}");
+         }
+     }
++    result
+ }
+ 
+ #[inline]
+@@ -248,7 +258,8 @@
+     };
+ 
+     // Kick out the current session, if it exists
+-    let clean_session = connect_info.clean_start();
++    let clean_session = connect_info.clean_start()
++        || entry.session().is_some_and(|previous| previous.id.username != id.username);
+     let (session_present, _has_offline_session, offline_info) =
+         match entry.kick(clean_session, clean_session, false).await {
+             Err(e) => {
+--- a/rmqtt-0.24.0/src/v5.rs
++++ b/vendor/rmqtt/src/v5.rs
+@@ -179,29 +179,39 @@
+ 
+     let now = std::time::Instant::now();
+     let exec = scx.handshake_exec.get(sink.cfg.laddr.port(), &sink.cfg);
+-    match _handshake(scx.clone(), id.clone(), c, sink.cfg.clone(), assigned_client_id, now)
+-        .spawn(&exec)
+-        .result()
+-        .await
+-    {
+-        Ok(Ok((state, ack, keep_alive))) => {
+-            sink.send_connect_ack(ack)
+-                .await
+-                .map_err(|e| (ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e))?;
+-            Ok((state, keep_alive))
+-        }
+-        Ok(Err((ack_code, e))) => {
+-            log::info!("{id:?} Connection Refused, handshake error, reason: {ack_code:?}, {e}");
+-            Err((ack_code, e))
++    let result = async {
++        match _handshake(scx.clone(), id.clone(), c, sink.cfg.clone(), assigned_client_id, now)
++            .spawn(&exec)
++            .result()
++            .await
++        {
++            Ok(Ok((state, ack, keep_alive))) => {
++                sink.send_connect_ack(ack)
++                    .await
++                    .map_err(|e| (ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e))?;
++                Ok((state, keep_alive))
++            }
++            Ok(Err((ack_code, e))) => {
++                log::info!("{id:?} Connection Refused, handshake error, reason: {ack_code:?}, {e}");
++                Err((ack_code, e))
++            }
++            Err(e) => {
++                #[cfg(feature = "metrics")]
++                scx.metrics.client_handshaking_timeout_inc();
++                let err = anyhow!("Connection Refused, execute handshake timeout");
++                log::info!("{:?} {:?}, reason: {:?}", id, err, e.to_string(),);
++                Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), err))
++            }
+         }
+-        Err(e) => {
+-            #[cfg(feature = "metrics")]
+-            scx.metrics.client_handshaking_timeout_inc();
+-            let err = anyhow!("Connection Refused, execute handshake timeout");
+-            log::info!("{:?} {:?}, reason: {:?}", id, err, e.to_string(),);
+-            Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), err))
++    }.await;
++    if result.is_err() {
++        scx.extends.hook_mgr().handshake_failed(&id).await;
++        let mut entry = scx.extends.shared().await.entry(id.clone());
++        if let Err(e) = entry.remove_with(&id).await {
++            log::warn!("{id:?} failed handshake cleanup: {e}");
+         }
+     }
++    result
+ }
+ 
+ #[inline]
+@@ -288,7 +298,8 @@
+     };
+ 
+     // Kick out the current session, if it exists
+-    let clean_session = connect_info.clean_start();
++    let clean_session = connect_info.clean_start()
++        || entry.session().is_some_and(|previous| previous.id.username != id.username);
+     let (session_present, _has_offline_session, offline_info) =
+         match entry.kick(clean_session, clean_session, false).await {
+             Err(e) => {

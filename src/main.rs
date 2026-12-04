@@ -72,7 +72,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     };
     let handler = MeshcoreHandler::new(config.clone(), scx.clone(), ownership)
         .with_integrations(target.clone(), meshcore_io.clone());
-    let registration = handler.register().await;
+    let _registration = handler.register().await;
     let heartbeat_task = HeartbeatPublisher::spawn(scx.clone());
     let status = StatusState::new(
         instance_id.clone(),
@@ -176,8 +176,6 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     {
         tracing::warn!(%error, "shutdown: heartbeat task did not join cleanly");
     }
-    registration.stop().await;
-    handler.stop_delayed_closes().await;
     if !mqtt_task_completed {
         mqtt_task.abort();
         if let Err(error) = mqtt_task.await
@@ -188,6 +186,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     }
     timed_shutdown("MQTT sessions", disconnect_sessions(&scx)).await;
     connections.shutdown().await;
+    handler.stop_delayed_closes().await;
     if let Some(runtime) = &meshcore_io {
         timed_shutdown("MeshCore.io", runtime.stop()).await;
     }
