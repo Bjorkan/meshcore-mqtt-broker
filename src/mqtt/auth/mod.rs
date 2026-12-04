@@ -123,6 +123,18 @@ impl AuthService {
         self.ownership.is_owner(public_key, connection_id)
     }
 
+    /// Re-assign a key to its surviving live peer after a failed handshake
+    /// cleared the failed generation. Only fills a vacancy; a newer
+    /// established owner is never displaced.
+    pub(crate) fn restore_observer_owner(
+        &self,
+        public_key: &str,
+        peer_connection_id: &str,
+    ) -> bool {
+        self.ownership
+            .restore_if_vacant(public_key, peer_connection_id)
+    }
+
     pub fn release(&self, connection_id: &str, username: &str) {
         self.subscribers.release(connection_id, username);
         if let Some(Principal::Publisher { public_key }) =
@@ -282,6 +294,48 @@ mod tests {
         auth.release("first", "shared");
         auth.release("second", "shared");
         assert!(auth.authenticate("fourth", "shared", b"secret", 0).is_ok());
+    }
+
+    #[test]
+    fn failed_handshake_restores_the_surviving_peer_only_when_vacant() {
+        let auth = AuthService::new(config(), ObserverOwnership::default());
+        let (public_key, token) = observer_token(1_000);
+        // Live peer owns the key; a failed replacement clears only itself.
+        assert!(
+            auth.authenticate(
+                "live-conn",
+                &format!("v1_{public_key}"),
+                token.as_bytes(),
+                1_000
+            )
+            .is_ok()
+        );
+        assert!(
+            auth.authenticate(
+                "failed-conn",
+                &format!("v1_{public_key}"),
+                token.as_bytes(),
+                1_000
+            )
+            .is_ok()
+        );
+        assert!(auth.is_observer_owner(&public_key, "failed-conn"));
+        auth.release("failed-conn", &format!("v1_{public_key}"));
+        // Vacancy can be handed back to the surviving live peer.
+        assert!(auth.restore_observer_owner(&public_key, "live-conn"));
+        assert!(auth.is_observer_owner(&public_key, "live-conn"));
+        // A newer established owner is never displaced by a restore.
+        assert!(
+            auth.authenticate(
+                "newer-conn",
+                &format!("v1_{public_key}"),
+                token.as_bytes(),
+                1_000
+            )
+            .is_ok()
+        );
+        assert!(!auth.restore_observer_owner(&public_key, "live-conn"));
+        assert!(auth.is_observer_owner(&public_key, "newer-conn"));
     }
 
     #[test]

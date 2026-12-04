@@ -34,4 +34,21 @@ impl ObserverOwnership {
             owners.remove(public_key);
         }
     }
+
+    /// Restore ownership to a live peer after a failed handshake, but only
+    /// when no other generation owns the key. A failed authentication
+    /// assigns ownership before the session exists; if that handshake never
+    /// completes, the surviving peer (same key, still connected) must keep
+    /// its ownership instead of being stranded ownerless. Never installs a
+    /// failed generation and never displaces a newer established owner.
+    /// The check-and-set runs under a single lock acquisition.
+    pub(super) fn restore_if_vacant(&self, public_key: &str, peer_connection_id: &str) -> bool {
+        let mut owners = self.owners.lock().expect("observer ownership lock");
+        if owners.get(public_key).is_none() {
+            owners.insert(public_key.to_owned(), peer_connection_id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
 }

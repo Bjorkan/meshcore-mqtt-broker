@@ -301,7 +301,7 @@
          #[cfg(feature = "limit-subscription")]
          if let Some(limit) = sub.opts.limit_subs() {
              let (allow, count) = self
-@@ -1469,8 +1497,37 @@
+@@ -1469,8 +1497,41 @@
              self.out_inflight().write().await.advance_next_id(max_id);
          }
  
@@ -311,25 +311,29 @@
 +        // deep filter can never reach the recursive trie, and the unique
 +        // subscription count never exceeds the listener bound even if stored
 +        // state predates it. The filtered list feeds both the router and the
-+        // session subscription map so the two stay consistent.
++        // session subscription map so the two stay consistent. Relations left
++        // behind by rejected filters are removed with the previous
++        // generation's identity (a plain remove with the new identity would
++        // be generation-pinned and silently keep them).
 +        let mut restored: Subscriptions =
 +            Vec::with_capacity(offline_info.subscriptions.len());
 +        if !clear_subscriptions {
++            let previous = offline_info.id.clone();
 +            let max_levels = self.listen_cfg().max_topic_levels;
 +            let max_subs = self.listen_cfg().max_subscriptions;
 +            for (tf, opts) in offline_info.subscriptions.drain(..) {
-+                if max_levels > 0 && tf.split('/').count() > max_levels {
++                let over_limit = max_levels > 0 && tf.split('/').count() > max_levels
++                    || max_subs > 0 && restored.len() >= max_subs;
++                if over_limit {
 +                    log::warn!(
-+                        "{:?} transfer_session_state, dropping deep subscription {tf:?}",
++                        "{:?} transfer_session_state, dropping over-limit subscription {tf:?}",
 +                        self.id
 +                    );
-+                    continue;
-+                }
-+                if max_subs > 0 && restored.len() >= max_subs {
-+                    log::warn!(
-+                        "{:?} transfer_session_state, subscription limit reached, dropping {tf:?}",
-+                        self.id
-+                    );
++                    if let Err(e) =
++                        self.scx.extends.router().await.remove(&tf, previous.clone()).await
++                    {
++                        log::warn!("transfer_session_state, router.remove, {e}");
++                    }
 +                    continue;
 +                }
 +                restored.push((tf, opts));
@@ -341,7 +345,7 @@
                  let id = self.id.clone();
                  log::debug!(
                      "{id:?} transfer_session_state, router.add ... topic_filter: {tf:?}, opts: {opts:?}"
-@@ -1491,7 +1548,7 @@
+@@ -1491,7 +1552,7 @@
  
          //Subscription transfer from previous session
          if !clear_subscriptions {
@@ -350,7 +354,7 @@
          }
  
          //Send previous session unacked messages
-@@ -1566,6 +1623,15 @@
+@@ -1566,6 +1627,15 @@
              return Ok(());
          }
  
@@ -366,7 +370,7 @@
          //generate packet_id
          if matches!(publish.qos, QoS::AtLeastOnce | QoS::ExactlyOnce)
              && (!publish.dup || publish.packet_id.is_none())
-@@ -1574,7 +1640,9 @@
+@@ -1574,7 +1644,9 @@
          }
  
          //hook, message_delivered
@@ -377,7 +381,7 @@
  
          //send message
          sink.publish(
-@@ -1592,6 +1660,13 @@
+@@ -1592,6 +1664,13 @@
          };
  
          if let Some(moment_status) = moment_status {
@@ -391,7 +395,7 @@
              self.out_inflight().write().await.push_back(OutInflightMessage::new(
                  moment_status,
                  from,
-@@ -2038,6 +2113,15 @@
+@@ -2038,6 +2117,15 @@
  
          log::debug!("{:?} retain.publish: {:?}", id, retain.publish);
  

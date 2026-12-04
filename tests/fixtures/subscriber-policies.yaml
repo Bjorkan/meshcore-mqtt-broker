@@ -17,3 +17,4 @@ subscribers:
     - {username: regional, password: secret, policy: regional}
     - {username: writer, password: secret, policy: writer}
     - {username: device, password: secret, policy: device}
+    - {username: solo, password: secret, max_connections: 1}

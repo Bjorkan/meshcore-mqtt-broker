@@ -223,6 +223,56 @@ impl MeshcoreHandler {
         }
     }
 
+    /// Reconcile observer state after a handshake failed post-authentication.
+    ///
+    /// Authentication assigns ownership and session tracking before the
+    /// session exists. When the handshake never completes, the failed
+    /// generation must not remain the owner, yet a surviving live peer for
+    /// the same key must not be stranded ownerless either: ownership (and
+    /// the takeover tracking entry) is handed back to the live peer, but
+    /// only when no newer generation owns the key. A newer established
+    /// owner and unrelated users are never disturbed.
+    async fn restore_observer_after_failed_handshake(&self, failed: &rmqtt::types::Id) {
+        let Some(Principal::Publisher { public_key }) = self.principal(failed.username_ref())
+        else {
+            return;
+        };
+        let peer = self
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(failed.clone())
+            .session();
+        let Some(peer) = peer else { return };
+        // Never resurrect the failed generation itself.
+        if peer.id == *failed {
+            return;
+        }
+        // Only the same observer key qualifies (spelling may differ in case).
+        let same_key = matches!(
+            self.principal(peer.id.username_ref()),
+            Some(Principal::Publisher { public_key: peer_key })
+                if peer_key.eq_ignore_ascii_case(&public_key)
+        );
+        if !same_key {
+            return;
+        }
+        // Only a live peer takes ownership back; an offline peer reclaims
+        // the key when it reconnects.
+        if peer.connected().await.unwrap_or(false)
+            && self
+                .auth
+                .restore_observer_owner(&public_key, &peer.id.to_string())
+        {
+            let mut sessions = self
+                .observer_sessions
+                .lock()
+                .expect("observer session lock");
+            sessions.entry(public_key).or_insert(peer.id.clone());
+        }
+    }
+
     fn validate_status(
         &self,
         principal: &Principal,
@@ -457,6 +507,7 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::HandshakeFailed(id) => {
                 self.release(id);
+                self.restore_observer_after_failed_handshake(id).await;
                 (true, acc)
             }
             Parameter::ClientDisconnected(session, _)

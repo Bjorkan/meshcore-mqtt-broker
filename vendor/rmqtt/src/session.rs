@@ -1501,25 +1501,29 @@ impl SessionState {
         // deep filter can never reach the recursive trie, and the unique
         // subscription count never exceeds the listener bound even if stored
         // state predates it. The filtered list feeds both the router and the
-        // session subscription map so the two stay consistent.
+        // session subscription map so the two stay consistent. Relations left
+        // behind by rejected filters are removed with the previous
+        // generation's identity (a plain remove with the new identity would
+        // be generation-pinned and silently keep them).
         let mut restored: Subscriptions =
             Vec::with_capacity(offline_info.subscriptions.len());
         if !clear_subscriptions {
+            let previous = offline_info.id.clone();
             let max_levels = self.listen_cfg().max_topic_levels;
             let max_subs = self.listen_cfg().max_subscriptions;
             for (tf, opts) in offline_info.subscriptions.drain(..) {
-                if max_levels > 0 && tf.split('/').count() > max_levels {
+                let over_limit = max_levels > 0 && tf.split('/').count() > max_levels
+                    || max_subs > 0 && restored.len() >= max_subs;
+                if over_limit {
                     log::warn!(
-                        "{:?} transfer_session_state, dropping deep subscription {tf:?}",
+                        "{:?} transfer_session_state, dropping over-limit subscription {tf:?}",
                         self.id
                     );
-                    continue;
-                }
-                if max_subs > 0 && restored.len() >= max_subs {
-                    log::warn!(
-                        "{:?} transfer_session_state, subscription limit reached, dropping {tf:?}",
-                        self.id
-                    );
+                    if let Err(e) =
+                        self.scx.extends.router().await.remove(&tf, previous.clone()).await
+                    {
+                        log::warn!("transfer_session_state, router.remove, {e}");
+                    }
                     continue;
                 }
                 restored.push((tf, opts));
