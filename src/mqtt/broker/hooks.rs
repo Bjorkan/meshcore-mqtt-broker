@@ -66,6 +66,7 @@ impl MeshcoreHandler {
         let register = self.scx.extends.hook_mgr().register();
         for typ in [
             Type::ClientAuthenticate,
+            Type::ClientConnected,
             Type::HandshakeFailed,
             Type::ClientSubscribeCheckAcl,
             Type::MessagePublishCheckAcl,
@@ -225,13 +226,13 @@ impl MeshcoreHandler {
 
     /// Reconcile observer state after a handshake failed post-authentication.
     ///
-    /// Authentication assigns ownership and session tracking before the
-    /// session exists. When the handshake never completes, the failed
-    /// generation must not remain the owner, yet a surviving live peer for
-    /// the same key must not be stranded ownerless either: ownership (and
-    /// the takeover tracking entry) is handed back to the live peer, but
-    /// only when no newer generation owns the key. A newer established
-    /// owner and unrelated users are never disturbed.
+    /// Ownership activates at `ClientConnected`, so a handshake that fails
+    /// earlier owns nothing and its cleanup is a no-op. If the handshake
+    /// reached `ClientConnected` (ownership taken) and then failed before
+    /// the CONNACK could be delivered, the failed generation is released;
+    /// a surviving live peer for the same key may take the vacant slot
+    /// back, but only when no newer generation owns the key. A newer
+    /// established owner and unrelated users are never disturbed.
     async fn restore_observer_after_failed_handshake(&self, failed: &rmqtt::types::Id) {
         let Some(Principal::Publisher { public_key }) = self.principal(failed.username_ref())
         else {
@@ -316,20 +317,12 @@ impl Handler for MeshcoreHandler {
                     .auth
                     .authenticate(&info.id().to_string(), username, password, now)
                 {
-                    Ok(principal) => {
+                    Ok(_) => {
                         tracing::info!(client = %info.id(), "client authenticated");
-                        if let Principal::Publisher { public_key } = &principal {
-                            let previous = self
-                                .observer_sessions
-                                .lock()
-                                .expect("observer session lock")
-                                .insert(public_key.clone(), info.id().clone());
-                            if let Some(previous) =
-                                previous.filter(|id| id.client_id != info.id().client_id)
-                            {
-                                super::kick_session(&self.scx, previous).await;
-                            }
-                        }
+                        // Ownership and takeover activate only at
+                        // ClientConnected, once the session is stored.
+                        // Credential verification alone must never disturb
+                        // a surviving established observer.
                         (
                             false,
                             Some(HookResult::AuthResult(AuthResult::Allow(false, None))),
@@ -508,6 +501,31 @@ impl Handler for MeshcoreHandler {
             Parameter::HandshakeFailed(id) => {
                 self.release(id);
                 self.restore_observer_after_failed_handshake(id).await;
+                (true, acc)
+            }
+            Parameter::ClientConnected(session) => {
+                // Ownership activates exactly once per successful
+                // handshake: the session is already stored in the shared
+                // map, and the CONNACK has not been sent yet, so no normal
+                // traffic could have been processed. A pending handshake
+                // that never reaches this point owns nothing.
+                if let Some(Principal::Publisher { public_key }) =
+                    self.principal(session.id.username_ref())
+                {
+                    let id = session.id.clone();
+                    self.auth
+                        .activate_observer_owner(&public_key, &id.to_string());
+                    let previous = self
+                        .observer_sessions
+                        .lock()
+                        .expect("observer session lock")
+                        .insert(public_key, id.clone());
+                    if let Some(previous) =
+                        previous.filter(|previous| previous.client_id != id.client_id)
+                    {
+                        super::kick_session(&self.scx, previous).await;
+                    }
+                }
                 (true, acc)
             }
             Parameter::ClientDisconnected(session, _)

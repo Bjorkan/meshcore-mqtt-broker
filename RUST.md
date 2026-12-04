@@ -93,8 +93,9 @@ Status: **in progress**
       receive them via their own error subscription and admin meshcore/#
       subscribers keep full visibility, while limited/full roles stay
       protected; closing denials defer the disconnect behind a flush window.
-- [x] Port process-local observer session ownership: the newest authenticated
-      connection owns the public key and replaces the older connection.
+- [x] Port process-local observer session ownership: the newest established
+      (handshake-completed) connection owns the public key and replaces the
+      older connection; verified credentials alone never transfer ownership.
 - [x] Add MQTT-over-WebSocket integration tests against the Rust process for
       accepted, denied, filtered and private messages.
 - [x] Migrate GitHub Actions from Bun to locked Cargo checks and preserve a

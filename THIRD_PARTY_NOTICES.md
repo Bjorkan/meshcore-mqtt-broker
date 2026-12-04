@@ -23,4 +23,7 @@ recipient-aware retained pre-enqueue check so unauthorized retained topics never
 consume delivery-queue capacity; the final delivery gate still applies at send
 time. It also drops the redundant explicit username from one authentication
 debug log line (the connection identity is already logged); no passwords, JWTs
-or authentication secrets were or are logged.
+or authentication secrets were or are logged. It adds a `PostAuthenticate`
+hook that fires after credential verification but before the entry lock is
+taken, the previous session is kicked, or any session state is stored, so a
+pending handshake can be observed without disturbing the established owner.

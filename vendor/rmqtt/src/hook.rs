@@ -142,6 +142,13 @@ pub trait HookManager: Sync + Send {
     /// Release any admission reservations if the handshake fails.
     async fn handshake_failed(&self, _id: &Id) {}
 
+    /// Observe verified credentials before the session is established.
+    ///
+    /// Fires after `ClientAuthenticate` succeeds and before the entry lock
+    /// is taken, the previous session (if any) is kicked, or any session
+    /// state is stored. The default is a no-op.
+    async fn post_authenticate(&self, _connect_info: &ConnectInfo) {}
+
     /// Authorize a retained publication for one destination before enqueueing.
     ///
     /// The `id` is the exact destination session generation captured when the
@@ -394,6 +401,11 @@ pub enum Type {
     HandshakeFailed,
     /// Authenticate a connecting client.
     ClientAuthenticate,
+    /// Credential verification succeeded but the session is not established
+    /// yet: no session state has been created, replaced or removed, and no
+    /// CONNACK has been sent. Fires after `ClientAuthenticate` succeeds and
+    /// before the entry lock is taken.
+    PostAuthenticate,
     /// Process a received CONNECT packet.
     ClientConnect,
     /// Modify the CONNACK reason code before sending.
@@ -453,6 +465,7 @@ impl std::convert::From<&str> for Type {
 
             "handshake_failed" => Type::HandshakeFailed,
             "client_authenticate" => Type::ClientAuthenticate,
+            "post_authenticate" => Type::PostAuthenticate,
             "client_connect" => Type::ClientConnect,
             "client_connack" => Type::ClientConnack,
             "client_connected" => Type::ClientConnected,
@@ -515,6 +528,9 @@ pub enum Parameter<'a> {
     HandshakeFailed(&'a Id),
     /// Authentication request.
     ClientAuthenticate(&'a ConnectInfo),
+    /// Verified credentials for a handshake that has not established a
+    /// session yet. Handlers must not assume session state exists.
+    PostAuthenticate(&'a ConnectInfo),
     /// A client connection was established.
     ClientConnected(&'a Session),
     /// A client disconnected.
@@ -570,6 +586,7 @@ impl Parameter<'_> {
 
             Parameter::HandshakeFailed(_) => Type::HandshakeFailed,
             Parameter::ClientAuthenticate(_) => Type::ClientAuthenticate,
+            Parameter::PostAuthenticate(_) => Type::PostAuthenticate,
             Parameter::ClientConnect(_) => Type::ClientConnect,
             Parameter::ClientConnack(_, _) => Type::ClientConnack,
             Parameter::ClientConnected(_) => Type::ClientConnected,
@@ -831,6 +848,11 @@ impl HookManager for DefaultHookManager {
 
     async fn handshake_failed(&self, id: &Id) {
         self.exec(Type::HandshakeFailed, Parameter::HandshakeFailed(id)).await;
+    }
+
+    #[inline]
+    async fn post_authenticate(&self, connect_info: &ConnectInfo) {
+        self.exec(Type::PostAuthenticate, Parameter::PostAuthenticate(connect_info)).await;
     }
 
     #[inline]

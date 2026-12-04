@@ -250,6 +250,10 @@ async fn _handshake(
         return Err((ack, anyhow!("Authentication failed")));
     }
 
+    //hook, verified credentials before any session state changes hands.
+    //No session has been created, replaced or removed at this point.
+    scx.extends.hook_mgr().post_authenticate(&connect_info).await;
+
     let mut entry = match { scx.extends.shared().await.entry(id.clone()) }.try_lock().await {
         Err(e) => {
             return Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e));

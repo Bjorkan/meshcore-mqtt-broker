@@ -3341,6 +3341,492 @@ async fn observer_takeover_churn_keeps_single_owner() {
     );
 }
 
+/// Non-panicking session lookup: `None` once the generation is gone.
+async fn session_opt(broker: &Broker, client: &str) -> Option<rmqtt::session::Session> {
+    broker
+        .scx
+        .extends
+        .shared()
+        .await
+        .entry(rmqtt::types::Id::from(0, client.to_owned().into()))
+        .session()
+}
+
+/// Wait until a generation is gone or, for persistent (v5) sessions,
+/// retained offline: either way the generation can no longer publish.
+async fn wait_session_ended(broker: &Broker, client: &str) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match session_opt(broker, client).await {
+                Some(session) if session.connected().await.unwrap_or(false) => {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
+    })
+    .await
+    .expect("session never ended");
+}
+
+/// A raw observer handshake attempt that is expected to be refused: sends
+/// CONNECT and returns the socket with the unread-refused CONNACK bytes.
+async fn refused_observer_attempt(
+    port: u16,
+    v5: bool,
+    client: &str,
+    username: &str,
+    token: &str,
+) -> (Socket, Vec<u8>) {
+    let mut socket = websocket_path(port, if v5 { "/mqtt" } else { "/" }).await;
+    let packet = if v5 {
+        raw_connect_v5(client, username, token)
+    } else {
+        mqtt_connect(client, username, token)
+    };
+    socket.send(Message::Binary(packet.into())).await.unwrap();
+    let ack = read_packet(&mut socket).await;
+    (socket, ack)
+}
+
+fn assert_post_auth_refusal(ack: &[u8], v5: bool, context: &str) {
+    assert_eq!(ack[0], 0x20, "{context}: expected CONNACK, got {ack:02X?}");
+    // The entry lock fails after credential verification: ServiceUnavailable
+    // (v3 0x03 / v5 0x88). An authentication failure would be 0x05 / 0x87.
+    assert_eq!(
+        ack[3],
+        if v5 { 0x88 } else { 0x03 },
+        "{context}: must fail after auth, got {ack:02X?}"
+    );
+}
+
+async fn assert_socket_closed(socket: &mut Socket, context: &str) {
+    let closed = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .expect("{context}: no close after refused handshake");
+    assert!(
+        closed.is_none()
+            || closed.is_some_and(|message| message.is_err() || message.unwrap().is_close()),
+        "{context}: expected connection close"
+    );
+}
+
+/// Test-only gate parked in the `PostAuthenticate` hook: it blocks one
+/// targeted handshake after credential verification but before any session
+/// state changes (entry lock, kick, session store, CONNACK), enforcing exact
+/// interleavings without sleeps. Non-targeted handshakes pass through.
+#[derive(Clone)]
+struct PostAuthGate {
+    client_id: String,
+    username: String,
+    entered: Arc<tokio::sync::Barrier>,
+    release: Arc<tokio::sync::Barrier>,
+    armed: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl rmqtt::hook::Handler for PostAuthGate {
+    async fn hook(
+        &self,
+        param: &rmqtt::hook::Parameter,
+        acc: Option<rmqtt::hook::HookResult>,
+    ) -> rmqtt::hook::ReturnType {
+        if let rmqtt::hook::Parameter::PostAuthenticate(info) = param
+            && self.armed.load(Ordering::SeqCst)
+            && info.id().client_id.as_bytes() == self.client_id.as_bytes()
+            && info.id().username_ref() == self.username
+        {
+            timeout(Duration::from_secs(5), self.entered.wait())
+                .await
+                .expect("gated handshake never reached post-auth");
+            // The second barrier parks the handshake until the test has
+            // performed the racy step and is ready for the outcome.
+            let _ = timeout(Duration::from_secs(5), self.release.wait()).await;
+        }
+        (true, acc)
+    }
+}
+
+impl PostAuthGate {
+    fn new(client_id: &str, username: &str) -> Self {
+        Self {
+            client_id: client_id.into(),
+            username: username.into(),
+            entered: Arc::new(tokio::sync::Barrier::new(2)),
+            release: Arc::new(tokio::sync::Barrier::new(2)),
+            armed: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+
+    async fn install(&self, broker: &Broker) -> Box<dyn rmqtt::hook::Register> {
+        let register = broker.scx.extends.hook_mgr().register();
+        register
+            .add_priority(
+                rmqtt::hook::Type::PostAuthenticate,
+                u32::MAX,
+                Box::new(self.clone()),
+            )
+            .await;
+        register.start().await;
+        register
+    }
+}
+
+async fn connect_observer(
+    port: u16,
+    v5: bool,
+    client: &str,
+    username: &str,
+    token: &str,
+) -> Socket {
+    if v5 {
+        observer_connect_v5(port, client, username, token).await
+    } else {
+        connect(port, client, username, token).await
+    }
+}
+
+fn observer_payload(public_key: &str, n: u8) -> String {
+    format!(r#"{{"origin_id":"{public_key}","SNR":{n}}}"#)
+}
+
+async fn publish_observer(socket: &mut Socket, v5: bool, topic: &str, payload: &[u8]) {
+    if v5 {
+        publish_v5(socket, topic, payload, false).await;
+    } else {
+        publish(socket, topic, payload).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_observer_handshake_never_invalidates_the_survivor() {
+    // Exact interleaving enforced by a PostAuthenticate gate (no sleeps):
+    // 1. A is established with a valid JWT. 2. A publishes. 3. B (same
+    // public key AND same client ID, valid JWT) verifies credentials and
+    // parks before any session state changes. 4. While B is parked, A
+    // publishes again. 5. B is forced to fail at the entry lock. 6. A must
+    // still be connected, still own the key, and publish again; B must
+    // never have become an established owner.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "pending-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut survivor = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        let error_topic = format!("meshcore/STO/{public_key}/error");
+        assert_eq!(
+            protocol_subscribe(&mut survivor, &error_topic, v5, 0).await,
+            0,
+            "survivor subscribes to its error topic"
+        );
+        publish_observer(
+            &mut survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        // Park B after successful authentication, before session changes.
+        let gate = PostAuthGate::new("shared", &username);
+        let _registration = gate.install(&broker).await;
+        let mut pending = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+        let connect_packet = if v5 {
+            raw_connect_v5("shared", &username, &token)
+        } else {
+            mqtt_connect("shared", &username, &token)
+        };
+        pending
+            .send(Message::Binary(connect_packet.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .expect("B never reached post-auth");
+        // The survivor publishes while B is parked post-auth: this must be
+        // accepted (pending authentication alone invalidates nothing) and
+        // must trigger no denial on the survivor.
+        publish_observer(
+            &mut survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: survivor publish during pending takeover must be accepted"
+        );
+        assert_no_packet(&mut survivor).await;
+        // Force B's handshake to fail at the entry lock.
+        let guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "shared".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("B never released");
+        let ack = read_packet(&mut pending).await;
+        assert_post_auth_refusal(&ack, v5, "pending observer");
+        assert_socket_closed(&mut pending, "pending observer").await;
+        drop(guard);
+        // The survivor is still connected, still owns the key, and the
+        // failed handshake left no ghost owner behind.
+        publish_observer(
+            &mut survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 3).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+            "v5={v5}: survivor must own the key after the failed takeover"
+        );
+        assert!(session_opt(&broker, "shared").await.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_restoration_cannot_overwrite_a_newer_successful_owner() {
+    // B verifies credentials for a key owned by an established generation
+    // and then fails at the entry lock. The failure cleanup must neither
+    // clear nor overwrite the newer owner's registration, whichever order
+    // the failure and the takeover happen in.
+    for v5 in [false, true] {
+        for newer_first in [false, true] {
+            let broker = start_broker_with_heartbeat(None).await;
+            let (public_key, token) = observer_identity();
+            let username = format!("v1_{public_key}");
+            let topic = format!("meshcore/STO/{public_key}/packets");
+            let mut watcher = connect(
+                broker.port,
+                "restore-watcher",
+                "full",
+                broker.password.as_str(),
+            )
+            .await;
+            assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+            let mut first = connect_observer(broker.port, v5, "first", &username, &token).await;
+            publish_observer(
+                &mut first,
+                v5,
+                &topic,
+                observer_payload(&public_key, 1).as_bytes(),
+            )
+            .await;
+            assert_eq!(
+                decode_publish(&read_packet(&mut watcher).await),
+                (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+            );
+            if newer_first {
+                // The newer generation takes over before B attempts.
+                let mut newer =
+                    connect_observer(broker.port, v5, "second", &username, &token).await;
+                publish_observer(
+                    &mut newer,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 2).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 2).into_bytes())
+                );
+                // B verifies credentials after the takeover, then fails.
+                let guard = broker
+                    .scx
+                    .extends
+                    .shared()
+                    .await
+                    .entry(rmqtt::types::Id::from(0, "intruder".into()))
+                    .try_lock()
+                    .await
+                    .expect("test entry lock");
+                let (mut intruder, ack) =
+                    refused_observer_attempt(broker.port, v5, "intruder", &username, &token).await;
+                assert_post_auth_refusal(&ack, v5, "intruder after takeover");
+                assert_socket_closed(&mut intruder, "intruder after takeover").await;
+                drop(guard);
+                // The newer owner is untouched by the failed attempt.
+                publish_observer(
+                    &mut newer,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 3).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+                    "v5={v5} newer_first: newer owner must survive the failed attempt"
+                );
+                assert!(session_opt(&broker, "second").await.is_some());
+                assert!(session_opt(&broker, "intruder").await.is_none());
+            } else {
+                // B fails first, then the newer generation takes over.
+                let guard = broker
+                    .scx
+                    .extends
+                    .shared()
+                    .await
+                    .entry(rmqtt::types::Id::from(0, "intruder".into()))
+                    .try_lock()
+                    .await
+                    .expect("test entry lock");
+                let (mut intruder, ack) =
+                    refused_observer_attempt(broker.port, v5, "intruder", &username, &token).await;
+                assert_post_auth_refusal(&ack, v5, "intruder before takeover");
+                assert_socket_closed(&mut intruder, "intruder before takeover").await;
+                drop(guard);
+                // The first owner is untouched by the failed attempt.
+                publish_observer(
+                    &mut first,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 2).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 2).into_bytes())
+                );
+                // Takeover afterwards works exactly once.
+                let mut newer =
+                    connect_observer(broker.port, v5, "second", &username, &token).await;
+                publish_observer(
+                    &mut newer,
+                    v5,
+                    &topic,
+                    observer_payload(&public_key, 3).as_bytes(),
+                )
+                .await;
+                assert_eq!(
+                    decode_publish(&read_packet(&mut watcher).await),
+                    (topic.clone(), observer_payload(&public_key, 3).into_bytes()),
+                    "v5={v5} newer_first=false: takeover after failure must own the key"
+                );
+                assert!(session_opt(&broker, "second").await.is_some());
+                assert!(session_opt(&broker, "intruder").await.is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_disconnect_during_failed_handshake_leaves_no_ghost_owner() {
+    // The old generation disconnects while a same-client-ID replacement is
+    // parked post-auth, then the replacement is forced to fail. No
+    // disconnected generation may be restored as the active owner, and the
+    // next generation must take over cleanly.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "ghost-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut old = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        publish_observer(
+            &mut old,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        // Park the replacement after credential verification.
+        let gate = PostAuthGate::new("shared", &username);
+        let _registration = gate.install(&broker).await;
+        let mut pending = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+        let connect_packet = if v5 {
+            raw_connect_v5("shared", &username, &token)
+        } else {
+            mqtt_connect("shared", &username, &token)
+        };
+        pending
+            .send(Message::Binary(connect_packet.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .expect("replacement never reached post-auth");
+        // The old generation disconnects while the replacement is pending.
+        // (v5 handshakes carry a session-expiry interval, so the old
+        // generation may linger as an offline session: that is exactly the
+        // disconnected peer the failed-handshake restore must skip.)
+        drop(old);
+        wait_session_ended(&broker, "shared").await;
+        // Force the pending replacement to fail at the entry lock.
+        let guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "shared".into()))
+            .try_lock()
+            .await
+            .expect("test entry lock");
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("replacement never released");
+        let ack = read_packet(&mut pending).await;
+        assert_post_auth_refusal(&ack, v5, "pending replacement");
+        assert_socket_closed(&mut pending, "pending replacement").await;
+        drop(guard);
+        // Disarm the gate so the next generation handshakes normally.
+        gate.disarm();
+        // No ghost owner persists: the next generation takes over the key
+        // cleanly and publishes immediately.
+        let mut next = connect_observer(broker.port, v5, "shared", &username, &token).await;
+        publish_observer(
+            &mut next,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: next generation must own the key with no ghost owner"
+        );
+        assert!(session_opt(&broker, "shared").await.is_some());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_observer_handshake_cannot_steal_ownership() {
     let broker = start_broker_with_heartbeat(None).await;

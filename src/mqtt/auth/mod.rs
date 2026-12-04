@@ -115,8 +115,19 @@ impl AuthService {
             ));
         }
 
-        self.ownership.set(&public_key, connection_id);
+        // Credential verification only: ownership activates later, in the
+        // ClientConnected hook, after the session is stored and before it
+        // can process normal traffic. A merely authenticated (pending)
+        // handshake must never invalidate a surviving established owner.
         Ok(Principal::Publisher { public_key })
+    }
+
+    /// Mark an observer generation as the established owner of its public
+    /// key. Called only from the ClientConnected hook, i.e. once the new
+    /// session is stored in the shared map. Unconditional: a successful
+    /// handshake is exactly one new owner.
+    pub fn activate_observer_owner(&self, public_key: &str, connection_id: &str) {
+        self.ownership.set(public_key, connection_id);
     }
 
     pub fn is_observer_owner(&self, public_key: &str, connection_id: &str) -> bool {
@@ -342,10 +353,30 @@ mod tests {
     }
 
     #[test]
+    fn authentication_alone_never_assigns_observer_ownership() {
+        let auth = AuthService::new(config(), ObserverOwnership::default());
+        let (public_key, token) = observer_token(1_000);
+        let username = format!("v1_{public_key}");
+        // Credential verification succeeds but assigns nothing: the key
+        // stays ownerless until the handshake completes.
+        assert!(
+            auth.authenticate("pending-conn", &username, token.as_bytes(), 1_000)
+                .is_ok()
+        );
+        assert!(!auth.is_observer_owner(&public_key, "pending-conn"));
+        // Only handshake completion activates the generation.
+        auth.activate_observer_owner(&public_key, "pending-conn");
+        assert!(auth.is_observer_owner(&public_key, "pending-conn"));
+        auth.release("pending-conn", &username);
+        assert!(!auth.is_observer_owner(&public_key, "pending-conn"));
+    }
+
+    #[test]
     fn failed_handshake_restores_the_surviving_peer_only_when_vacant() {
         let auth = AuthService::new(config(), ObserverOwnership::default());
         let (public_key, token) = observer_token(1_000);
-        // Live peer owns the key; a failed replacement clears only itself.
+        // Live peer owns the key; a pending replacement authenticates
+        // without disturbing it, then fails before activation.
         assert!(
             auth.authenticate(
                 "live-conn",
@@ -355,6 +386,7 @@ mod tests {
             )
             .is_ok()
         );
+        auth.activate_observer_owner(&public_key, "live-conn");
         assert!(
             auth.authenticate(
                 "failed-conn",
@@ -364,8 +396,13 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(auth.is_observer_owner(&public_key, "failed-conn"));
+        assert!(auth.is_observer_owner(&public_key, "live-conn"));
+        // A handshake that completed and then failed: activation took
+        // ownership, failure cleanup releases exactly that generation,
+        // leaving a vacancy.
+        auth.activate_observer_owner(&public_key, "failed-conn");
         auth.release("failed-conn", &format!("v1_{public_key}"));
+        assert!(!auth.is_observer_owner(&public_key, "live-conn"));
         // Vacancy can be handed back to the surviving live peer.
         assert!(auth.restore_observer_owner(&public_key, "live-conn"));
         assert!(auth.is_observer_owner(&public_key, "live-conn"));
@@ -379,6 +416,7 @@ mod tests {
             )
             .is_ok()
         );
+        auth.activate_observer_owner(&public_key, "newer-conn");
         assert!(!auth.restore_observer_owner(&public_key, "live-conn"));
         assert!(auth.is_observer_owner(&public_key, "newer-conn"));
     }
@@ -393,12 +431,17 @@ mod tests {
             auth.authenticate("old-socket", &username, token.as_bytes(), 1_000)
                 .is_ok()
         );
+        auth.activate_observer_owner(&public_key, "old-socket");
         assert!(auth.is_observer_owner(&public_key, "old-socket"));
 
+        // A pending authentication alone changes nothing.
         assert!(
             auth.authenticate("new-socket", &username, token.as_bytes(), 1_000)
                 .is_ok()
         );
+        assert!(auth.is_observer_owner(&public_key, "old-socket"));
+        // Only the completed handshake takes over.
+        auth.activate_observer_owner(&public_key, "new-socket");
         assert!(!auth.is_observer_owner(&public_key, "old-socket"));
         assert!(auth.is_observer_owner(&public_key, "new-socket"));
 
