@@ -32,6 +32,7 @@ Docker network, verifies that it reaches the synthetic broker, then removes
 its container and route. Production broker configuration and state are untouched.
 Target and MeshCore.io forwarding are disabled in that WSS test.
 
-See [the deployment verification report](deployment-273.md) for actual results
-and the distinction between observed production traffic, isolated image tests,
-and remaining physical-hardware/platform checks.
+Record results against the exact image digest or local image ID and commit when known.
+Synthetic checks do not prove physical firmware behavior, production Beacon
+reconnect behavior, or a real ARM64 deployment. Run those checks separately
+where relevant; never inject failure tests into live integrations.

@@ -28,7 +28,7 @@ Verify real WSS CONNECT/SUBSCRIBE with read-only subscriber, heartbeat, permitte
 
 ## Upgrades and rollback
 
-Save previous private config and exact image reference. Review [migration](migration.md), release security reports and new config requirements. Change image to desired verified tag/digest, pull and recreate, then repeat preflight. If verification fails restore previous compatible configuration and pinned image and recreate.
+Save previous private config and exact image reference. Review release security reports, [configuration requirements](configuration.md), [policy compatibility](policies.md) and [protocol behavior](protocol.md). Change image to desired verified tag/digest, pull and recreate, then repeat preflight. If verification fails restore previous compatible configuration and pinned image and recreate.
 
 Every restart clears local sessions, retained messages, ownership, status history and integration queues/counters. Clients reconnect/resubscribe and observers republish state. Remote target retention is independent; rollback does not clear remote retained data. Avoid retained commands unless replay is intended.
 

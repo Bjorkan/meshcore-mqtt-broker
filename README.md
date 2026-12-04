@@ -257,7 +257,7 @@ You can report a problem or request a feature using [GitHub Issues](https://gith
 
 ## Documentation
 
-See the [documentation index](docs/README.md) for configuration, policies, MQTT protocol, production deployment, monitoring and errors, integrations, architecture, development and migration.
+See the [documentation index](docs/README.md) for configuration, policies, MQTT protocol, production deployment, monitoring and errors, integrations, architecture and development.
 
 ## For developers and advanced operators
 
@@ -268,7 +268,7 @@ cargo run --locked --release
 cargo test --all-targets --locked
 ```
 
-For current architecture and verification commands, see [architecture](docs/architecture.md) and [development](docs/development.md). [RUST.md](RUST.md) retains historical migration notes. For module-specific documentation, see [src/README.md](src/README.md). For optional external integration checks, see [tests/external/README.md](tests/external/README.md).
+For current architecture and verification commands, see [architecture](docs/architecture.md) and [development](docs/development.md). For module-specific documentation, see [src/README.md](src/README.md). For optional external integration checks, see [tests/external/README.md](tests/external/README.md).
 
 ## AI-generated code disclaimer
 

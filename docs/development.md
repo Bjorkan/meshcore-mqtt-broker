@@ -31,4 +31,4 @@ Unit tests cover config, policy filters/projection, JWT verification and integra
 
 ## Documentation ownership
 
-Root README is quick start; [docs index](README.md) links authoritative references. Module READMEs explain responsibilities, AGENTS.md files prescribe invariants, [migration](migration.md) records deliberate differences. Update affected references with behavior changes. The lightweight link check verifies local inline Markdown links/images outside fenced code and vendor; it does not validate anchors, external sites or semantic correctness.
+Root README is quick start; [docs index](README.md) links authoritative references. Module READMEs explain responsibilities, AGENTS.md files prescribe invariants. Update affected references with behavior changes. The lightweight link check verifies local inline Markdown links/images outside fenced code and vendor; it does not validate anchors, external sites or semantic correctness.

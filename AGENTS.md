@@ -1,6 +1,6 @@
 # Coding-agent instructions
 
-This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT, migrated from TypeScript/Bun/Aedes. External MQTT and MeshCore.io behavior matters more than preserving internal implementation. Read `README.md` for quick start and `docs/README.md` for current authoritative references. `RUST.md` is historical migration evidence.
+This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT. External MQTT and MeshCore.io behavior matters more than preserving internal implementation. Read `README.md` for quick start and `docs/README.md` for current authoritative references.
 
 ## Scope and delivery
 
@@ -77,7 +77,6 @@ For dependency/security policy changes, also run `cargo deny check advisories li
 - `.github/AGENTS.md` — workflows, supply chain and smoke tests.
 - `README.md` — installation, configuration and operation.
 - `docs/README.md` — current configuration, policy, protocol, operations, deployment, integration, architecture and development references.
-- `RUST.md` — historical migration checklist and verification evidence.
 - `SECURITY.md` — responsible reporting and deployment posture.
 - `THIRD_PARTY_NOTICES.md` — dependency notices.
 

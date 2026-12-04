@@ -40,7 +40,7 @@ GET /status is unauthenticated on the same listener as MQTT; restrict external a
 | ingressPending | pending ingress work |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |
 | dedupEntries, observerEntries, nodeEntries | transient cache sizes, not global mesh totals |
-| completedUploads | completed jobs; consult dry-run setting before interpreting as real uploads |
+| completedUploads | finished jobs, including terminal HTTP rejections; dry-run is not a real upload |
 | droppedUploads | dropped upload work |
 | capacityRejectedUploads | work rejected at capacity |
 

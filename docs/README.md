@@ -12,7 +12,6 @@ Start with the [project README](../README.md). These references describe the cur
 | [Integrations](integrations.md) | Target MQTT and MeshCore.io |
 | [Architecture](architecture.md) | Developers and reviewers |
 | [Development](development.md) | Build, tests, CI and vendor maintenance |
-| [Migration](migration.md) | Legacy compatibility |
 
 [Security policy](../SECURITY.md) · [Source module map](../src/README.md) · [Agent instructions](../AGENTS.md) · [Third-party notices](../THIRD_PARTY_NOTICES.md).
 
