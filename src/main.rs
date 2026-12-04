@@ -4,7 +4,7 @@ use meshcore_mqtt_broker::frontend::{
     StatusState, handle_frontend_connection, run_healthcheck, shutdown_signal,
 };
 use meshcore_mqtt_broker::meshcore_io::MeshcoreIoRuntime;
-use meshcore_mqtt_broker::mqtt::auth::ObserverOwnership;
+use meshcore_mqtt_broker::mqtt::broker::ObserverRegistry;
 use meshcore_mqtt_broker::mqtt::broker::{
     HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, RoleRouter,
 };
@@ -52,11 +52,11 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let (internal_reservation, internal_addr) = reserve_loopback_address()?;
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
     let scx = ServerContext::new().build().await;
-    let ownership = ObserverOwnership::default();
+    let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(RoleRouter::new(
         scx.clone(),
         config.clone(),
-        ownership.clone(),
+        observers.clone(),
     ));
 
     MemoryRetainStorage::new(scx.clone()).install().await;
@@ -71,7 +71,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
             return Err(error.into());
         }
     };
-    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), ownership)
+    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers)
         .with_integrations(target.clone(), meshcore_io.clone());
     let _registration = handler.register().await;
     let heartbeat_task = HeartbeatPublisher::spawn(scx.clone());

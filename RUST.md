@@ -256,9 +256,14 @@ actor or persistence layer.
 - RMQTT owns sockets, sessions, subscriptions, routing and retained packets
   through `ServerContext`; shutdown stops admission, keeps ACL hooks active, stops
   the broker task and explicitly disconnects the remaining sessions.
-- `ObserverOwnership` is shared only by authentication, publish ACL and route
-  filtering so all three observe the same current session. Its synchronous
-  critical sections contain no `.await`.
+- `ObserverRegistry` is the single authoritative registry of established
+  observer ownership: one map from public key to exact RMQTT connection
+  generation behind one lock, shared by activation, publish/subscribe ACL,
+  delivery authorization, route filtering and the observer count so no two
+  of them can diverge. Activation atomically replaces and returns the
+  displaced generation (disconnected only after the lock is released);
+  release removes only the exact generation. Its synchronous critical
+  sections contain no `.await`.
 - Target MQTT has one FIFO worker that owns its receiver and publish order.
   Producers hold only a bounded sender; `stop()` closes it, drains with a
   deadline, joins or aborts the owned task, then stops the network sink.

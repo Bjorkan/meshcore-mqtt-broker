@@ -9,7 +9,7 @@
      Publish, PublishAclResult, Reason, Subscribe, SubscribeAclResult, Superuser, To, TopicFilter,
      Unsubscribe,
  };
-@@ -139,6 +139,27 @@
+@@ -139,6 +139,36 @@
      /// in the CONNACK response to the client.
      async fn client_connect(&self, connect_info: &ConnectInfo) -> Option<UserProperties>;
  
@@ -22,6 +22,15 @@
 +    /// is taken, the previous session (if any) is kicked, or any session
 +    /// state is stored. The default is a no-op.
 +    async fn post_authenticate(&self, _connect_info: &ConnectInfo) {}
++
++    /// Observe a handshake that completed up to and including CONNACK
++    /// transmission.
++    ///
++    /// Fires after the CONNACK bytes have been accepted by the transport
++    /// and before the session task starts processing normal traffic. A
++    /// handshake whose CONNACK transmission failed never reaches this
++    /// point. The default is a no-op.
++    async fn client_established(&self, _session: &Session) {}
 +
 +    /// Authorize a retained publication for one destination before enqueueing.
 +    ///
@@ -37,7 +46,7 @@
      /// Authenticate a connecting client.
      ///
      /// Returns a triple of (connection acknowledgment reason,
-@@ -311,6 +332,12 @@
+@@ -311,6 +341,12 @@
      /// or `None` to drop the message silently.
      async fn message_publish(&self, from: From, p: &Publish) -> Option<Publish>;
  
@@ -50,7 +59,7 @@
      /// A message has been delivered to the client.
      ///
      /// Returns `Some(Publish)` to replace the delivered message,
-@@ -370,8 +397,15 @@
+@@ -370,14 +406,25 @@
      /// A subscription has been removed from a session.
      SessionUnsubscribed,
  
@@ -66,7 +75,17 @@
      /// Process a received CONNECT packet.
      ClientConnect,
      /// Modify the CONNACK reason code before sending.
-@@ -393,6 +427,12 @@
+     ClientConnack,
+     /// A client connection has been fully established.
+     ClientConnected,
++    /// A client handshake reached the connection-establishment boundary:
++    /// the CONNACK has been transmitted successfully and the session task
++    /// has not started processing normal traffic yet.
++    ClientEstablished,
+     /// A client has disconnected.
+     ClientDisconnected,
+     /// Process a received SUBSCRIBE packet.
+@@ -393,6 +440,12 @@
      MessagePublishCheckAcl,
      /// Process an incoming PUBLISH packet.
      MessagePublish,
@@ -79,7 +98,7 @@
      /// A message was delivered to a subscriber.
      MessageDelivered,
      /// A message was acknowledged by the subscriber.
-@@ -423,7 +463,9 @@
+@@ -423,10 +476,13 @@
              "session_subscribed" => Type::SessionSubscribed,
              "session_unsubscribed" => Type::SessionUnsubscribed,
  
@@ -89,7 +108,11 @@
              "client_connect" => Type::ClientConnect,
              "client_connack" => Type::ClientConnack,
              "client_connected" => Type::ClientConnected,
-@@ -435,6 +477,8 @@
++            "client_established" => Type::ClientEstablished,
+             "client_disconnected" => Type::ClientDisconnected,
+             "client_subscribe" => Type::ClientSubscribe,
+             "client_unsubscribe" => Type::ClientUnsubscribe,
+@@ -435,6 +491,8 @@
  
              "message_publish_check_acl" => Type::MessagePublishCheckAcl,
              "message_publish" => Type::MessagePublish,
@@ -98,7 +121,7 @@
              "message_delivered" => Type::MessageDelivered,
              "message_acked" => Type::MessageAcked,
              "message_dropped" => Type::MessageDropped,
-@@ -480,8 +524,13 @@
+@@ -480,10 +538,18 @@
      ClientConnect(&'a ConnectInfo),
      /// A CONNACK is about to be sent.
      ClientConnack(&'a ConnectInfo, &'a ConnectAckReason),
@@ -111,8 +134,13 @@
 +    PostAuthenticate(&'a ConnectInfo),
      /// A client connection was established.
      ClientConnected(&'a Session),
++    /// A client handshake completed up to and including CONNACK
++    /// transmission. The session exists; normal traffic has not started.
++    ClientEstablished(&'a Session),
      /// A client disconnected.
-@@ -499,6 +548,12 @@
+     ClientDisconnected(&'a Session, Reason),
+     /// A SUBSCRIBE packet was received.
+@@ -499,6 +565,12 @@
      MessagePublishCheckAcl(&'a Session, &'a Publish),
      /// An incoming PUBLISH packet.
      MessagePublish(Option<&'a Session>, From, &'a Publish),
@@ -125,7 +153,7 @@
      /// A message was delivered to a subscriber.
      MessageDelivered(&'a Session, From, &'a Publish),
      /// A message was acknowledged.
-@@ -529,7 +584,9 @@
+@@ -529,10 +601,13 @@
              Parameter::SessionSubscribed(_, _) => Type::SessionSubscribed,
              Parameter::SessionUnsubscribed(_, _) => Type::SessionUnsubscribed,
  
@@ -135,7 +163,11 @@
              Parameter::ClientConnect(_) => Type::ClientConnect,
              Parameter::ClientConnack(_, _) => Type::ClientConnack,
              Parameter::ClientConnected(_) => Type::ClientConnected,
-@@ -541,6 +598,8 @@
++            Parameter::ClientEstablished(_) => Type::ClientEstablished,
+             Parameter::ClientDisconnected(_, _) => Type::ClientDisconnected,
+             Parameter::ClientSubscribe(_, _) => Type::ClientSubscribe,
+             Parameter::ClientUnsubscribe(_, _) => Type::ClientUnsubscribe,
+@@ -541,6 +616,8 @@
  
              Parameter::MessagePublishCheckAcl(_, _) => Type::MessagePublishCheckAcl,
              Parameter::MessagePublish(_, _, _) => Type::MessagePublish,
@@ -144,7 +176,7 @@
              Parameter::MessageDelivered(_, _, _) => Type::MessageDelivered,
              Parameter::MessageAcked(_, _, _) => Type::MessageAcked,
              Parameter::MessageDropped(_, _, _, _) => Type::MessageDropped,
-@@ -583,6 +642,9 @@
+@@ -583,6 +660,9 @@
      PublishAclResult(PublishAclResult),
      /// Modified publish message from publish/delivery hooks.
      Publish(Publish),
@@ -154,7 +186,7 @@
      /// Indicates the message has expired.
      MessageExpiry,
      /// Reply to a gRPC cluster message.
-@@ -590,6 +652,14 @@
+@@ -590,6 +670,14 @@
      GrpcMessageReply(Result<grpc::MessageReply>),
  }
  
@@ -169,7 +201,7 @@
  /// Internal registry entry for a single hook handler.
  ///
  /// Tracks the handler instance and its enabled state.
-@@ -722,7 +792,9 @@
+@@ -722,7 +810,9 @@
              _ => ConnectAckReason::V3(v3::ConnectAckReason::ConnectionAccepted),
          };
  
@@ -180,7 +212,7 @@
          if connect_info.username().is_none() && allow_anonymous {
              return (ok(), false, None);
          }
-@@ -774,6 +846,24 @@
+@@ -774,6 +864,29 @@
          (ok(), false, None)
      }
  
@@ -191,6 +223,11 @@
 +    #[inline]
 +    async fn post_authenticate(&self, connect_info: &ConnectInfo) {
 +        self.exec(Type::PostAuthenticate, Parameter::PostAuthenticate(connect_info)).await;
++    }
++
++    #[inline]
++    async fn client_established(&self, session: &Session) {
++        self.exec(Type::ClientEstablished, Parameter::ClientEstablished(session)).await;
 +    }
 +
 +    #[inline]
@@ -205,7 +242,7 @@
      ///When sending mqtt:: connectack message
      async fn client_connack(
          &self,
-@@ -1017,6 +1107,15 @@
+@@ -1017,6 +1130,15 @@
      }
  
      #[inline]
@@ -673,7 +710,7 @@
  
 --- a/rmqtt-0.24.0/src/v3.rs
 +++ b/vendor/rmqtt/src/v3.rs
-@@ -171,29 +171,39 @@
+@@ -171,29 +171,42 @@
  
      let now = std::time::Instant::now();
      let exec = scx.handshake_exec.get(sink.cfg.laddr.port(), &sink.cfg);
@@ -701,6 +738,9 @@
 +                sink.send_connect_ack(ConnectAckReasonV3::ConnectionAccepted, session_present)
 +                    .await
 +                    .map_err(|e| (ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e))?;
++                // The handshake reached the connection-establishment
++                // boundary: CONNACK transmitted, normal traffic not started.
++                scx.extends.hook_mgr().client_established(state.session()).await;
 +                Ok((state, keep_alive))
 +            }
 +            Ok(Err((ack_code, e))) => {
@@ -733,7 +773,7 @@
  }
  
  #[inline]
-@@ -240,6 +250,10 @@
+@@ -240,6 +253,10 @@
          return Err((ack, anyhow!("Authentication failed")));
      }
  
@@ -744,7 +784,7 @@
      let mut entry = match { scx.extends.shared().await.entry(id.clone()) }.try_lock().await {
          Err(e) => {
              return Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e));
-@@ -248,7 +262,8 @@
+@@ -248,7 +265,8 @@
      };
  
      // Kick out the current session, if it exists
@@ -756,7 +796,7 @@
              Err(e) => {
 --- a/rmqtt-0.24.0/src/v5.rs
 +++ b/vendor/rmqtt/src/v5.rs
-@@ -179,29 +179,39 @@
+@@ -179,29 +179,42 @@
  
      let now = std::time::Instant::now();
      let exec = scx.handshake_exec.get(sink.cfg.laddr.port(), &sink.cfg);
@@ -784,6 +824,9 @@
 +                sink.send_connect_ack(ack)
 +                    .await
 +                    .map_err(|e| (ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e))?;
++                // The handshake reached the connection-establishment
++                // boundary: CONNACK transmitted, normal traffic not started.
++                scx.extends.hook_mgr().client_established(state.session()).await;
 +                Ok((state, keep_alive))
 +            }
 +            Ok(Err((ack_code, e))) => {
@@ -816,7 +859,7 @@
  }
  
  #[inline]
-@@ -280,6 +290,10 @@
+@@ -280,6 +293,10 @@
          return Err((ack, anyhow!("Authentication failed")));
      }
  
@@ -827,7 +870,7 @@
      let mut entry = match { scx.extends.shared().await.entry(id.clone()) }.try_lock().await {
          Err(e) => {
              return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e));
-@@ -288,7 +302,8 @@
+@@ -288,7 +305,8 @@
      };
  
      // Kick out the current session, if it exists

@@ -26,4 +26,8 @@ debug log line (the connection identity is already logged); no passwords, JWTs
 or authentication secrets were or are logged. It adds a `PostAuthenticate`
 hook that fires after credential verification but before the entry lock is
 taken, the previous session is kicked, or any session state is stored, so a
-pending handshake can be observed without disturbing the established owner.
+pending handshake can be observed without disturbing the established owner;
+and a `ClientEstablished` hook that fires after the CONNACK bytes have been
+accepted by the transport and before the session task starts processing
+normal traffic, which is the single point where established observer
+ownership activates.

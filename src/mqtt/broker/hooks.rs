@@ -1,9 +1,10 @@
 use super::notifications::DenialNotifier;
+use super::observer::ObserverRegistry;
 use super::router::DENIED_WILL_SINK_TOPIC;
 use super::status_guard::StatusGuard;
 use crate::config::{Config, Projection};
 use crate::meshcore_io::MeshcoreIoRuntime;
-use crate::mqtt::auth::{AuthService, ObserverOwnership, Principal, principal_from_username};
+use crate::mqtt::auth::{AuthService, Principal, principal_from_username};
 use crate::mqtt::errors::ObserverError;
 use crate::mqtt::policy::{
     authorize_publish_with_retain, authorize_subscribe, parse_meshcore_topic, recipient_allows,
@@ -15,8 +16,7 @@ use rmqtt::codec::v5::SubscribeAckReason;
 use rmqtt::context::ServerContext;
 use rmqtt::hook::{DeliveryDecision, Handler, HookResult, Parameter, Register, ReturnType, Type};
 use rmqtt::types::{AuthResult, FromType, Publish, PublishAclResult, SubscribeReturn};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
@@ -24,7 +24,7 @@ pub struct MeshcoreHandler {
     config: Arc<Config>,
     auth: AuthService,
     scx: ServerContext,
-    observer_sessions: Arc<Mutex<HashMap<String, rmqtt::types::Id>>>,
+    observers: ObserverRegistry,
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
     status_guard: StatusGuard,
@@ -32,12 +32,12 @@ pub struct MeshcoreHandler {
 }
 
 impl MeshcoreHandler {
-    pub fn new(config: Arc<Config>, scx: ServerContext, ownership: ObserverOwnership) -> Self {
+    pub fn new(config: Arc<Config>, scx: ServerContext, observers: ObserverRegistry) -> Self {
         Self {
-            auth: AuthService::new(config.clone(), ownership),
+            auth: AuthService::new(config.clone()),
             config,
             scx: scx.clone(),
-            observer_sessions: Arc::new(Mutex::new(HashMap::new())),
+            observers,
             target: None,
             meshcore_io: None,
             status_guard: StatusGuard::new(),
@@ -55,18 +55,17 @@ impl MeshcoreHandler {
         self
     }
 
+    /// The number of currently owned observer keys, read from the same
+    /// authoritative registry as every authorization decision.
     pub fn observer_count(&self) -> usize {
-        self.observer_sessions
-            .lock()
-            .expect("observer session lock")
-            .len()
+        self.observers.len()
     }
 
     pub async fn register(&self) -> Box<dyn Register> {
         let register = self.scx.extends.hook_mgr().register();
         for typ in [
             Type::ClientAuthenticate,
-            Type::ClientConnected,
+            Type::ClientEstablished,
             Type::HandshakeFailed,
             Type::ClientSubscribeCheckAcl,
             Type::MessagePublishCheckAcl,
@@ -146,7 +145,7 @@ impl MeshcoreHandler {
         };
         let owns = match &principal {
             Principal::Publisher { public_key } => {
-                self.auth.is_observer_owner(public_key, &id.to_string())
+                self.observers.is_owner(public_key, &id.to_string())
             }
             _ => true,
         };
@@ -170,7 +169,7 @@ impl MeshcoreHandler {
         };
         let owns = match &principal {
             Principal::Publisher { public_key } => {
-                self.auth.is_observer_owner(public_key, &id.to_string())
+                self.observers.is_owner(public_key, &id.to_string())
             }
             _ => true,
         };
@@ -210,67 +209,11 @@ impl MeshcoreHandler {
     }
 
     fn release(&self, id: &rmqtt::types::Id) {
-        let connection_id = id.to_string();
-        let principal = self.principal(id.username_ref());
-        self.auth.release(&connection_id, id.username_ref());
-        if let Some(Principal::Publisher { public_key }) = principal {
-            let mut sessions = self
-                .observer_sessions
-                .lock()
-                .expect("observer session lock");
-            if sessions.get(&public_key) == Some(id) {
-                sessions.remove(&public_key);
-            }
-        }
-    }
-
-    /// Reconcile observer state after a handshake failed post-authentication.
-    ///
-    /// Ownership activates at `ClientConnected`, so a handshake that fails
-    /// earlier owns nothing and its cleanup is a no-op. If the handshake
-    /// reached `ClientConnected` (ownership taken) and then failed before
-    /// the CONNACK could be delivered, the failed generation is released;
-    /// a surviving live peer for the same key may take the vacant slot
-    /// back, but only when no newer generation owns the key. A newer
-    /// established owner and unrelated users are never disturbed.
-    async fn restore_observer_after_failed_handshake(&self, failed: &rmqtt::types::Id) {
-        let Some(Principal::Publisher { public_key }) = self.principal(failed.username_ref())
-        else {
-            return;
-        };
-        let peer = self
-            .scx
-            .extends
-            .shared()
-            .await
-            .entry(failed.clone())
-            .session();
-        let Some(peer) = peer else { return };
-        // Never resurrect the failed generation itself.
-        if peer.id == *failed {
-            return;
-        }
-        // Only the same observer key qualifies (spelling may differ in case).
-        let same_key = matches!(
-            self.principal(peer.id.username_ref()),
-            Some(Principal::Publisher { public_key: peer_key })
-                if peer_key.eq_ignore_ascii_case(&public_key)
-        );
-        if !same_key {
-            return;
-        }
-        // Only a live peer takes ownership back; an offline peer reclaims
-        // the key when it reconnects.
-        if peer.connected().await.unwrap_or(false)
-            && self
-                .auth
-                .restore_observer_owner(&public_key, &peer.id.to_string())
-        {
-            let mut sessions = self
-                .observer_sessions
-                .lock()
-                .expect("observer session lock");
-            sessions.entry(public_key).or_insert(peer.id.clone());
+        self.auth.release(&id.to_string(), id.username_ref());
+        if let Some(Principal::Publisher { public_key }) = self.principal(id.username_ref()) {
+            // Pinned to the exact generation: a stale disconnect can never
+            // remove the current owner.
+            self.observers.release(&public_key, id);
         }
     }
 
@@ -348,9 +291,9 @@ impl Handler for MeshcoreHandler {
                     );
                 };
                 let owns = match &principal {
-                    Principal::Publisher { public_key } => self
-                        .auth
-                        .is_observer_owner(public_key, &session.id.to_string()),
+                    Principal::Publisher { public_key } => {
+                        self.observers.is_owner(public_key, &session.id.to_string())
+                    }
                     _ => true,
                 };
                 match authorize_subscribe(
@@ -393,9 +336,9 @@ impl Handler for MeshcoreHandler {
                     );
                 };
                 let owns = match &principal {
-                    Principal::Publisher { public_key } => self
-                        .auth
-                        .is_observer_owner(public_key, &session.id.to_string()),
+                    Principal::Publisher { public_key } => {
+                        self.observers.is_owner(public_key, &session.id.to_string())
+                    }
                     _ => true,
                 };
                 match authorize_publish_with_retain(
@@ -453,9 +396,9 @@ impl Handler for MeshcoreHandler {
                     return (false, Some(HookResult::Publish(denied)));
                 };
                 let owns = match &principal {
-                    Principal::Publisher { public_key } => self
-                        .auth
-                        .is_observer_owner(public_key, &from.id.to_string()),
+                    Principal::Publisher { public_key } => {
+                        self.observers.is_owner(public_key, &from.id.to_string())
+                    }
                     _ => true,
                 };
                 match self.transform_and_forward(&principal, owns, publish) {
@@ -479,9 +422,9 @@ impl Handler for MeshcoreHandler {
                     return (false, Some(HookResult::Publish(denied)));
                 };
                 let owns = match &principal {
-                    Principal::Publisher { public_key } => self
-                        .auth
-                        .is_observer_owner(public_key, &session.id.to_string()),
+                    Principal::Publisher { public_key } => {
+                        self.observers.is_owner(public_key, &session.id.to_string())
+                    }
                     _ => true,
                 };
                 if let Ok(changed) = self.transform_and_forward(&principal, owns, publish) {
@@ -499,29 +442,34 @@ impl Handler for MeshcoreHandler {
                 (false, Some(HookResult::RetainAuthorize(allow)))
             }
             Parameter::HandshakeFailed(id) => {
+                // Ownership activates only at the establishment boundary,
+                // so a failed handshake never owns anything: release the
+                // exact generation (a no-op unless it had activated) and
+                // return. No restoration pass is needed or kept.
                 self.release(id);
-                self.restore_observer_after_failed_handshake(id).await;
                 (true, acc)
             }
-            Parameter::ClientConnected(session) => {
-                // Ownership activates exactly once per successful
-                // handshake: the session is already stored in the shared
-                // map, and the CONNACK has not been sent yet, so no normal
-                // traffic could have been processed. A pending handshake
-                // that never reaches this point owns nothing.
+            Parameter::ClientEstablished(session) => {
+                // Ownership activates exactly once per completed handshake:
+                // the CONNACK has been transmitted and the session task has
+                // not started normal traffic yet. The registry write is a
+                // single atomic replace-and-return-previous; the displaced
+                // generation is disconnected only after the lock is
+                // released, targeting exactly that generation.
+                //
+                // Generation isolation: a session that has already been
+                // superseded in the shared map (same client ID taken over
+                // while this handshake was in flight) must not activate.
                 if let Some(Principal::Publisher { public_key }) =
                     self.principal(session.id.username_ref())
                 {
                     let id = session.id.clone();
-                    self.auth
-                        .activate_observer_owner(&public_key, &id.to_string());
-                    let previous = self
-                        .observer_sessions
-                        .lock()
-                        .expect("observer session lock")
-                        .insert(public_key, id.clone());
-                    if let Some(previous) =
-                        previous.filter(|previous| previous.client_id != id.client_id)
+                    let current = self.scx.extends.shared().await.entry(id.clone()).id_same();
+                    if current != Some(true) {
+                        return (true, acc);
+                    }
+                    if let Some(previous) = self.observers.activate(&public_key, &id)
+                        && previous.client_id != id.client_id
                     {
                         super::kick_session(&self.scx, previous).await;
                     }
@@ -543,7 +491,7 @@ mod tests {
     use super::*;
     use crate::config::HealthcheckConfig;
     use crate::mqtt::broker::notifications::{denial_iata, extract_topic_iata};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     async fn test_handler() -> MeshcoreHandler {
         let config = Arc::new(Config {
@@ -566,7 +514,7 @@ mod tests {
             },
         });
         let scx = ServerContext::new().build().await;
-        MeshcoreHandler::new(config, scx, ObserverOwnership::default())
+        MeshcoreHandler::new(config, scx, ObserverRegistry::default())
     }
 
     #[tokio::test(start_paused = true)]
@@ -615,7 +563,7 @@ mod tests {
             },
         });
         let scx = ServerContext::new().build().await;
-        let handler = MeshcoreHandler::new(config, scx, ObserverOwnership::default());
+        let handler = MeshcoreHandler::new(config, scx, ObserverRegistry::default());
         let id = rmqtt::types::Id::new(0, 0, None, None, "client".into(), Some("full".into()));
         let publish = |topic: &str| {
             Publish::from(rmqtt::types::CodecPublish {

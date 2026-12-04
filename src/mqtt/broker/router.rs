@@ -1,5 +1,6 @@
+use super::observer::ObserverRegistry;
 use crate::config::Config;
-use crate::mqtt::auth::{ObserverOwnership, Principal, principal_from_username};
+use crate::mqtt::auth::{Principal, principal_from_username};
 use crate::mqtt::policy::delivery_allows;
 use async_trait::async_trait;
 use rmqtt::context::ServerContext;
@@ -16,11 +17,11 @@ pub const DENIED_WILL_SINK_TOPIC: &str = "$meshcore/denied-will";
 pub struct RoleRouter {
     inner: DefaultRouter,
     config: Arc<Config>,
-    ownership: ObserverOwnership,
+    ownership: ObserverRegistry,
 }
 
 impl RoleRouter {
-    pub fn new(scx: ServerContext, config: Arc<Config>, ownership: ObserverOwnership) -> Self {
+    pub fn new(scx: ServerContext, config: Arc<Config>, ownership: ObserverRegistry) -> Self {
         Self {
             inner: DefaultRouter::new(Some(scx)),
             config,

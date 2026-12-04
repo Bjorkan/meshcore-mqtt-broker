@@ -149,6 +149,15 @@ pub trait HookManager: Sync + Send {
     /// state is stored. The default is a no-op.
     async fn post_authenticate(&self, _connect_info: &ConnectInfo) {}
 
+    /// Observe a handshake that completed up to and including CONNACK
+    /// transmission.
+    ///
+    /// Fires after the CONNACK bytes have been accepted by the transport
+    /// and before the session task starts processing normal traffic. A
+    /// handshake whose CONNACK transmission failed never reaches this
+    /// point. The default is a no-op.
+    async fn client_established(&self, _session: &Session) {}
+
     /// Authorize a retained publication for one destination before enqueueing.
     ///
     /// The `id` is the exact destination session generation captured when the
@@ -412,6 +421,10 @@ pub enum Type {
     ClientConnack,
     /// A client connection has been fully established.
     ClientConnected,
+    /// A client handshake reached the connection-establishment boundary:
+    /// the CONNACK has been transmitted successfully and the session task
+    /// has not started processing normal traffic yet.
+    ClientEstablished,
     /// A client has disconnected.
     ClientDisconnected,
     /// Process a received SUBSCRIBE packet.
@@ -469,6 +482,7 @@ impl std::convert::From<&str> for Type {
             "client_connect" => Type::ClientConnect,
             "client_connack" => Type::ClientConnack,
             "client_connected" => Type::ClientConnected,
+            "client_established" => Type::ClientEstablished,
             "client_disconnected" => Type::ClientDisconnected,
             "client_subscribe" => Type::ClientSubscribe,
             "client_unsubscribe" => Type::ClientUnsubscribe,
@@ -533,6 +547,9 @@ pub enum Parameter<'a> {
     PostAuthenticate(&'a ConnectInfo),
     /// A client connection was established.
     ClientConnected(&'a Session),
+    /// A client handshake completed up to and including CONNACK
+    /// transmission. The session exists; normal traffic has not started.
+    ClientEstablished(&'a Session),
     /// A client disconnected.
     ClientDisconnected(&'a Session, Reason),
     /// A SUBSCRIBE packet was received.
@@ -590,6 +607,7 @@ impl Parameter<'_> {
             Parameter::ClientConnect(_) => Type::ClientConnect,
             Parameter::ClientConnack(_, _) => Type::ClientConnack,
             Parameter::ClientConnected(_) => Type::ClientConnected,
+            Parameter::ClientEstablished(_) => Type::ClientEstablished,
             Parameter::ClientDisconnected(_, _) => Type::ClientDisconnected,
             Parameter::ClientSubscribe(_, _) => Type::ClientSubscribe,
             Parameter::ClientUnsubscribe(_, _) => Type::ClientUnsubscribe,
@@ -853,6 +871,11 @@ impl HookManager for DefaultHookManager {
     #[inline]
     async fn post_authenticate(&self, connect_info: &ConnectInfo) {
         self.exec(Type::PostAuthenticate, Parameter::PostAuthenticate(connect_info)).await;
+    }
+
+    #[inline]
+    async fn client_established(&self, session: &Session) {
+        self.exec(Type::ClientEstablished, Parameter::ClientEstablished(session)).await;
     }
 
     #[inline]

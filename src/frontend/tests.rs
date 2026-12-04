@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{Config, HealthcheckConfig};
-use crate::mqtt::auth::ObserverOwnership;
 use crate::mqtt::broker::MeshcoreHandler;
+use crate::mqtt::broker::ObserverRegistry;
 use rmqtt::context::ServerContext;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -32,7 +32,7 @@ async fn status_state() -> StatusState {
         },
     });
     let scx = ServerContext::new().build().await;
-    let handler = MeshcoreHandler::new(config, scx, ObserverOwnership::default());
+    let handler = MeshcoreHandler::new(config, scx, ObserverRegistry::default());
     StatusState::new("test-instance".into(), handler, None, None, false)
 }
 

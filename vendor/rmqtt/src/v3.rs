@@ -181,6 +181,9 @@ where
                 sink.send_connect_ack(ConnectAckReasonV3::ConnectionAccepted, session_present)
                     .await
                     .map_err(|e| (ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e))?;
+                // The handshake reached the connection-establishment
+                // boundary: CONNACK transmitted, normal traffic not started.
+                scx.extends.hook_mgr().client_established(state.session()).await;
                 Ok((state, keep_alive))
             }
             Ok(Err((ack_code, e))) => {

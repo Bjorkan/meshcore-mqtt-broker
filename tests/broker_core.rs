@@ -9,9 +9,9 @@ use meshcore_mqtt_broker::config::{
 use meshcore_mqtt_broker::meshcore_io::{
     MeshcoreIoRuntime, MeshcorePoster, PosterResult, UploadJob,
 };
-use meshcore_mqtt_broker::mqtt::auth::ObserverOwnership;
 use meshcore_mqtt_broker::mqtt::broker::{
-    BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, RoleRouter,
+    BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler,
+    ObserverRegistry, RoleRouter,
 };
 use meshcore_mqtt_broker::target_mqtt::{TargetBridge, TargetError, TargetSink};
 use rmqtt::context::ServerContext;
@@ -40,6 +40,7 @@ static TEST_BROKER_BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 struct Broker {
     port: u16,
     scx: ServerContext,
+    handler: MeshcoreHandler,
     task: JoinHandle<rmqtt::net::Result<()>>,
     heartbeat_task: Option<JoinHandle<()>>,
     _registration: Box<dyn rmqtt::hook::Register>,
@@ -122,14 +123,14 @@ async fn start_broker_inner(
         },
     });
     let scx = ServerContext::new().build().await;
-    let ownership = ObserverOwnership::default();
+    let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(RoleRouter::new(
         scx.clone(),
         config.clone(),
-        ownership.clone(),
+        observers.clone(),
     ));
     MemoryRetainStorage::new(scx.clone()).install().await;
-    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), ownership)
+    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers)
         .with_integrations(target, meshcore_io);
     let registration = handler.register().await;
     let heartbeat_task = heartbeat_interval
@@ -156,6 +157,7 @@ async fn start_broker_inner(
     Broker {
         port,
         scx,
+        handler,
         task,
         heartbeat_task,
         _registration: registration,
@@ -3170,8 +3172,9 @@ async fn failed_observer_handshake_restores_surviving_owner() {
         );
         // B attempts the same client ID and key with a valid JWT but the
         // handshake is forced to fail afterwards by holding the entry lock.
-        // Authentication assigns ownership to B first; the failed handshake
-        // must not leave B (or nobody) as the owner while A survives.
+        // Credential verification assigns nothing, so the failed handshake
+        // must leave A (still connected; the same client ID was never
+        // kicked) owning the key.
         let _guard = broker
             .scx
             .extends
@@ -3413,10 +3416,10 @@ async fn assert_socket_closed(socket: &mut Socket, context: &str) {
 
 /// Test-only gate parked in the `PostAuthenticate` hook: it blocks one
 /// targeted handshake after credential verification but before any session
-/// state changes (entry lock, kick, session store, CONNACK), enforcing exact
-/// interleavings without sleeps. Non-targeted handshakes pass through.
+/// state changes, enforcing exact interleavings without sleeps.
+/// Non-targeted handshakes pass through.
 #[derive(Clone)]
-struct PostAuthGate {
+struct HandshakeGate {
     client_id: String,
     username: String,
     entered: Arc<tokio::sync::Barrier>,
@@ -3425,7 +3428,7 @@ struct PostAuthGate {
 }
 
 #[async_trait]
-impl rmqtt::hook::Handler for PostAuthGate {
+impl rmqtt::hook::Handler for HandshakeGate {
     async fn hook(
         &self,
         param: &rmqtt::hook::Parameter,
@@ -3447,8 +3450,8 @@ impl rmqtt::hook::Handler for PostAuthGate {
     }
 }
 
-impl PostAuthGate {
-    fn new(client_id: &str, username: &str) -> Self {
+impl HandshakeGate {
+    fn post_auth(client_id: &str, username: &str) -> Self {
         Self {
             client_id: client_id.into(),
             username: username.into(),
@@ -3475,6 +3478,9 @@ impl PostAuthGate {
         register
     }
 }
+
+// The pending-handshake tests gate on the post-authentication hook.
+type PostAuthGate = HandshakeGate;
 
 async fn connect_observer(
     port: u16,
@@ -3543,7 +3549,7 @@ async fn pending_observer_handshake_never_invalidates_the_survivor() {
             (topic.clone(), observer_payload(&public_key, 1).into_bytes())
         );
         // Park B after successful authentication, before session changes.
-        let gate = PostAuthGate::new("shared", &username);
+        let gate = PostAuthGate::post_auth("shared", &username);
         let _registration = gate.install(&broker).await;
         let mut pending = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
         let connect_packet = if v5 {
@@ -3768,7 +3774,7 @@ async fn old_disconnect_during_failed_handshake_leaves_no_ghost_owner() {
             (topic.clone(), observer_payload(&public_key, 1).into_bytes())
         );
         // Park the replacement after credential verification.
-        let gate = PostAuthGate::new("shared", &username);
+        let gate = PostAuthGate::post_auth("shared", &username);
         let _registration = gate.install(&broker).await;
         let mut pending = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
         let connect_packet = if v5 {
@@ -3824,6 +3830,272 @@ async fn old_disconnect_during_failed_handshake_leaves_no_ghost_owner() {
             "v5={v5}: next generation must own the key with no ghost owner"
         );
         assert!(session_opt(&broker, "shared").await.is_some());
+    }
+}
+
+/// Abortively destroy a client socket: the kernel sends RST, so the next
+/// server-side write fails deterministically (a graceful FIN would let one
+/// small write succeed first).
+async fn abort_socket(socket: Socket) {
+    match socket.into_inner() {
+        MaybeTlsStream::Plain(tcp) => {
+            let std_tcp = tcp.into_std().expect("plain test socket");
+            socket2::SockRef::from(&std_tcp)
+                .set_linger(Some(Duration::ZERO))
+                .expect("abortive linger");
+            // Dropped here: RST goes out immediately.
+        }
+        _ => panic!("expected a plain TCP test socket"),
+    }
+}
+/// Poll a socket once without blocking: true when the peer has closed it.
+async fn poll_closed(socket: &mut Socket) -> bool {
+    match timeout(Duration::from_millis(50), socket.next()).await {
+        Ok(None) => true,
+        Ok(Some(Err(_))) => true,
+        Ok(Some(Ok(message))) => message.is_close(),
+        Err(_) => false,
+    }
+}
+
+/// Wait until at least `count` of the sockets are closed.
+async fn wait_until_closed(sockets: &mut [Socket], count: usize, context: &str) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let mut closed = 0;
+            for socket in sockets.iter_mut() {
+                if poll_closed(socket).await {
+                    closed += 1;
+                }
+            }
+            if closed >= count {
+                return;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect(context);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_takeovers_converge_on_exactly_one_owner() {
+    // Four generations race the same observer key with different client
+    // IDs. Whatever the interleaving, the single atomic registry converges
+    // on exactly one owner: exactly one publish is accepted, the observer
+    // count agrees with the registry, and every other generation is gone.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "storm-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let port = broker.port;
+        let mut handles = Vec::new();
+        for n in 0..4u8 {
+            let (username, token) = (username.clone(), token.clone());
+            handles.push(tokio::spawn(async move {
+                let socket =
+                    connect_observer(port, v5, &format!("storm-{n}"), &username, &token).await;
+                (n, socket)
+            }));
+        }
+        let mut contenders = Vec::new();
+        for handle in handles {
+            let (_, socket) = handle.await.expect("concurrent connect");
+            contenders.push(socket);
+        }
+        assert_eq!(broker.handler.observer_count(), 1);
+        // Settle first: three kicks observed means every activation ran, so
+        // ownership is final before anyone publishes. (A CONNACK receipt
+        // alone does not prove the establishment hook ran yet: a straggler
+        // could otherwise accept a second publish.)
+        wait_until_closed(&mut contenders, 3, "losers must be kicked").await;
+        // Every generation publishes; only the registry owner is accepted.
+        // Losers are already disconnected: their sends fail or vanish.
+        for (n, socket) in contenders.iter_mut().enumerate() {
+            let payload = observer_payload(&public_key, 10 + n as u8);
+            let packet = if v5 {
+                mqtt_publish_v5_qos0(&topic, payload.as_bytes(), false)
+            } else {
+                mqtt_publish(&topic, payload.as_bytes(), false)
+            };
+            let _ = socket.send(Message::Binary(packet.into())).await;
+        }
+        // Exactly one of the four payloads reaches the watcher.
+        let (delivered_topic, delivered) = decode_publish(&read_packet(&mut watcher).await);
+        assert_eq!(delivered_topic, topic);
+        let delivered: Value = serde_json::from_slice(&delivered).unwrap();
+        let snr = delivered["SNR"].as_u64().expect("SNR payload");
+        assert!((10..14).contains(&snr), "unexpected survivor payload {snr}");
+        assert_no_packet(&mut watcher).await;
+        // The three losers were kicked by later activations: their sessions
+        // are gone and the count still agrees.
+        assert_eq!(broker.handler.observer_count(), 1);
+        let winner = format!("storm-{}", snr - 10);
+        assert!(session_opt(&broker, &winner).await.is_some());
+        for n in 0..4u8 {
+            let client = format!("storm-{n}");
+            if client != winner {
+                assert!(session_opt(&broker, &client).await.is_none());
+            }
+        }
+        // The surviving generation still owns the key.
+        let survivor = contenders
+            .get_mut((snr - 10) as usize)
+            .expect("survivor socket");
+        publish_observer(
+            survivor,
+            v5,
+            &topic,
+            observer_payload(&public_key, 42).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic, observer_payload(&public_key, 42).into_bytes())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_connack_cannot_transfer_ownership() {
+    // A gated handshake is released only after its socket died: CONNACK
+    // transmission fails, so the establishment hook never runs and the
+    // failed generation must never own the key — even though its session
+    // was briefly stored.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "connack-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut keeper = connect_observer(broker.port, v5, "kept", &username, &token).await;
+        publish_observer(
+            &mut keeper,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        // Park the contender after credential verification, then kill its
+        // socket before letting it proceed.
+        let gate = PostAuthGate::post_auth("doomed", &username);
+        let _registration = gate.install(&broker).await;
+        let mut doomed = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+        let connect_packet = if v5 {
+            raw_connect_v5("doomed", &username, &token)
+        } else {
+            mqtt_connect("doomed", &username, &token)
+        };
+        doomed
+            .send(Message::Binary(connect_packet.into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .expect("doomed handshake never reached post-auth");
+        // Abort the socket and let the RST arrive before releasing the
+        // handshake: the CONNACK write below the test gate then fails for
+        // certain. (Not an ordering sleep — the handshake is parked.)
+        abort_socket(doomed).await;
+        sleep(Duration::from_millis(300)).await;
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .expect("doomed handshake never released");
+        // The failed generation leaves no session and no ownership behind:
+        // the keeper still publishes and the count still agrees.
+        timeout(Duration::from_secs(5), async {
+            while session_opt(&broker, "doomed").await.is_some() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("failed handshake session was not cleaned up");
+        publish_observer(
+            &mut keeper,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: keeper must own the key after the failed CONNACK"
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        assert!(session_opt(&broker, "kept").await.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_disconnect_cannot_remove_the_current_owner() {
+    // A owns, B (different client ID) takes over and kicks A, then A's
+    // disconnect cleanup lands. The pinned release must not disturb B:
+    // B keeps publishing and the count still agrees.
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (public_key, token) = observer_identity();
+        let username = format!("v1_{public_key}");
+        let topic = format!("meshcore/STO/{public_key}/packets");
+        let mut watcher = connect(
+            broker.port,
+            "stale-watcher",
+            "full",
+            broker.password.as_str(),
+        )
+        .await;
+        assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+        let mut old = connect_observer(broker.port, v5, "old-a", &username, &token).await;
+        publish_observer(
+            &mut old,
+            v5,
+            &topic,
+            observer_payload(&public_key, 1).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 1).into_bytes())
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        let mut newer = connect_observer(broker.port, v5, "new-b", &username, &token).await;
+        // The old generation is kicked and fully disconnected.
+        wait_session_ended(&broker, "old-a").await;
+        publish_observer(
+            &mut newer,
+            v5,
+            &topic,
+            observer_payload(&public_key, 2).as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut watcher).await),
+            (topic.clone(), observer_payload(&public_key, 2).into_bytes()),
+            "v5={v5}: takeover must own the key after stale cleanup"
+        );
+        assert_eq!(broker.handler.observer_count(), 1);
+        assert!(session_opt(&broker, "new-b").await.is_some());
+        assert!(session_opt(&broker, "old-a").await.is_none());
     }
 }
 

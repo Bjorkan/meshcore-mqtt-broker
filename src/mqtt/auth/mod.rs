@@ -1,8 +1,5 @@
 mod jwt;
-mod ownership;
 mod subscribers;
-
-pub use ownership::ObserverOwnership;
 
 use crate::config::{AccessPolicy, Config};
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
@@ -39,15 +36,13 @@ pub fn principal_from_username(config: &Config, username: &str) -> Option<Princi
 pub struct AuthService {
     config: Arc<Config>,
     subscribers: SubscriberConnections,
-    ownership: ObserverOwnership,
 }
 
 impl AuthService {
-    pub fn new(config: Arc<Config>, ownership: ObserverOwnership) -> Self {
+    pub fn new(config: Arc<Config>) -> Self {
         Self {
             config,
             subscribers: SubscriberConnections::default(),
-            ownership,
         }
     }
 
@@ -115,44 +110,15 @@ impl AuthService {
             ));
         }
 
-        // Credential verification only: ownership activates later, in the
-        // ClientConnected hook, after the session is stored and before it
-        // can process normal traffic. A merely authenticated (pending)
+        // Credential verification only: established ownership activates
+        // later, at the connection-establishment boundary (after CONNACK
+        // transmission), never here. A merely authenticated (pending)
         // handshake must never invalidate a surviving established owner.
         Ok(Principal::Publisher { public_key })
     }
 
-    /// Mark an observer generation as the established owner of its public
-    /// key. Called only from the ClientConnected hook, i.e. once the new
-    /// session is stored in the shared map. Unconditional: a successful
-    /// handshake is exactly one new owner.
-    pub fn activate_observer_owner(&self, public_key: &str, connection_id: &str) {
-        self.ownership.set(public_key, connection_id);
-    }
-
-    pub fn is_observer_owner(&self, public_key: &str, connection_id: &str) -> bool {
-        self.ownership.is_owner(public_key, connection_id)
-    }
-
-    /// Re-assign a key to its surviving live peer after a failed handshake
-    /// cleared the failed generation. Only fills a vacancy; a newer
-    /// established owner is never displaced.
-    pub(crate) fn restore_observer_owner(
-        &self,
-        public_key: &str,
-        peer_connection_id: &str,
-    ) -> bool {
-        self.ownership
-            .restore_if_vacant(public_key, peer_connection_id)
-    }
-
     pub fn release(&self, connection_id: &str, username: &str) {
         self.subscribers.release(connection_id, username);
-        if let Some(Principal::Publisher { public_key }) =
-            principal_from_username(&self.config, username)
-        {
-            self.ownership.release(&public_key, connection_id);
-        }
     }
 }
 
@@ -205,7 +171,7 @@ mod tests {
     }
     #[test]
     fn subscriber_password_and_limit_are_enforced() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
+        let auth = AuthService::new(config());
         assert_eq!(
             auth.authenticate("one", "viewer", test_password().as_bytes(), 0)
                 .unwrap(),
@@ -261,7 +227,7 @@ mod tests {
 
     #[test]
     fn handshake_failure_releases_the_reservation_exactly_once() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
+        let auth = AuthService::new(config());
         // A successful authentication followed by a failed handshake (release)
         // and the later disconnect (second release) must be idempotent: the
         // slot is freed exactly once and reusable afterwards.
@@ -280,7 +246,7 @@ mod tests {
 
     #[test]
     fn failed_authentication_leaves_no_reservation_behind() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
+        let auth = AuthService::new(config());
         assert_eq!(
             auth.authenticate(
                 "bad",
@@ -321,7 +287,7 @@ mod tests {
             )]),
             ..(*config()).clone()
         });
-        let auth = AuthService::new(bounded, ObserverOwnership::default());
+        let auth = AuthService::new(bounded);
         assert!(
             auth.authenticate("first", "shared", test_password().as_bytes(), 0)
                 .is_ok()
@@ -354,108 +320,29 @@ mod tests {
 
     #[test]
     fn authentication_alone_never_assigns_observer_ownership() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
+        // Credential verification succeeds and assigns nothing: there is no
+        // ownership state left in the authentication layer. Established
+        // ownership lives only in the broker's single observer registry and
+        // activates at the connection-establishment boundary.
+        let auth = AuthService::new(config());
         let (public_key, token) = observer_token(1_000);
         let username = format!("v1_{public_key}");
-        // Credential verification succeeds but assigns nothing: the key
-        // stays ownerless until the handshake completes.
         assert!(
             auth.authenticate("pending-conn", &username, token.as_bytes(), 1_000)
                 .is_ok()
         );
-        assert!(!auth.is_observer_owner(&public_key, "pending-conn"));
-        // Only handshake completion activates the generation.
-        auth.activate_observer_owner(&public_key, "pending-conn");
-        assert!(auth.is_observer_owner(&public_key, "pending-conn"));
         auth.release("pending-conn", &username);
-        assert!(!auth.is_observer_owner(&public_key, "pending-conn"));
-    }
-
-    #[test]
-    fn failed_handshake_restores_the_surviving_peer_only_when_vacant() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
-        let (public_key, token) = observer_token(1_000);
-        // Live peer owns the key; a pending replacement authenticates
-        // without disturbing it, then fails before activation.
         assert!(
-            auth.authenticate(
-                "live-conn",
-                &format!("v1_{public_key}"),
-                token.as_bytes(),
-                1_000
-            )
-            .is_ok()
-        );
-        auth.activate_observer_owner(&public_key, "live-conn");
-        assert!(
-            auth.authenticate(
-                "failed-conn",
-                &format!("v1_{public_key}"),
-                token.as_bytes(),
-                1_000
-            )
-            .is_ok()
-        );
-        assert!(auth.is_observer_owner(&public_key, "live-conn"));
-        // A handshake that completed and then failed: activation took
-        // ownership, failure cleanup releases exactly that generation,
-        // leaving a vacancy.
-        auth.activate_observer_owner(&public_key, "failed-conn");
-        auth.release("failed-conn", &format!("v1_{public_key}"));
-        assert!(!auth.is_observer_owner(&public_key, "live-conn"));
-        // Vacancy can be handed back to the surviving live peer.
-        assert!(auth.restore_observer_owner(&public_key, "live-conn"));
-        assert!(auth.is_observer_owner(&public_key, "live-conn"));
-        // A newer established owner is never displaced by a restore.
-        assert!(
-            auth.authenticate(
-                "newer-conn",
-                &format!("v1_{public_key}"),
-                token.as_bytes(),
-                1_000
-            )
-            .is_ok()
-        );
-        auth.activate_observer_owner(&public_key, "newer-conn");
-        assert!(!auth.restore_observer_owner(&public_key, "live-conn"));
-        assert!(auth.is_observer_owner(&public_key, "newer-conn"));
-    }
-
-    #[test]
-    fn newer_observer_connection_owns_the_key_and_old_release_cannot_erase_it() {
-        let auth = AuthService::new(config(), ObserverOwnership::default());
-        let (public_key, token) = observer_token(1_000);
-        let username = format!("v1_{public_key}");
-
-        assert!(
-            auth.authenticate("old-socket", &username, token.as_bytes(), 1_000)
+            auth.authenticate("pending-conn", &username, token.as_bytes(), 1_000)
                 .is_ok()
         );
-        auth.activate_observer_owner(&public_key, "old-socket");
-        assert!(auth.is_observer_owner(&public_key, "old-socket"));
-
-        // A pending authentication alone changes nothing.
-        assert!(
-            auth.authenticate("new-socket", &username, token.as_bytes(), 1_000)
-                .is_ok()
-        );
-        assert!(auth.is_observer_owner(&public_key, "old-socket"));
-        // Only the completed handshake takes over.
-        auth.activate_observer_owner(&public_key, "new-socket");
-        assert!(!auth.is_observer_owner(&public_key, "old-socket"));
-        assert!(auth.is_observer_owner(&public_key, "new-socket"));
-
-        auth.release("old-socket", &username);
-        assert!(auth.is_observer_owner(&public_key, "new-socket"));
-        auth.release("new-socket", &username);
-        assert!(!auth.is_observer_owner(&public_key, "new-socket"));
     }
 
     #[test]
     fn token_time_boundaries_never_overflow_and_apply_clock_policy() {
         let mut bounded = (*config()).clone();
         bounded.token_max_age_seconds = 60;
-        let auth = AuthService::new(Arc::new(bounded), ObserverOwnership::default());
+        let auth = AuthService::new(Arc::new(bounded));
 
         let (key, token) = observer_token_with_claims(i64::MIN, None);
         assert_eq!(
