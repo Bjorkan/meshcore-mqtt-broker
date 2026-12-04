@@ -142,6 +142,17 @@ pub trait HookManager: Sync + Send {
     /// Release any admission reservations if the handshake fails.
     async fn handshake_failed(&self, _id: &Id) {}
 
+    /// Authorize a retained publication for one destination before enqueueing.
+    ///
+    /// The `id` is the exact destination session generation captured when the
+    /// subscription was created, not a re-resolved session. Return `false` to
+    /// skip this destination without touching its queue. Stored data is never
+    /// modified here; recipient-specific redaction stays in `before_delivery`,
+    /// which remains the final security boundary.
+    async fn retain_authorize(&self, _id: &Id, _from: &From, _publish: &Publish) -> bool {
+        true
+    }
+
     /// Authenticate a connecting client.
     ///
     /// Returns a triple of (connection acknowledgment reason,
@@ -406,6 +417,10 @@ pub enum Type {
     MessagePublish,
     /// Explicit final outbound decision for this destination.
     BeforeDelivery,
+    /// Authorize one retained publication for one destination before it is
+    /// enqueued for that destination. Early resource protection only: the
+    /// final `BeforeDelivery` gate still applies at send time.
+    RetainAuthorize,
     /// A message was delivered to a subscriber.
     MessageDelivered,
     /// A message was acknowledged by the subscriber.
@@ -450,6 +465,7 @@ impl std::convert::From<&str> for Type {
             "message_publish_check_acl" => Type::MessagePublishCheckAcl,
             "message_publish" => Type::MessagePublish,
             "before_delivery" => Type::BeforeDelivery,
+            "retain_authorize" => Type::RetainAuthorize,
             "message_delivered" => Type::MessageDelivered,
             "message_acked" => Type::MessageAcked,
             "message_dropped" => Type::MessageDropped,
@@ -518,6 +534,10 @@ pub enum Parameter<'a> {
     MessagePublish(Option<&'a Session>, From, &'a Publish),
     /// Explicit final outbound decision for this destination.
     BeforeDelivery(&'a Session, &'a From, &'a Publish),
+    /// Authorize one retained publication for one destination session before
+    /// it is enqueued. Carries the exact destination generation, not a
+    /// re-resolved session.
+    RetainAuthorize(&'a Id, &'a From, &'a Publish),
     /// A message was delivered to a subscriber.
     MessageDelivered(&'a Session, From, &'a Publish),
     /// A message was acknowledged.
@@ -562,6 +582,7 @@ impl Parameter<'_> {
             Parameter::MessagePublishCheckAcl(_, _) => Type::MessagePublishCheckAcl,
             Parameter::MessagePublish(_, _, _) => Type::MessagePublish,
             Parameter::BeforeDelivery(_, _, _) => Type::BeforeDelivery,
+            Parameter::RetainAuthorize(_, _, _) => Type::RetainAuthorize,
             Parameter::MessageDelivered(_, _, _) => Type::MessageDelivered,
             Parameter::MessageAcked(_, _, _) => Type::MessageAcked,
             Parameter::MessageDropped(_, _, _, _) => Type::MessageDropped,
@@ -605,6 +626,8 @@ pub enum HookResult {
     /// Modified publish message from publish/delivery hooks.
     Publish(Publish),
     Delivery(DeliveryDecision),
+    /// Retained pre-enqueue decision for one destination.
+    RetainAuthorize(bool),
     /// Indicates the message has expired.
     MessageExpiry,
     /// Reply to a gRPC cluster message.
@@ -806,6 +829,15 @@ impl HookManager for DefaultHookManager {
 
     async fn handshake_failed(&self, id: &Id) {
         self.exec(Type::HandshakeFailed, Parameter::HandshakeFailed(id)).await;
+    }
+
+    #[inline]
+    async fn retain_authorize(&self, id: &Id, from: &From, publish: &Publish) -> bool {
+        match self.exec(Type::RetainAuthorize, Parameter::RetainAuthorize(id, from, publish)).await {
+            Some(HookResult::RetainAuthorize(allow)) => allow,
+            _ if self.handlers.contains_key(&Type::RetainAuthorize) => false,
+            _ => true,
+        }
     }
 
     ///When sending mqtt:: connectack message

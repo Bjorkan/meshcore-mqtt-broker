@@ -3,7 +3,9 @@ use base64::Engine;
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
-use meshcore_mqtt_broker::config::{Config, MeshcoreIoConfig, TargetMqttConfig};
+use meshcore_mqtt_broker::config::{
+    Config, MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS, MeshcoreIoConfig, TargetMqttConfig,
+};
 use meshcore_mqtt_broker::meshcore_io::{
     MeshcoreIoRuntime, MeshcorePoster, PosterResult, UploadJob,
 };
@@ -72,6 +74,15 @@ async fn start_broker_with_integrations(
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
 ) -> Broker {
+    start_broker_inner(heartbeat_interval, target, meshcore_io, None).await
+}
+
+async fn start_broker_inner(
+    heartbeat_interval: Option<Duration>,
+    target: Option<TargetBridge>,
+    meshcore_io: Option<MeshcoreIoRuntime>,
+    mqueue_len: Option<usize>,
+) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -111,15 +122,17 @@ async fn start_broker_with_integrations(
     let registration = handler.register().await;
     let heartbeat_task = heartbeat_interval
         .map(|interval| HeartbeatPublisher::with_interval(scx.clone(), interval).spawn_task());
-    let listener = Builder::new()
+    let mut builder = Builder::new()
         .name("integration/ws")
         .laddr(config.listener)
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
-        .bind()
-        .unwrap()
-        .ws()
-        .unwrap();
+        .max_topic_levels(MAX_TOPIC_LEVELS)
+        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION);
+    if let Some(mqueue_len) = mqueue_len {
+        builder = builder.max_mqueue_len(mqueue_len);
+    }
+    let listener = builder.bind().unwrap().ws().unwrap();
     drop(bind_guard);
     let task = tokio::spawn(
         MqttServer::new(scx.clone())
@@ -1800,5 +1813,446 @@ async fn malformed_retained_projection_is_dropped_and_full_value_survives() {
     assert_eq!(
         decode_publish(&read_packet(&mut limited).await),
         (bad, vec![])
+    );
+}
+
+async fn start_small_queue_broker() -> Broker {
+    start_broker_inner(None, None, None, Some(2)).await
+}
+
+async fn unsubscribe(socket: &mut Socket, packet_id: u16, topic: &str) {
+    let mut body = packet_id.to_be_bytes().to_vec();
+    put_utf8(&mut body, topic);
+    socket
+        .send(Message::Binary(packet(0xa2, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(socket).await;
+    assert_eq!(ack[0], 0xb0, "expected UNSUBACK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topic_depth_and_subscription_limits_are_enforced() {
+    use meshcore_mqtt_broker::config::MAX_SUBSCRIPTIONS_PER_SESSION;
+    let broker = start_broker_with_heartbeat(None).await;
+    let depth = |n: usize| vec!["d"; n].join("/");
+    // A filter with exactly the permitted number of levels is accepted.
+    let mut probe = connect(broker.port, "depth-client", "full", "secret").await;
+    assert_eq!(subscribe(&mut probe, 1, &depth(32)).await, 0);
+    // A filter exceeding the limit is rejected without closing the connection.
+    assert_eq!(subscribe(&mut probe, 2, &depth(33)).await, 0x80);
+    // A deeply nested malicious filter cannot crash the broker.
+    assert_eq!(subscribe(&mut probe, 3, &depth(2000)).await, 0x80);
+    assert_eq!(subscribe(&mut probe, 4, "meshcore/#").await, 0);
+
+    // Excessively deep published topics are rejected: no delivery follows,
+    // and the connection stays usable for legitimate traffic.
+    let (public_key, token) = observer_identity();
+    let mut observer = connect(
+        broker.port,
+        "depth-observer",
+        &format!("v1_{public_key}"),
+        &token,
+    )
+    .await;
+    let deep_topic = format!("meshcore/STO/{public_key}/{}", vec!["x"; 30].join("/"));
+    assert_eq!(meshcore_mqtt_broker::config::topic_levels(&deep_topic), 33);
+    publish(&mut observer, &deep_topic, b"deep").await;
+    assert_no_packet(&mut probe).await;
+    let live = format!("meshcore/STO/{public_key}/packets");
+    let live_payload = format!(r#"{{"origin_id":"{public_key}","id":1}}"#);
+    publish(&mut observer, &live, live_payload.as_bytes()).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut probe).await),
+        (live.clone(), live_payload.into_bytes())
+    );
+    drop(probe);
+
+    // An excessively deep Last Will topic is neither routed nor retained.
+    let mut watcher = connect(broker.port, "will-watcher", "full", "secret").await;
+    assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+    let mut will_conn = websocket(broker.port).await;
+    will_conn
+        .send(Message::Binary(
+            mqtt_connect_with_will(
+                "will-client",
+                "limited",
+                "secret",
+                &deep_topic,
+                b"will",
+                true,
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut will_conn).await,
+        vec![0x20, 0x02, 0x00, 0x00]
+    );
+    drop(will_conn);
+    assert_no_packet(&mut watcher).await;
+    // Nothing was retained either: a fresh subscriber sees an empty store.
+    let mut checker = connect(broker.port, "will-checker", "regional", "secret").await;
+    assert_eq!(subscribe(&mut checker, 1, "meshcore/#").await, 0);
+    assert_no_packet(&mut checker).await;
+    let live_payload2 = format!(r#"{{"origin_id":"{public_key}","id":1}}"#);
+    publish(&mut observer, &live, live_payload2.as_bytes()).await;
+    let w = read_packet(&mut watcher).await;
+    assert_eq!(decode_publish(&w).0, live);
+    let live_payload3 = format!(r#"{{"origin_id":"{public_key}","id":1}}"#);
+    publish(&mut observer, &live, live_payload3.as_bytes()).await;
+    assert_eq!(decode_publish(&read_packet(&mut checker).await).0, live);
+    drop(checker);
+
+    // Subscription counts are enforced per unique filter.
+    let mut cap = connect(broker.port, "cap-client", "full", "secret").await;
+    for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
+        assert_eq!(
+            subscribe(&mut cap, 1, &format!("cap/{i}")).await,
+            0,
+            "subscription {i}"
+        );
+    }
+    assert_eq!(subscribe(&mut cap, 2, "cap/overflow").await, 0x80);
+    // Resubscribing to an existing filter updates it without new capacity.
+    assert_eq!(subscribe(&mut cap, 3, "cap/0").await, 0);
+    assert_eq!(subscribe(&mut cap, 4, "cap/overflow").await, 0x80);
+    // Unsubscribing releases capacity.
+    unsubscribe(&mut cap, 5, "cap/0").await;
+    assert_eq!(subscribe(&mut cap, 6, "cap/overflow").await, 0);
+    drop(cap);
+
+    // Persistent-session restoration keeps the count and the bound.
+    let mut persistent =
+        persistent_connect(broker.port, "persist-cap", "full", false, false, false).await;
+    for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
+        assert_eq!(
+            protocol_subscribe(&mut persistent, &format!("restore/{i}"), false, 0).await,
+            0,
+            "restore subscription {i}"
+        );
+    }
+    drop(persistent);
+    let restored = session(&broker, "persist-cap").await;
+    timeout(Duration::from_secs(2), async {
+        while restored.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut resumed =
+        persistent_connect(broker.port, "persist-cap", "full", false, false, true).await;
+    // Restoration is applied asynchronously after CONNACK; wait for it.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let len = session(&broker, "persist-cap")
+                .await
+                .subscriptions()
+                .await
+                .unwrap()
+                .read()
+                .await
+                .len();
+            if len == MAX_SUBSCRIPTIONS_PER_SESSION {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session(&broker, "persist-cap")
+            .await
+            .subscriptions()
+            .await
+            .unwrap()
+            .read()
+            .await
+            .len(),
+        MAX_SUBSCRIPTIONS_PER_SESSION
+    );
+    assert_eq!(
+        protocol_subscribe(&mut resumed, "restore/overflow", false, 0).await,
+        0x80
+    );
+    // The broker remains responsive after every rejected request above.
+    let responsive = format!(r#"{{"origin_id":"{public_key}","id":2}}"#);
+    publish(&mut observer, &live, responsive.as_bytes()).await;
+    assert_eq!(decode_publish(&read_packet(&mut watcher).await).0, live);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unauthorized_retained_never_reaches_the_delivery_queue() {
+    // The delivery queue holds only two messages while thirty-one
+    // unauthorized retained publications match the subscriber's `#`
+    // filter: without pre-enqueue authorization the authorized replays
+    // would be displaced before the final gate ever sees them.
+    let broker = start_small_queue_broker().await;
+    let (a, t) = observer_identity();
+    let mut obs = connect(broker.port, "queue-obs", &format!("v1_{a}"), &t).await;
+    let mut regional = connect(broker.port, "queue-regional", "regional", "secret").await;
+    // Thirty retained serial commands under distinct low keys: every one
+    // matches `#` in storage order but none is receivable by the regional
+    // policy, which has no literal `serial` grant.
+    for i in 0..30u8 {
+        let key = format!("{:02X}{}", i, "0".repeat(62));
+        publish_with_retain(
+            &mut regional,
+            &format!("meshcore/STO/{key}/serial/commands"),
+            format!("cmd{i}").as_bytes(),
+            true,
+        )
+        .await;
+    }
+    let own_command = format!("meshcore/STO/{a}/serial/commands");
+    publish_with_retain(&mut regional, &own_command, b"cmd-own", true).await;
+    let packets = format!("meshcore/STO/{a}/packets");
+    let packets_payload = format!(r#"{{"origin_id":"{a}","rssi":-40,"id":7}}"#);
+    publish_with_retain(&mut obs, &packets, packets_payload.as_bytes(), true).await;
+    let public = format!("meshcore/STO/{a}/vendor/zzz");
+    let public_payload = format!(r#"{{"origin_id":"{a}","id":8}}"#);
+    publish_with_retain(&mut obs, &public, public_payload.as_bytes(), true).await;
+
+    // The regional subscriber receives only its authorized retained topics,
+    // with its own recipient-specific projection applied.
+    assert_eq!(subscribe(&mut regional, 1, "#").await, 0);
+    let mut received = HashSet::new();
+    for _ in 0..2 {
+        let (topic, payload) = decode_publish(&read_packet(&mut regional).await);
+        received.insert(topic.clone());
+        if topic == packets {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&payload).unwrap(),
+                serde_json::json!({"origin_id": a, "id": 7})
+            );
+        } else {
+            assert_eq!(
+                (topic, payload),
+                (public.clone(), public_payload.clone().into_bytes())
+            );
+        }
+    }
+    assert_eq!(received, HashSet::from([packets.clone(), public.clone()]));
+    assert_no_packet(&mut regional).await;
+
+    // The observer still gets its own retained command replay.
+    assert_eq!(subscribe(&mut obs, 2, &own_command).await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut obs).await),
+        (own_command.clone(), b"cmd-own".to_vec())
+    );
+
+    // The early filter removed nothing from storage: read the retained store
+    // directly (a 33-message wire replay through the tiny test queue would be
+    // timing-dependent, while this asserts the exact stored set).
+    {
+        use rmqtt::types::TopicFilter;
+        let stored = broker
+            .scx
+            .extends
+            .retain()
+            .await
+            .get(&TopicFilter::from("#"))
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 33);
+        let mut topics = HashSet::new();
+        let mut stored_payload = Vec::new();
+        for (topic, retain) in &stored {
+            let name: &str = topic.as_ref();
+            topics.insert(name.to_owned());
+            if name == packets {
+                stored_payload.push(retain.publish.payload.to_vec());
+            }
+        }
+        assert!(topics.contains(&own_command));
+        assert!(topics.contains(&packets));
+        assert!(topics.contains(&public));
+        // The original full payload is intact: redaction never touched it.
+        assert_eq!(stored_payload.len(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stored_payload[0]).unwrap()["rssi"],
+            -40
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriber_command_case_wire_denies_mixed_case() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (a, t) = observer_identity();
+    let (b, u) = observer_with_seed(11);
+    let mut obs_a = connect(broker.port, "case-obs-a", &format!("v1_{a}"), &t).await;
+    let mut obs_b = connect(broker.port, "case-obs-b", &format!("v1_{b}"), &u).await;
+    assert_eq!(
+        subscribe(&mut obs_a, 1, &format!("meshcore/STO/{a}/serial/commands")).await,
+        0
+    );
+    assert_eq!(
+        subscribe(&mut obs_b, 1, &format!("meshcore/GOT/{b}/serial/commands")).await,
+        0
+    );
+    let mut admin = connect(broker.port, "case-admin", "admin", "secret").await;
+    let mut regional = connect(broker.port, "case-regional", "regional", "secret").await;
+    let mut full = connect(broker.port, "case-full", "full", "secret").await;
+    // Mixed-case command subtopics are denied even for policy 1: the grant
+    // is the canonical lowercase filter and ACL matching is case-sensitive.
+    for topic in [
+        format!("meshcore/STO/{a}/SERIAL/COMMANDS"),
+        format!("meshcore/STO/{a}/Serial/Commands"),
+    ] {
+        publish(&mut admin, &topic, b"upper").await;
+        publish(&mut regional, &topic, b"upper").await;
+    }
+    // Read-only policies cannot publish commands at all.
+    publish(
+        &mut full,
+        &format!("meshcore/STO/{a}/serial/commands"),
+        b"reader",
+    )
+    .await;
+    // A regional policy cannot command outside its authorized IATA.
+    publish(
+        &mut regional,
+        &format!("meshcore/GOT/{b}/serial/commands"),
+        b"remote",
+    )
+    .await;
+    assert_no_packet(&mut obs_a).await;
+    assert_no_packet(&mut obs_b).await;
+    // The canonical command still works, proving the connection is usable.
+    publish(
+        &mut admin,
+        &format!("meshcore/STO/{a}/serial/commands"),
+        b"canonical",
+    )
+    .await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut obs_a).await),
+        (
+            format!("meshcore/STO/{a}/serial/commands"),
+            b"canonical".to_vec()
+        )
+    );
+    assert_no_packet(&mut obs_b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_authentication_cannot_remove_valid_session() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (public_key, token) = observer_identity();
+    let mut victim = connect(broker.port, "victim", "full", "secret").await;
+    assert_eq!(subscribe(&mut victim, 1, "meshcore/#").await, 0);
+    // Same client ID, wrong password: CONNACK 5 and the socket closes.
+    let mut attacker = websocket(broker.port).await;
+    attacker
+        .send(Message::Binary(
+            mqtt_connect("victim", "full", "wrong").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut attacker).await,
+        vec![0x20, 0x02, 0x00, 0x05]
+    );
+    // A failed MQTT 5 handshake for the same client ID is equally isolated:
+    // CONNACK Not Authorized (0x87) without touching the live session.
+    let mut attacker_v5 = websocket(broker.port).await;
+    let mut v5_body = b"\0\x04MQTT".to_vec();
+    v5_body.extend([5, 0xc2, 0, 30]);
+    v5_body.extend([5, 0x11, 0, 0, 0, 60]);
+    for part in ["victim", "full", "wrong"] {
+        put_utf8(&mut v5_body, part);
+    }
+    attacker_v5
+        .send(Message::Binary(packet(0x10, v5_body).into()))
+        .await
+        .unwrap();
+    let v5_ack = read_packet(&mut attacker_v5).await;
+    assert_eq!(v5_ack[0], 0x20);
+    assert_eq!(v5_ack[3], 0x87);
+    // The valid session survives the failed takeover with state intact.
+    let mut observer = connect(
+        broker.port,
+        "survivor-obs",
+        &format!("v1_{public_key}"),
+        &token,
+    )
+    .await;
+    let topic = format!("meshcore/STO/{public_key}/packets");
+    let payload = format!(r#"{{"origin_id":"{public_key}","id":3}}"#);
+    publish(&mut observer, &topic, payload.as_bytes()).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut victim).await),
+        (topic, payload.into_bytes())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_failed_handshakes_do_not_exhaust_connection_limit() {
+    let broker = start_broker_with_heartbeat(None).await;
+    // `device` allows two simultaneous connections by default.
+    let first = connect(broker.port, "limit-a", "device", "secret").await;
+    let mut second = connect(broker.port, "limit-b", "device", "secret").await;
+    // Failed password attempts never consume reservations.
+    for attempt in 0..3 {
+        let mut bad = websocket(broker.port).await;
+        bad.send(Message::Binary(
+            mqtt_connect(&format!("limit-bad-{attempt}"), "device", "wrong").into(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(read_packet(&mut bad).await, vec![0x20, 0x02, 0x00, 0x05]);
+    }
+    // At capacity: a third valid connection is still refused.
+    let mut overflow = websocket(broker.port).await;
+    overflow
+        .send(Message::Binary(
+            mqtt_connect("limit-c", "device", "secret").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut overflow).await,
+        vec![0x20, 0x02, 0x00, 0x05]
+    );
+    // Releasing one generation frees exactly one slot.
+    drop(first);
+    let mut replacement = connect(broker.port, "limit-c", "device", "secret").await;
+    assert_eq!(subscribe(&mut replacement, 1, "meshcore/#").await, 0);
+    assert_no_packet(&mut second).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_observer_handshake_cannot_steal_ownership() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (public_key, token) = observer_identity();
+    let username = format!("v1_{public_key}");
+    let mut owner = connect(broker.port, "owner-conn", &username, &token).await;
+    assert_eq!(
+        subscribe(&mut owner, 1, &format!("meshcore/STO/{public_key}/error")).await,
+        0
+    );
+    // A stale connection with a bad token cannot take over the key.
+    let mut stale = websocket(broker.port).await;
+    stale
+        .send(Message::Binary(
+            mqtt_connect("stale-conn", &username, "not-a-token").into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut stale).await, vec![0x20, 0x02, 0x00, 0x05]);
+    // The owner keeps publishing and subscribers keep receiving.
+    let mut watcher = connect(broker.port, "owner-watcher", "full", "secret").await;
+    assert_eq!(subscribe(&mut watcher, 1, "meshcore/#").await, 0);
+    let topic = format!("meshcore/STO/{public_key}/packets");
+    let payload = format!(r#"{{"origin_id":"{public_key}","id":9}}"#);
+    publish(&mut owner, &topic, payload.as_bytes()).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut watcher).await),
+        (topic, payload.into_bytes())
     );
 }

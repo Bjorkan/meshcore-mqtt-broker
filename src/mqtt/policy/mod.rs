@@ -472,6 +472,137 @@ mod tests {
     }
 
     #[test]
+    fn topic_levels_count_empty_segments_with_mqtt_semantics() {
+        use crate::config::{MAX_TOPIC_LEVELS, topic_levels};
+        assert_eq!(topic_levels("#"), 1);
+        assert_eq!(topic_levels("heartbeat/"), 2);
+        assert_eq!(topic_levels("a//b"), 3);
+        assert_eq!(topic_levels("meshcore/STO/KEY/packets"), 4);
+        assert_eq!(topic_levels(&vec!["a"; 32].join("/")), 32);
+        assert_eq!(topic_levels(&vec!["a"; 33].join("/")), 33);
+        assert!(topic_levels(&vec!["a"; 32].join("/")) <= MAX_TOPIC_LEVELS);
+        assert!(topic_levels(&vec!["a"; 33].join("/")) > MAX_TOPIC_LEVELS);
+    }
+
+    #[test]
+    fn deep_topics_are_rejected_before_routing() {
+        use crate::config::topic_levels;
+        let deep_filter = vec!["f"; 33].join("/");
+        let deep_topic = format!("meshcore/STO/{KEY}/{}", vec!["x"; 30].join("/"));
+        let shallow_topic = format!("meshcore/STO/{KEY}/{}", vec!["x"; 29].join("/"));
+        assert_eq!(topic_levels(&deep_filter), 33);
+        assert_eq!(topic_levels(&deep_topic), 33);
+        assert_eq!(topic_levels(&shallow_topic), 32);
+        let admin = Principal::Subscriber {
+            username: "admin".into(),
+            policy: builtin("1"),
+        };
+        let full = Principal::Subscriber {
+            username: "full".into(),
+            policy: builtin("2"),
+        };
+        // Subscription admission rejects deep filters for every account.
+        for principal in [&admin, &full, &publisher()] {
+            assert!(
+                authorize_subscribe(&config(), principal, true, &deep_filter).is_err(),
+                "{deep_filter}"
+            );
+        }
+        // Publish authorization rejects deep topics on every path, including
+        // Last Wills which share this decision.
+        assert!(
+            authorize_publish_with_retain(
+                &config(),
+                &publisher(),
+                true,
+                &deep_topic,
+                &body(),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_publish_with_retain(&config(), &admin, true, &deep_topic, b"x", false)
+                .is_err()
+        );
+        // The final delivery gate also refuses deep topics.
+        assert!(!delivery_allows(&admin, &deep_topic, true));
+        assert!(!route_allows(&admin, &deep_topic));
+        assert!(delivery_allows(&admin, &shallow_topic, true));
+    }
+
+    #[test]
+    fn subscriber_command_case_sensitivity_matches_canonical_grant() {
+        let admin = Principal::Subscriber {
+            username: "admin".into(),
+            policy: builtin("1"),
+        };
+        let key_lower = KEY.to_ascii_lowercase();
+        // Existing IATA and public-key normalization still works.
+        let allowed = authorize_publish_with_retain(
+            &config(),
+            &admin,
+            true,
+            &format!("meshcore/sto/{key_lower}/serial/commands"),
+            b"a.b.c",
+            false,
+        )
+        .unwrap();
+        assert_eq!(allowed.topic, format!("meshcore/STO/{KEY}/serial/commands"));
+        // MQTT ACL filters are case-sensitive: the canonical built-in grant
+        // covers exactly `serial/commands`.
+        for denied_topic in [
+            format!("meshcore/STO/{KEY}/SERIAL/COMMANDS"),
+            format!("meshcore/STO/{KEY}/Serial/Commands"),
+            format!("meshcore/STO/{KEY}/serial/COMMANDS"),
+        ] {
+            let error = authorize_publish_with_retain(
+                &config(),
+                &admin,
+                true,
+                &denied_topic,
+                b"a.b.c",
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, Code::PublishReservedSubtopic, "{denied_topic}");
+        }
+        // A regional command policy cannot publish outside its IATA, and
+        // read-only policies cannot publish commands at all.
+        // Commands stay within the allowed IATA set even for administrators
+        // (the test config allows only STO).
+        assert!(
+            authorize_publish_with_retain(
+                &config(),
+                &admin,
+                true,
+                &format!("meshcore/GOT/{KEY}/serial/commands"),
+                b"a.b.c",
+                false
+            )
+            .is_err()
+        );
+        for (name, id) in [("full", "2"), ("limited", "3")] {
+            let reader = Principal::Subscriber {
+                username: name.into(),
+                policy: builtin(id),
+            };
+            assert!(
+                authorize_publish_with_retain(
+                    &config(),
+                    &reader,
+                    true,
+                    &format!("meshcore/STO/{KEY}/serial/commands"),
+                    b"a.b.c",
+                    false
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn payload_limits_accept_exact_boundary_and_reject_one_byte_more() {
         let config = config();
         for (subtopic, limit) in [

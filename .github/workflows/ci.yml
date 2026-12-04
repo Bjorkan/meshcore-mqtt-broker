@@ -26,6 +26,9 @@ jobs:
         with:
           key: rust-1.99.0-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
 
+      - name: Verify vendored rmqtt matches upstream plus patch
+        run: bash .github/scripts/verify-vendored-rmqtt.sh
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

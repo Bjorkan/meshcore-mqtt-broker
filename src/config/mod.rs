@@ -394,6 +394,48 @@ mod tests {
     }
 
     #[test]
+    fn policy_topic_depth_is_bounded_at_startup() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("expected_audience: integration");
+        let depth = |n: usize| vec!["level"; n].join("/");
+        // Exactly 32 levels load; 33 are rejected in every filter list.
+        let valid = base.replace(
+            "default_max_connections: 2",
+            &format!(
+                "default_max_connections: 2\n  policies: {{deep: {{subscribe: ['{}'], publish: [], redact: {{}} }} }}",
+                depth(32)
+            ),
+        );
+        let dir = write_config(&valid);
+        assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+        for def in [
+            format!(
+                "{{subscribe: ['{}'], publish: [], redact: {{}}}}",
+                depth(33)
+            ),
+            format!(
+                "{{subscribe: [], publish: ['{}'], redact: {{}}}}",
+                depth(33)
+            ),
+            format!(
+                "{{subscribe: [], publish: [], redact: {{'{}': [stats]}}}}",
+                depth(33)
+            ),
+        ] {
+            let text = base.replace(
+                "default_max_connections: 2",
+                &format!("default_max_connections: 2\n  policies: {{deep: {def}}}"),
+            );
+            let dir = write_config(&text);
+            let error = Config::load(dir.path().join("config.yaml")).expect_err(&def);
+            assert!(
+                error.to_string().contains("subscriber policy"),
+                "{def}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn expected_audience_requires_the_key_with_empty_string_opt_out() {
         let _lock = ENV_LOCK.lock().unwrap();
         let dir = write_config(&minimal_document("  expected_audience: aud\n"));

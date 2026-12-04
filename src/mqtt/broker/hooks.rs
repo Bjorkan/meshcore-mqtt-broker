@@ -71,6 +71,7 @@ impl MeshcoreHandler {
             Type::MessagePublishCheckAcl,
             Type::MessagePublish,
             Type::BeforeDelivery,
+            Type::RetainAuthorize,
             Type::ClientDisconnected,
             Type::SessionTerminated,
         ] {
@@ -124,6 +125,37 @@ impl MeshcoreHandler {
         }
 
         Ok(changed)
+    }
+
+    /// Recipient-aware pre-enqueue check for one retained publication.
+    ///
+    /// Uses the exact destination session generation (`id`), not a
+    /// re-resolved session, together with the concrete retained topic. The
+    /// stored retained value is never redacted here; recipient-specific
+    /// projection stays in the final `BeforeDelivery` gate, which re-checks
+    /// every publication at send time.
+    fn retain_authorize(
+        &self,
+        id: &rmqtt::types::Id,
+        from: &rmqtt::types::From,
+        publish: &Publish,
+    ) -> bool {
+        let Some(principal) = self.principal(id.username_ref()) else {
+            return false;
+        };
+        let owns = match &principal {
+            Principal::Publisher { public_key } => {
+                self.auth.is_observer_owner(public_key, &id.to_string())
+            }
+            _ => true,
+        };
+        recipient_allows(
+            &self.config,
+            &principal,
+            publish.topic.as_ref(),
+            owns,
+            matches!(from.typ(), FromType::System),
+        )
     }
 
     fn delivery_decision(
@@ -419,6 +451,10 @@ impl Handler for MeshcoreHandler {
                 let decision = self.delivery_decision(&session.id, from, publish);
                 (false, Some(HookResult::Delivery(decision)))
             }
+            Parameter::RetainAuthorize(id, from, publish) => {
+                let allow = self.retain_authorize(id, from, publish);
+                (false, Some(HookResult::RetainAuthorize(allow)))
+            }
             Parameter::HandshakeFailed(id) => {
                 self.release(id);
                 (true, acc)
@@ -473,6 +509,76 @@ mod tests {
         assert_eq!(handler.notifications.delayed_close_count(), 1);
         handler.stop_delayed_closes().await;
         assert_eq!(handler.notifications.delayed_close_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn retain_authorize_uses_the_exact_destination_generation() {
+        use crate::config::Subscriber;
+        use rmqtt::types::{From, Publish, TopicName};
+        let key = "4852B69364572B52EFA1B6BB3E6D0ABED4F389A1CBFBB60A9BBA2CCE649CAF0E";
+        let mut subscribers = HashMap::new();
+        subscribers.insert(
+            "full".into(),
+            Subscriber {
+                password: "secret".into(),
+                policy: crate::config::builtin("2"),
+                max_connections: 2,
+            },
+        );
+        let config = Arc::new(Config {
+            listener: "127.0.0.1:0".parse().unwrap(),
+            trusted_proxies: Vec::new(),
+            ws_max_payload_bytes: 65_536,
+            json_publish_max_bytes: 8_192,
+            broker_name: "test".into(),
+            expected_audience: "".into(),
+            token_max_age_seconds: 0,
+            subscribers,
+            allowed_iata: HashSet::from(["STO".into()]),
+            secondary_iata: HashMap::new(),
+            allow_test_ingress: false,
+            target_mqtt: Default::default(),
+            meshcore_io: Default::default(),
+            healthcheck: HealthcheckConfig {
+                url: "http://127.0.0.1:8883/status".into(),
+                timeout_ms: 8_000,
+            },
+        });
+        let scx = ServerContext::new().build().await;
+        let handler = MeshcoreHandler::new(config, scx, ObserverOwnership::default());
+        let id = rmqtt::types::Id::new(0, 0, None, None, "client".into(), Some("full".into()));
+        let publish = |topic: &str| {
+            Publish::from(rmqtt::types::CodecPublish {
+                dup: false,
+                retain: true,
+                qos: rmqtt::codec::types::QoS::AtMostOnce,
+                topic: TopicName::from(topic.to_owned()),
+                packet_id: None,
+                payload: bytes::Bytes::from_static(b"{}"),
+                properties: None,
+            })
+        };
+        let system = From::from_system(id.clone());
+        // Public topics pass; protected serial topics fail for policy 2 even
+        // though the `#`-style filter would match them in the trie.
+        assert!(handler.retain_authorize(
+            &id,
+            &system,
+            &publish(&format!("meshcore/STO/{key}/packets"))
+        ));
+        assert!(!handler.retain_authorize(
+            &id,
+            &system,
+            &publish(&format!("meshcore/STO/{key}/serial/commands"))
+        ));
+        // Unknown principals fail closed.
+        let unknown =
+            rmqtt::types::Id::new(0, 0, None, None, "client".into(), Some("ghost".into()));
+        assert!(!handler.retain_authorize(
+            &unknown,
+            &system,
+            &publish(&format!("meshcore/STO/{key}/packets"))
+        ));
     }
 
     fn error_with(iata: Option<&str>, topic: Option<&str>) -> ObserverError {

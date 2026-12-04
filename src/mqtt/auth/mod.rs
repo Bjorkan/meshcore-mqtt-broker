@@ -218,6 +218,73 @@ mod tests {
     }
 
     #[test]
+    fn handshake_failure_releases_the_reservation_exactly_once() {
+        let auth = AuthService::new(config(), ObserverOwnership::default());
+        // A successful authentication followed by a failed handshake (release)
+        // and the later disconnect (second release) must be idempotent: the
+        // slot is freed exactly once and reusable afterwards.
+        assert!(auth.authenticate("conn-1", "viewer", b"secret", 0).is_ok());
+        auth.release("conn-1", "viewer");
+        auth.release("conn-1", "viewer");
+        assert!(auth.authenticate("conn-2", "viewer", b"secret", 0).is_ok());
+        auth.release("conn-2", "viewer");
+    }
+
+    #[test]
+    fn failed_authentication_leaves_no_reservation_behind() {
+        let auth = AuthService::new(config(), ObserverOwnership::default());
+        assert_eq!(
+            auth.authenticate("bad", "viewer", b"wrong-password", 0)
+                .unwrap_err()
+                .code,
+            Code::AuthInvalidPassword
+        );
+        // Unknown users and repeated failures never consume capacity.
+        assert!(
+            auth.authenticate("ghost", "nobody", b"secret", 0)
+                .unwrap_err()
+                .code
+                == Code::AuthInvalidUsernameFormat
+        );
+        auth.release("bad", "viewer");
+        auth.release("ghost", "nobody");
+        assert!(auth.authenticate("good", "viewer", b"secret", 0).is_ok());
+        auth.release("good", "viewer");
+    }
+
+    #[test]
+    fn stale_subscriber_disconnect_cannot_release_a_replacement() {
+        let bounded = Arc::new(Config {
+            subscribers: HashMap::from([(
+                "shared".into(),
+                Subscriber {
+                    password: "secret".into(),
+                    policy: builtin("2"),
+                    max_connections: 2,
+                },
+            )]),
+            ..(*config()).clone()
+        });
+        let auth = AuthService::new(bounded, ObserverOwnership::default());
+        assert!(auth.authenticate("first", "shared", b"secret", 0).is_ok());
+        assert!(auth.authenticate("second", "shared", b"secret", 0).is_ok());
+        // The stale disconnect frees only its own generation.
+        auth.release("first", "shared");
+        assert!(auth.authenticate("third", "shared", b"secret", 0).is_ok());
+        // At capacity again: second + third are live, first is gone.
+        assert_eq!(
+            auth.authenticate("fourth", "shared", b"secret", 0)
+                .unwrap_err()
+                .code,
+            Code::SubscriberConnectionLimit
+        );
+        // Releasing the stale generation again is a safe no-op.
+        auth.release("first", "shared");
+        auth.release("second", "shared");
+        assert!(auth.authenticate("fourth", "shared", b"secret", 0).is_ok());
+    }
+
+    #[test]
     fn newer_observer_connection_owns_the_key_and_old_release_cannot_erase_it() {
         let auth = AuthService::new(config(), ObserverOwnership::default());
         let (public_key, token) = observer_token(1_000);

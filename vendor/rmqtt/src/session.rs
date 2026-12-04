@@ -1288,6 +1288,16 @@ impl SessionState {
             unsub.topic_filter = topic_filter;
             log::debug!("{:?} adjust topic_filter: {:?}", self.id, unsub.topic_filter);
         }
+        // A filter this deep could never have been subscribed (subscribe
+        // enforces the same bound), so there is nothing to remove. Skip the
+        // recursive trie removal instead of disconnecting a client that only
+        // needs its request ignored.
+        if self.listen_cfg().max_topic_levels > 0
+            && unsub.topic_filter.split('/').count() > self.listen_cfg().max_topic_levels
+        {
+            log::debug!("{:?} unsubscribe exceeds max topic levels, ignored", self.id);
+            return Ok(());
+        }
         let ok = self.scx.extends.shared().await.entry(self.id.clone()).unsubscribe(&unsub).await?;
         if ok {
             //hook, session_unsubscribed
@@ -1342,16 +1352,34 @@ impl SessionState {
     async fn _subscribe(&self, mut sub: Subscribe) -> Result<SubscribeReturn> {
         let listen_cfg = self.listen_cfg();
 
-        if listen_cfg.max_subscriptions > 0
-            && (self.subscriptions().await?.len().await >= listen_cfg.max_subscriptions)
-        {
-            return Err(MqttError::TooManySubscriptions.into());
-        }
-
+        // Bound trie depth before parsing the filter into trie levels, so a
+        // malicious deep filter cannot reach recursive processing. The count
+        // uses MQTT level semantics (empty levels count).
         if listen_cfg.max_topic_levels > 0
-            && Topic::from_str(&sub.topic_filter)?.len() > listen_cfg.max_topic_levels
+            && sub.topic_filter.split('/').count() > listen_cfg.max_topic_levels
         {
             return Err(MqttError::TooManyTopicLevels.into());
+        }
+
+        // Validate filter syntax without admitting it to the trie yet.
+        let parsed_levels = Topic::from_str(&sub.topic_filter)?.len();
+        if listen_cfg.max_topic_levels > 0 && parsed_levels > listen_cfg.max_topic_levels {
+            return Err(MqttError::TooManyTopicLevels.into());
+        }
+
+        // Updating an already-held filter must not consume new capacity: only
+        // unique subscriptions count toward the limit, and unsubscribing
+        // releases capacity again.
+        if listen_cfg.max_subscriptions > 0
+            && self.subscriptions().await?.len().await >= listen_cfg.max_subscriptions
+            && !self
+                .subscriptions()
+                .await?
+                .to_topic_filters()
+                .await
+                .contains(&sub.topic_filter)
+        {
+            return Err(MqttError::TooManySubscriptions.into());
         }
 
         #[cfg(feature = "limit-subscription")]
@@ -1469,8 +1497,37 @@ impl SessionState {
             self.out_inflight().write().await.advance_next_id(max_id);
         }
 
-        if !clear_subscriptions && !offline_info.subscriptions.is_empty() {
-            for (tf, opts) in offline_info.subscriptions.iter() {
+        // Restored subscriptions must respect the same limits as new ones: a
+        // deep filter can never reach the recursive trie, and the unique
+        // subscription count never exceeds the listener bound even if stored
+        // state predates it. The filtered list feeds both the router and the
+        // session subscription map so the two stay consistent.
+        let mut restored: Subscriptions =
+            Vec::with_capacity(offline_info.subscriptions.len());
+        if !clear_subscriptions {
+            let max_levels = self.listen_cfg().max_topic_levels;
+            let max_subs = self.listen_cfg().max_subscriptions;
+            for (tf, opts) in offline_info.subscriptions.drain(..) {
+                if max_levels > 0 && tf.split('/').count() > max_levels {
+                    log::warn!(
+                        "{:?} transfer_session_state, dropping deep subscription {tf:?}",
+                        self.id
+                    );
+                    continue;
+                }
+                if max_subs > 0 && restored.len() >= max_subs {
+                    log::warn!(
+                        "{:?} transfer_session_state, subscription limit reached, dropping {tf:?}",
+                        self.id
+                    );
+                    continue;
+                }
+                restored.push((tf, opts));
+            }
+        }
+
+        if !restored.is_empty() {
+            for (tf, opts) in restored.iter() {
                 let id = self.id.clone();
                 log::debug!(
                     "{id:?} transfer_session_state, router.add ... topic_filter: {tf:?}, opts: {opts:?}"
@@ -1491,7 +1548,7 @@ impl SessionState {
 
         //Subscription transfer from previous session
         if !clear_subscriptions {
-            self.subscriptions_extend(offline_info.subscriptions).await?;
+            self.subscriptions_extend(restored).await?;
         }
 
         //Send previous session unacked messages
@@ -2055,6 +2112,15 @@ async fn _send_retain_messages(
         retain.publish.create_time = Some(timestamp_millis());
 
         log::debug!("{:?} retain.publish: {:?}", id, retain.publish);
+
+        // Recipient-aware pre-enqueue authorization: skip retained topics the
+        // destination is not allowed to receive before they can consume queue
+        // capacity. The stored value is untouched and the final
+        // `before_delivery` gate re-checks at send time.
+        if !scx.extends.hook_mgr().retain_authorize(id, &retain.from, &retain.publish).await {
+            log::debug!("{:?} retain skipped by policy, topic:{:?}", id, retain.publish.topic);
+            continue;
+        }
 
         if let Err((from, p, reason)) =
             scx.extends.shared().await.entry(id.clone()).publish(retain.from, retain.publish).await

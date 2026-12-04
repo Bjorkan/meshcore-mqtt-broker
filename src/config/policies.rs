@@ -1,5 +1,5 @@
 //! Subscriber policy definitions are compiled once, before the listener starts.
-use super::ConfigError;
+use super::{ConfigError, MAX_TOPIC_LEVELS, topic_levels};
 use rmqtt::topic::Topic;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -50,6 +50,7 @@ pub fn ordinary_filter(s: &str) -> bool {
 fn compile_filter(s: &str) -> Result<Topic, ConfigError> {
     let valid = !s.is_empty()
         && s.len() <= usize::from(u16::MAX)
+        && topic_levels(s) <= MAX_TOPIC_LEVELS
         && !s.contains('\0')
         && !matches!(
             s.split('/').next(),

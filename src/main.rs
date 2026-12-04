@@ -1,4 +1,5 @@
 use meshcore_mqtt_broker::config::Config;
+use meshcore_mqtt_broker::config::{MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS};
 use meshcore_mqtt_broker::frontend::{
     StatusState, handle_frontend_connection, run_healthcheck, shutdown_signal,
 };
@@ -91,6 +92,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         .proxy_protocol(true)
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
+        .max_topic_levels(MAX_TOPIC_LEVELS)
+        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
         .bind()?
         .ws()?;
     // Both sockets use SO_REUSEPORT, so RMQTT binds while the reservation is

@@ -12,6 +12,12 @@ Status: **in progress**
 - [x] Compile named subscriber policies, retain numeric role compatibility, and
       authorize each destination session before live, retained or resumed PUBLISH.
       Reset session state on cross-username client-ID takeover in MQTT 3.1.1 and 5.
+- [x] Bound resource exhaustion: limit topics and filters to 32 levels and
+      sessions to 128 unique subscriptions on the production and test
+      listeners, with the same checks before routing, retained storage and
+      session restoration; skip unauthorized retained publications before they
+      reach a delivery queue without touching stored data. Verify the vendored
+      RMQTT source against the registry archive plus patch in CI.
 - [x] Keep registry credentials out of pull-request jobs; PR images receive a
       token-free high/critical Trivy scan, while authenticated digest scanning
       and publishing run only for trusted repository events.

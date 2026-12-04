@@ -151,6 +151,30 @@
       "rustResult": "Named policies can explicitly delegate protected roots and scoped commands",
       "test": "named_policies_scope_live_delivery_retained_replay_and_commands",
       "intentionalDifference": "Generic grants remain public. Invalid namespaces and mixed-case protected topics are checked on all deliveries."
+    },
+    {
+      "id": "command-case-sensitivity",
+      "category": "acl",
+      "legacyExpectation": "Legacy administrator accepted mixed-case serial/commands subtopics",
+      "rustResult": "Policy 1 authorizes exactly meshcore/+/+/serial/commands; SERIAL/COMMANDS and Serial/Commands are denied",
+      "test": "subscriber_command_case_sensitivity_matches_canonical_grant",
+      "intentionalDifference": "MQTT ACL matching is case-sensitive; IATA and public-key normalization is unchanged."
+    },
+    {
+      "id": "topic-depth-and-subscription-limits",
+      "category": "resource",
+      "legacyExpectation": "Legacy broker did not bound topic depth or subscription counts",
+      "rustResult": "Topics and filters are limited to 32 levels; sessions to 128 unique subscriptions with resubscribe/update and unsubscribe/release semantics",
+      "test": "topic_depth_and_subscription_limits_are_enforced",
+      "intentionalDifference": "Deeper inputs are rejected before routing; persistent-session restoration applies the same limits."
+    },
+    {
+      "id": "retained-pre-enqueue-authorization",
+      "category": "acl",
+      "legacyExpectation": "Retained replay reached the delivery pipeline before recipient authorization",
+      "rustResult": "Unauthorized retained publications are skipped before enqueueing; final BeforeDelivery authorization still applies",
+      "test": "unauthorized_retained_never_reaches_the_delivery_queue",
+      "intentionalDifference": "Early filtering is resource protection only and never modifies stored retained data."
     }
   ]
 }

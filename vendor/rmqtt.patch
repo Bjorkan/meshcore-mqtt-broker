@@ -9,17 +9,28 @@
      Publish, PublishAclResult, Reason, Subscribe, SubscribeAclResult, Superuser, To, TopicFilter,
      Unsubscribe,
  };
-@@ -139,6 +139,9 @@
+@@ -139,6 +139,20 @@
      /// in the CONNACK response to the client.
      async fn client_connect(&self, connect_info: &ConnectInfo) -> Option<UserProperties>;
  
 +    /// Release any admission reservations if the handshake fails.
 +    async fn handshake_failed(&self, _id: &Id) {}
 +
++    /// Authorize a retained publication for one destination before enqueueing.
++    ///
++    /// The `id` is the exact destination session generation captured when the
++    /// subscription was created, not a re-resolved session. Return `false` to
++    /// skip this destination without touching its queue. Stored data is never
++    /// modified here; recipient-specific redaction stays in `before_delivery`,
++    /// which remains the final security boundary.
++    async fn retain_authorize(&self, _id: &Id, _from: &From, _publish: &Publish) -> bool {
++        true
++    }
++
      /// Authenticate a connecting client.
      ///
      /// Returns a triple of (connection acknowledgment reason,
-@@ -311,6 +314,12 @@
+@@ -311,6 +325,12 @@
      /// or `None` to drop the message silently.
      async fn message_publish(&self, from: From, p: &Publish) -> Option<Publish>;
  
@@ -32,7 +43,7 @@
      /// A message has been delivered to the client.
      ///
      /// Returns `Some(Publish)` to replace the delivered message,
-@@ -370,6 +379,8 @@
+@@ -370,6 +390,8 @@
      /// A subscription has been removed from a session.
      SessionUnsubscribed,
  
@@ -41,16 +52,20 @@
      /// Authenticate a connecting client.
      ClientAuthenticate,
      /// Process a received CONNECT packet.
-@@ -393,6 +404,8 @@
+@@ -393,6 +415,12 @@
      MessagePublishCheckAcl,
      /// Process an incoming PUBLISH packet.
      MessagePublish,
 +    /// Explicit final outbound decision for this destination.
 +    BeforeDelivery,
++    /// Authorize one retained publication for one destination before it is
++    /// enqueued for that destination. Early resource protection only: the
++    /// final `BeforeDelivery` gate still applies at send time.
++    RetainAuthorize,
      /// A message was delivered to a subscriber.
      MessageDelivered,
      /// A message was acknowledged by the subscriber.
-@@ -423,6 +436,7 @@
+@@ -423,6 +451,7 @@
              "session_subscribed" => Type::SessionSubscribed,
              "session_unsubscribed" => Type::SessionUnsubscribed,
  
@@ -58,15 +73,16 @@
              "client_authenticate" => Type::ClientAuthenticate,
              "client_connect" => Type::ClientConnect,
              "client_connack" => Type::ClientConnack,
-@@ -435,6 +449,7 @@
+@@ -435,6 +464,8 @@
  
              "message_publish_check_acl" => Type::MessagePublishCheckAcl,
              "message_publish" => Type::MessagePublish,
 +            "before_delivery" => Type::BeforeDelivery,
++            "retain_authorize" => Type::RetainAuthorize,
              "message_delivered" => Type::MessageDelivered,
              "message_acked" => Type::MessageAcked,
              "message_dropped" => Type::MessageDropped,
-@@ -480,6 +495,8 @@
+@@ -480,6 +511,8 @@
      ClientConnect(&'a ConnectInfo),
      /// A CONNACK is about to be sent.
      ClientConnack(&'a ConnectInfo, &'a ConnectAckReason),
@@ -75,16 +91,20 @@
      /// Authentication request.
      ClientAuthenticate(&'a ConnectInfo),
      /// A client connection was established.
-@@ -499,6 +516,8 @@
+@@ -499,6 +532,12 @@
      MessagePublishCheckAcl(&'a Session, &'a Publish),
      /// An incoming PUBLISH packet.
      MessagePublish(Option<&'a Session>, From, &'a Publish),
 +    /// Explicit final outbound decision for this destination.
 +    BeforeDelivery(&'a Session, &'a From, &'a Publish),
++    /// Authorize one retained publication for one destination session before
++    /// it is enqueued. Carries the exact destination generation, not a
++    /// re-resolved session.
++    RetainAuthorize(&'a Id, &'a From, &'a Publish),
      /// A message was delivered to a subscriber.
      MessageDelivered(&'a Session, From, &'a Publish),
      /// A message was acknowledged.
-@@ -529,6 +548,7 @@
+@@ -529,6 +568,7 @@
              Parameter::SessionSubscribed(_, _) => Type::SessionSubscribed,
              Parameter::SessionUnsubscribed(_, _) => Type::SessionUnsubscribed,
  
@@ -92,23 +112,26 @@
              Parameter::ClientAuthenticate(_) => Type::ClientAuthenticate,
              Parameter::ClientConnect(_) => Type::ClientConnect,
              Parameter::ClientConnack(_, _) => Type::ClientConnack,
-@@ -541,6 +561,7 @@
+@@ -541,6 +581,8 @@
  
              Parameter::MessagePublishCheckAcl(_, _) => Type::MessagePublishCheckAcl,
              Parameter::MessagePublish(_, _, _) => Type::MessagePublish,
 +            Parameter::BeforeDelivery(_, _, _) => Type::BeforeDelivery,
++            Parameter::RetainAuthorize(_, _, _) => Type::RetainAuthorize,
              Parameter::MessageDelivered(_, _, _) => Type::MessageDelivered,
              Parameter::MessageAcked(_, _, _) => Type::MessageAcked,
              Parameter::MessageDropped(_, _, _, _) => Type::MessageDropped,
-@@ -583,6 +604,7 @@
+@@ -583,6 +625,9 @@
      PublishAclResult(PublishAclResult),
      /// Modified publish message from publish/delivery hooks.
      Publish(Publish),
 +    Delivery(DeliveryDecision),
++    /// Retained pre-enqueue decision for one destination.
++    RetainAuthorize(bool),
      /// Indicates the message has expired.
      MessageExpiry,
      /// Reply to a gRPC cluster message.
-@@ -590,6 +612,14 @@
+@@ -590,6 +635,14 @@
      GrpcMessageReply(Result<grpc::MessageReply>),
  }
  
@@ -123,7 +146,7 @@
  /// Internal registry entry for a single hook handler.
  ///
  /// Tracks the handler instance and its enabled state.
-@@ -774,6 +804,10 @@
+@@ -774,6 +827,19 @@
          (ok(), false, None)
      }
  
@@ -131,10 +154,19 @@
 +        self.exec(Type::HandshakeFailed, Parameter::HandshakeFailed(id)).await;
 +    }
 +
++    #[inline]
++    async fn retain_authorize(&self, id: &Id, from: &From, publish: &Publish) -> bool {
++        match self.exec(Type::RetainAuthorize, Parameter::RetainAuthorize(id, from, publish)).await {
++            Some(HookResult::RetainAuthorize(allow)) => allow,
++            _ if self.handlers.contains_key(&Type::RetainAuthorize) => false,
++            _ => true,
++        }
++    }
++
      ///When sending mqtt:: connectack message
      async fn client_connack(
          &self,
-@@ -1017,6 +1051,15 @@
+@@ -1017,6 +1083,15 @@
      }
  
      #[inline]
@@ -209,7 +241,116 @@
                      .extends
 --- a/rmqtt-0.24.0/src/session.rs
 +++ b/vendor/rmqtt/src/session.rs
-@@ -1566,6 +1566,15 @@
+@@ -1288,6 +1288,16 @@
+             unsub.topic_filter = topic_filter;
+             log::debug!("{:?} adjust topic_filter: {:?}", self.id, unsub.topic_filter);
+         }
++        // A filter this deep could never have been subscribed (subscribe
++        // enforces the same bound), so there is nothing to remove. Skip the
++        // recursive trie removal instead of disconnecting a client that only
++        // needs its request ignored.
++        if self.listen_cfg().max_topic_levels > 0
++            && unsub.topic_filter.split('/').count() > self.listen_cfg().max_topic_levels
++        {
++            log::debug!("{:?} unsubscribe exceeds max topic levels, ignored", self.id);
++            return Ok(());
++        }
+         let ok = self.scx.extends.shared().await.entry(self.id.clone()).unsubscribe(&unsub).await?;
+         if ok {
+             //hook, session_unsubscribed
+@@ -1342,18 +1352,36 @@
+     async fn _subscribe(&self, mut sub: Subscribe) -> Result<SubscribeReturn> {
+         let listen_cfg = self.listen_cfg();
+ 
+-        if listen_cfg.max_subscriptions > 0
+-            && (self.subscriptions().await?.len().await >= listen_cfg.max_subscriptions)
++        // Bound trie depth before parsing the filter into trie levels, so a
++        // malicious deep filter cannot reach recursive processing. The count
++        // uses MQTT level semantics (empty levels count).
++        if listen_cfg.max_topic_levels > 0
++            && sub.topic_filter.split('/').count() > listen_cfg.max_topic_levels
+         {
+-            return Err(MqttError::TooManySubscriptions.into());
++            return Err(MqttError::TooManyTopicLevels.into());
+         }
+ 
+-        if listen_cfg.max_topic_levels > 0
+-            && Topic::from_str(&sub.topic_filter)?.len() > listen_cfg.max_topic_levels
+-        {
++        // Validate filter syntax without admitting it to the trie yet.
++        let parsed_levels = Topic::from_str(&sub.topic_filter)?.len();
++        if listen_cfg.max_topic_levels > 0 && parsed_levels > listen_cfg.max_topic_levels {
+             return Err(MqttError::TooManyTopicLevels.into());
+         }
+ 
++        // Updating an already-held filter must not consume new capacity: only
++        // unique subscriptions count toward the limit, and unsubscribing
++        // releases capacity again.
++        if listen_cfg.max_subscriptions > 0
++            && self.subscriptions().await?.len().await >= listen_cfg.max_subscriptions
++            && !self
++                .subscriptions()
++                .await?
++                .to_topic_filters()
++                .await
++                .contains(&sub.topic_filter)
++        {
++            return Err(MqttError::TooManySubscriptions.into());
++        }
++
+         #[cfg(feature = "limit-subscription")]
+         if let Some(limit) = sub.opts.limit_subs() {
+             let (allow, count) = self
+@@ -1469,8 +1497,37 @@
+             self.out_inflight().write().await.advance_next_id(max_id);
+         }
+ 
+-        if !clear_subscriptions && !offline_info.subscriptions.is_empty() {
+-            for (tf, opts) in offline_info.subscriptions.iter() {
++        // Restored subscriptions must respect the same limits as new ones: a
++        // deep filter can never reach the recursive trie, and the unique
++        // subscription count never exceeds the listener bound even if stored
++        // state predates it. The filtered list feeds both the router and the
++        // session subscription map so the two stay consistent.
++        let mut restored: Subscriptions =
++            Vec::with_capacity(offline_info.subscriptions.len());
++        if !clear_subscriptions {
++            let max_levels = self.listen_cfg().max_topic_levels;
++            let max_subs = self.listen_cfg().max_subscriptions;
++            for (tf, opts) in offline_info.subscriptions.drain(..) {
++                if max_levels > 0 && tf.split('/').count() > max_levels {
++                    log::warn!(
++                        "{:?} transfer_session_state, dropping deep subscription {tf:?}",
++                        self.id
++                    );
++                    continue;
++                }
++                if max_subs > 0 && restored.len() >= max_subs {
++                    log::warn!(
++                        "{:?} transfer_session_state, subscription limit reached, dropping {tf:?}",
++                        self.id
++                    );
++                    continue;
++                }
++                restored.push((tf, opts));
++            }
++        }
++
++        if !restored.is_empty() {
++            for (tf, opts) in restored.iter() {
+                 let id = self.id.clone();
+                 log::debug!(
+                     "{id:?} transfer_session_state, router.add ... topic_filter: {tf:?}, opts: {opts:?}"
+@@ -1491,7 +1548,7 @@
+ 
+         //Subscription transfer from previous session
+         if !clear_subscriptions {
+-            self.subscriptions_extend(offline_info.subscriptions).await?;
++            self.subscriptions_extend(restored).await?;
+         }
+ 
+         //Send previous session unacked messages
+@@ -1566,6 +1623,15 @@
              return Ok(());
          }
  
@@ -225,7 +366,7 @@
          //generate packet_id
          if matches!(publish.qos, QoS::AtLeastOnce | QoS::ExactlyOnce)
              && (!publish.dup || publish.packet_id.is_none())
-@@ -1574,7 +1583,9 @@
+@@ -1574,7 +1640,9 @@
          }
  
          //hook, message_delivered
@@ -236,7 +377,7 @@
  
          //send message
          sink.publish(
-@@ -1592,6 +1603,13 @@
+@@ -1592,6 +1660,13 @@
          };
  
          if let Some(moment_status) = moment_status {
@@ -250,6 +391,22 @@
              self.out_inflight().write().await.push_back(OutInflightMessage::new(
                  moment_status,
                  from,
+@@ -2038,6 +2113,15 @@
+ 
+         log::debug!("{:?} retain.publish: {:?}", id, retain.publish);
+ 
++        // Recipient-aware pre-enqueue authorization: skip retained topics the
++        // destination is not allowed to receive before they can consume queue
++        // capacity. The stored value is untouched and the final
++        // `before_delivery` gate re-checks at send time.
++        if !scx.extends.hook_mgr().retain_authorize(id, &retain.from, &retain.publish).await {
++            log::debug!("{:?} retain skipped by policy, topic:{:?}", id, retain.publish.topic);
++            continue;
++        }
++
+         if let Err((from, p, reason)) =
+             scx.extends.shared().await.entry(id.clone()).publish(retain.from, retain.publish).await
+         {
 --- a/rmqtt-0.24.0/src/shared.rs
 +++ b/vendor/rmqtt/src/shared.rs
 @@ -365,9 +365,6 @@

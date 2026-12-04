@@ -15,4 +15,10 @@ preserves original inflight content for reauthorization, pins router and retaine
 senders to the matched session, and isolates client-ID takeover by exact
 authenticated username. It reports failed handshakes for admission cleanup,
 preserves the original retained-clear indicator on live deliveries, and aligns
-topic matching for empty levels and the leading dollar-sign rule.
+topic matching for empty levels and the leading dollar-sign rule. It bounds
+recursive trie processing with listener-checked topic depth (resubscribing a
+held filter does not consume capacity, deep unsubscribes are ignored, and
+persistent-session restoration applies the same limits), and it adds a
+recipient-aware retained pre-enqueue check so unauthorized retained topics never
+consume delivery-queue capacity; the final delivery gate still applies at send
+time.

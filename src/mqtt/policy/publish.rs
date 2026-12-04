@@ -1,6 +1,6 @@
 use super::topics::{MeshcoreTopic, normalized_topic, parse_meshcore_topic};
 use super::{denied, denied_parsed};
-use crate::config::Config;
+use crate::config::{Config, MAX_TOPIC_LEVELS, topic_levels};
 use crate::mqtt::auth::Principal;
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 
@@ -32,6 +32,17 @@ pub fn authorize_publish_with_retain(
     payload: &[u8],
     retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
+    // Bound recursive trie processing before any publish is routed or
+    // retained. This covers ordinary publishes, Last Wills (which share this
+    // decision) and topic-alias-resolved names, which reach this check after
+    // the codec resolves the alias to its concrete topic.
+    if topic_levels(topic) > MAX_TOPIC_LEVELS {
+        return Err(denied(
+            Code::PublishBadTopicShape,
+            format!("Publish topic exceeds the maximum of {MAX_TOPIC_LEVELS} topic levels."),
+            topic,
+        ));
+    }
     match principal {
         Principal::Subscriber { policy, .. } => {
             let allowed = authorize_command_publish(config, topic, payload, retain)?;

@@ -1,5 +1,5 @@
 use super::topics::is_protected_root;
-use crate::config::Config;
+use crate::config::{Config, MAX_TOPIC_LEVELS};
 use crate::mqtt::auth::Principal;
 
 pub fn route_allows(principal: &Principal, topic: &str) -> bool {
@@ -28,7 +28,10 @@ fn allows(
     is_owner: bool,
     source: Option<(&Config, bool)>,
 ) -> bool {
-    if topic.len() > usize::from(u16::MAX) || topic.contains(['+', '#', '\0']) {
+    if topic.len() > usize::from(u16::MAX)
+        || topic.contains(['+', '#', '\0'])
+        || topic.split('/').count() > MAX_TOPIC_LEVELS
+    {
         return false;
     }
     if topic == "heartbeat/" || topic == "$SYS" || topic.starts_with("$SYS/") {

@@ -1,6 +1,6 @@
 use super::topics::parse_meshcore_topic;
 use super::{denied, denied_iata};
-use crate::config::{Config, ordinary_filter};
+use crate::config::{Config, MAX_TOPIC_LEVELS, ordinary_filter, topic_levels};
 use crate::mqtt::auth::Principal;
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 
@@ -10,6 +10,16 @@ pub fn authorize_subscribe(
     owns_observer: bool,
     topic: &str,
 ) -> Result<(), ObserverError> {
+    // Bound recursive trie processing before any subscription is admitted.
+    // The RMQTT listener enforces the same bound; this check keeps the
+    // authorization decision independent of listener configuration.
+    if topic_levels(topic) > MAX_TOPIC_LEVELS {
+        return Err(denied(
+            Code::PublishReservedSubtopic,
+            format!("Subscription exceeds the maximum of {MAX_TOPIC_LEVELS} topic levels."),
+            topic,
+        ));
+    }
     match principal {
         Principal::Publisher { public_key } => {
             authorize_observer_subscribe(config, public_key, owns_observer, topic)
