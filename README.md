@@ -12,7 +12,7 @@ You can run it on a server, a small home lab, or a Docker host. No database is r
 
 - **Receive MeshCore data:** accept status updates, packets, and neighbor information from authenticated observers.
 - **Connect your own tools:** read public MeshCore topics with a standard MQTT client that supports **MQTT over WebSocket**.
-- **Control access:** give readers limited or full access, or create an administrator account.
+- **Control access:** assign reusable topic-based subscriber policies, delegate commands, or redact selected payload fields.
 - **Forward selected messages:** optionally send status, packets, and neighbors to another MQTT broker.
 - **Share verified node adverts:** optionally upload eligible repeater, room, and sensor adverts to MeshCore.io.
 - **Check that it is running:** use the built-in `/status` endpoint and Docker healthcheck.
@@ -154,15 +154,7 @@ Common subtopics include `status`, `packets`, and `neighbors`.
 
 ### Subscriber access levels
 
-Assign each account one `policy` under `subscribers.users`. Existing configurations using `role: 1`, `2` or `3` continue to work, including quoted numeric roles. Omitting both settings selects policy 3. Specifying both is a startup error.
-
-| Built-in policy | Read access | Publish access |
-| --- | --- | --- |
-| `1` (ADMIN) | Public and private observer topics, heartbeat and explicitly subscribed `$SYS` topics | Serial commands |
-| `2` (FULL_ACCESS, used by Beacon) | Full public observer data, including extension topics, and heartbeat | None |
-| `3` (LIMITED, default) | Policy 2 topics with detailed status and signal fields removed | None |
-
-The broker supplies these three policies on every startup. The template shows their reserved definitions. To change access, create a named policy with all three settings. Names start with an ASCII letter and contain up to 64 letters, digits, underscores or hyphens. Names and ACL filters are case-sensitive. Empty grant lists deny the corresponding operation.
+Assign each account one policy. Built-in policies 1 (administrator), 2 (full public access) and 3 (limited public access, default) are always available. Existing numeric role configurations remain accepted. Named policies support standard MQTT wildcard topic grants, narrowly delegated serial commands, and recipient-specific JSON field removal.
 
 ```yaml
 subscribers:
@@ -179,23 +171,13 @@ subscribers:
       policy: local_dashboard
 ```
 
-For one observer, replace the key wildcard with its full 64-character uppercase public key. MQTT `+` matches one level, including an empty level. A final `#` matches zero or more levels. The trailing slash in `heartbeat/` matters. Clients with a read grant can subscribe to ordinary filters such as `#` or an inaccessible exact topic and receive a successful SUBACK. Each live delivery, retained replay and resumed PUBLISH still requires permission for the concrete topic. Shared subscriptions are disabled.
+A successful subscription acknowledgement does not grant access to all matching messages. Each concrete delivery must be permitted; protected roots require explicit grants except for the built-in administrator. Retained commands can replay after reconnect. Read the [complete policy reference](docs/policies.md) before granting private or publish access.
 
-A wildcard such as `meshcore/JKG/#` includes public extension topics. Reading `serial`, `internal` or `error` requires a matching grant naming that fourth level literally, except for built-in administrator access. For example, grant `meshcore/JKG/+/serial/responses` to read responses in JKG. Subscribe separately to `$SYS/#` for system messages. The deprecated `raw` namespace and the denied-Will sink are inaccessible to every account.
-
-A publish grant can delegate serial commands to allowed primary IATAs. Use `meshcore/JKG/+/serial/commands` for a regional operator. The canonical command subtopic is lowercase `serial/commands`: MQTT ACL filters are case-sensitive, so policy `1` authorizes exactly `meshcore/+/+/serial/commands` and denies mixed-case variants such as `SERIAL/COMMANDS` or `Serial/Commands` even though observer-side topic parsing still normalizes IATA and public-key casing. Commands and Wills share the 4,096-byte limit and policy checks. A retained command can execute again when an observer reconnects. Clear it by publishing an authorized empty retained message on that same topic.
-
-Redaction combines matching paths. Use a field name, a dotted path such as `stats.battery`, or an array selector such as `neighbors[*].snr`. A terminal `[*]` clears the array. Redaction compares field keys and the MeshCore subtopic using ASCII-insensitive matching. Missing fields are allowed. A matching rule drops malformed JSON, duplicate keys, non-object payloads and incompatible field shapes for that recipient. Authorized retained clears still pass. Use `redact: {}` for the original payload.
-
-Each policy supports 128 filters across the three settings and 256 selectors total. A selector supports 16 segments and 256 bytes. Traversal has a 65,536-unit budget per delivery, counting one unit per visited object plus one per key on each validation or removal pass. Exceeding it drops that copy. Topics and filters are limited to 32 levels (counting empty levels, so `heartbeat/` is 2) and sessions to 128 unique subscriptions; deeper inputs are rejected before routing and resubscribing a held filter updates it without consuming extra capacity. For a redacted topic the broker also removes MQTT 5 User Properties, Response Topic and Correlation Data. Other payload fields, raw packet bytes, extension payloads and other MQTT properties can still carry sensitive information. Target MQTT and MeshCore.io receive their independently authorized original input.
-
-An MQTT 3.1.1 or MQTT 5 persistent session can resume under the same exact authenticated username. Reusing the client ID with another username replaces the session, clears its subscriptions, offline queue and inflight packets, and reports Session Present false. This also applies to a different spelling of the same observer key. A client-ID collision can still disconnect the previous connection.
-
-MeshCore **observers** use a different sign-in method: a username in the form `v1_<64-character-public-key>` and a signed MeshCore token as the password. They must publish under their own public key and an allowed IATA area code. These credentials are supplied by the observer's configuration; they are **not** created as ordinary `subscribers.users` accounts.
+Observers authenticate separately using a v1_ public-key username and signed MeshCore token, not a subscriber account. See the [MQTT protocol reference](docs/protocol.md).
 
 ## Configuration you are most likely to change
 
-The complete configuration template is [config.yaml](config.yaml). These are the most relevant options:
+The complete configuration template is [config.yaml](config.yaml). See the [configuration reference](docs/configuration.md) for supported overrides, defaults and validation. These are the most relevant options:
 
 | Setting | Purpose |
 | --- | --- |
@@ -205,14 +187,14 @@ The complete configuration template is [config.yaml](config.yaml). These are the
 | `subscribers.users` | Accounts used by dashboards, tools, and other MQTT readers |
 | `subscribers.default_max_connections` | Default simultaneous-connection limit per subscriber |
 | `allowed_iata` | Geographic codes from which observers may publish |
-| `iata.allowlist_enabled` | Whether the IATA allowlist is enforced |
+| `iata.allowlist_enabled` | Must be true; disabling the IATA allowlist fails startup |
 | `mqtt.trusted_proxies` | Which reverse proxies may supply the original client IP |
 | `target_mqtt.url` | Optional forwarding destination |
 | `meshcore_io.enabled` | Opt in to MeshCore.io advert uploads |
 
 **IATA codes:** These are geographic ingress identifiers, not MQTT account names. The provided config includes Swedish regions and their primary/secondary codes. An observer must use an allowed **primary** code; for example, JKG identifies Jönköping and the southern Lake Vättern area. Update the allowlist for your own deployment.
 
-**Environment variables:** Settings can also be overridden using the `MESHCORE_` prefix. For example, `MESHCORE_MQTT_WS_PORT` overrides `mqtt.ws_port`. You can point to another configuration file using `MESHCORE_CONFIG`.
+**Environment variables:** Supported settings can be overridden using the `MESHCORE_` prefix; this is not a generic override of every YAML field. For example, `MESHCORE_MQTT_WS_PORT` overrides `mqtt.ws_port`. You can point to another configuration file using `MESHCORE_CONFIG`.
 
 ### Optional: forward data to another MQTT broker
 
@@ -273,6 +255,10 @@ docker compose down                # Stop and remove the container
 
 You can report a problem or request a feature using [GitHub Issues](https://github.com/Bjorkan/meshcore-mqtt-broker/issues). Please do not include passwords, tokens, private keys, or sensitive configuration in reports.
 
+## Documentation
+
+See the [documentation index](docs/README.md) for configuration, policies, MQTT protocol, production deployment, monitoring and errors, integrations, architecture, development and migration.
+
 ## For developers and advanced operators
 
 The broker is implemented in **Rust**, using an embedded MQTT engine. The repository pins **Rust 1.99**. To run and test from source:
@@ -282,7 +268,7 @@ cargo run --locked --release
 cargo test --all-targets --locked
 ```
 
-For architectural notes and detailed verification commands, see [RUST.md](RUST.md). For module-specific documentation, see [src/README.md](src/README.md). For optional external integration checks, see [tests/external/README.md](tests/external/README.md).
+For current architecture and verification commands, see [architecture](docs/architecture.md) and [development](docs/development.md). [RUST.md](RUST.md) retains historical migration notes. For module-specific documentation, see [src/README.md](src/README.md). For optional external integration checks, see [tests/external/README.md](tests/external/README.md).
 
 ## AI-generated code disclaimer
 

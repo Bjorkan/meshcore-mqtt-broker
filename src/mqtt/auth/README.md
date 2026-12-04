@@ -1,7 +1,6 @@
 # MQTT authentication
 
-This module identifies MQTT clients and maintains the process-local ownership
-needed when an observer reconnects or replaces an older session.
+This module identifies MQTT clients, verifies credentials and reserves subscriber connection slots. Observer ownership belongs to the broker's [ObserverRegistry](../broker/observer.rs), not authentication.
 
 ## Client types
 
@@ -24,10 +23,8 @@ has a process-local connection limit.
 | [`mod.rs`](mod.rs) | Exposes `AuthService` and maps usernames to publisher or subscriber principals. |
 | [`jwt.rs`](jwt.rs) | Parses and verifies observer tokens and claims. |
 | [`subscribers.rs`](subscribers.rs) | Verifies subscriber credentials and tracks connection limits. |
-| [`ownership.rs`](ownership.rs) | Records which live connection currently owns each observer public key. |
 
-The newest authenticated observer connection owns its public key. Cleanup from
-an older, stale connection cannot erase the replacement owner's registration.
+Credential verification alone never transfers ownership. The broker activates ownership at ClientEstablished after successful CONNACK transmission. See the [protocol reference](../../../docs/protocol.md) for token encoding and the [broker adapter](../broker/README.md) for lifecycle.
 
 See the parent [MQTT overview](../README.md) and
 [`AGENTS.md`](AGENTS.md) for security invariants.

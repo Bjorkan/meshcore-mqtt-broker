@@ -18,9 +18,9 @@ flowchart LR
 
 | Module | Responsibility |
 | --- | --- |
-| [`auth/`](auth/) | Observer JWTs, subscriber credentials and limits, and observer takeover ownership. |
+| [`auth/`](auth/) | Observer JWTs, subscriber credentials and connection limits. |
 | [`policy/`](policy/) | Pure topic parsing plus publish, subscribe, routing, and delivery decisions. |
-| [`broker/`](broker/) | RMQTT hooks, routing adapter, retained storage, heartbeat, and status freshness. |
+| [`broker/`](broker/) | RMQTT hooks, established observer ownership, routing, retained storage, heartbeat and status freshness. |
 | [`errors.rs`](errors.rs) | Stable `AUTH_*` and `PUBLISH_*` errors and bounded observer notification JSON. |
 
 ## External contract
@@ -28,10 +28,9 @@ flowchart LR
 - Observers authenticate as `v1_<64-hex-public-key>`.
 - Owned publishes use `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`.
 - MQTT `RETAIN` controls in-memory retained storage exactly as received.
-- ADMIN, FULL_ACCESS, and LIMITED subscribers receive different topic and
-  payload views.
+- Named policies define topic grants and recipient-specific field removal; ADMIN, FULL_ACCESS and LIMITED are reserved numeric compatibility policies.
 - Broker-owned `/error`, private serial/internal routes, and `$SYS` remain
   protected.
 
-See the [project README](../../README.md) for the complete wire behavior and
+See the [protocol reference](../../docs/protocol.md) and [subscriber policies](../../docs/policies.md) for supported wire behavior and
 [`AGENTS.md`](AGENTS.md) for cross-layer maintenance rules.

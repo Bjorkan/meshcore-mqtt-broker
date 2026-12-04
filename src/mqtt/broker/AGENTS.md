@@ -5,13 +5,13 @@ the pure auth and policy modules. Follow the parent MQTT instructions.
 
 - `hooks.rs` preserves hook ordering for authenticate, subscribe ACL,
   publish ACL, publish/Last Will processing, delivery filtering and session
-  cleanup. MQTT 3.1.1 auth denial remains CONNACK code 5.
+  cleanup. Observer ownership activates only at ClientEstablished after CONNACK transmission, using the single ObserverRegistry; credential verification never transfers ownership. Preserve exact-generation activation and release. MQTT 3.1.1 auth denial remains CONNACK code 5.
 - Every ordinary and Last Will publish must pass the same topic, ownership,
   payload, status-freshness and integration-forwarding decisions. Differences
   are limited to protocol-specific denial handling.
 - `retained.rs` is RAM-only: incoming RETAIN controls store/replace/clear,
   explicit MQTT 5 expiry is honored, and there is no implicit TTL or topic
-  cap. LIMITED projection happens at delivery, never by mutating stored data.
+  cap. Recipient projection happens at final delivery, never by mutating stored data. RetainAuthorize filters unauthorized replays before enqueueing.
 - The final BeforeDelivery hook authorizes the actual session and returns an explicit
   drop on policy or redaction failure. Preserve this gate through shutdown.
 - `router.rs` applies policy to RMQTT relations, including stale observers

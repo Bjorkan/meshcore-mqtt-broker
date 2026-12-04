@@ -1,6 +1,6 @@
 # Coding-agent instructions
 
-This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT, migrated from TypeScript/Bun/Aedes. External MQTT and MeshCore.io behavior matters more than preserving internal implementation. Read `README.md` for deployment and `RUST.md` for migration progress.
+This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT, migrated from TypeScript/Bun/Aedes. External MQTT and MeshCore.io behavior matters more than preserving internal implementation. Read `README.md` for quick start and `docs/README.md` for current authoritative references. `RUST.md` is historical migration evidence.
 
 ## Scope and delivery
 
@@ -20,7 +20,7 @@ This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT, migrat
 
 - Observer identity: `v1_<64-hex-public-key>` with MeshCore Ed25519 JWT-style authentication; owned publishes use `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`. Preserve IATA rules, `origin_id` checks, topic ACLs, reserved subtopics, and stale-session ownership. `test` ingress needs explicit opt-in.
 - `AUTH_*` and `PUBLISH_*` error codes must remain stable. MQTT 3.1.1 auth rejection uses CONNACK return code 5; publish errors may be delivered as JSON on the observer's own `/error` subscription. Never accept client publishes to broker-owned `/error`.
-- Keep ADMIN/FULL_ACCESS/LIMITED topic visibility and field projection on both live delivery and retained replay. Beacon uses **FULL_ACCESS (role 2)**. Protect `/internal`, `/serial`, `/error`, and `$SYS` routes.
+- Preserve named subscriber policy grants and field projection on live, retained, queued and resumed delivery. Numeric built-ins 1/2/3 and legacy role parsing remain compatible; Beacon uses **FULL_ACCESS (policy 2)**. Protect `/internal`, `/serial`, `/error`, and `$SYS` routes.
 - **Deliberate change from the legacy mandatory-neighbors-retain policy:** use the **incoming MQTT RETAIN bit** for all authorized publishes and accepted Last Wills. RETAIN=1 with data stores/replaces; RETAIN=0 leaves any prior retained value untouched; RETAIN=1 with an empty payload clears. The local retained store lives only in RAM, with **no 10,000-topic cap or automatic 48-hour TTL**. Honor an explicit MQTT 5 Message Expiry Interval. Restart starts with an empty retained store.
 - Target MQTT forwards its allowed telemetry topics with the **original retain flag**, no synthetic TTL or capacity clears. The remote Target broker may persist retained messages independently of local restarts. Retained admin `serial/commands` can replay after observer reconnect; treat authorization, safe handling and explicit clearing as security-sensitive.
 - Compare with legacy TypeScript behavior for all non-deliberate external changes; preserve working observer/subscriber firmware contracts and add differential fixtures for changed wire behavior.
@@ -76,8 +76,9 @@ For dependency/security policy changes, also run `cargo deny check advisories li
 - `tests/AGENTS.md` — MQTT wire and regression-test requirements.
 - `.github/AGENTS.md` — workflows, supply chain and smoke tests.
 - `README.md` — installation, configuration and operation.
-- `RUST.md` — migration checklist and verification status.
+- `docs/README.md` — current configuration, policy, protocol, operations, deployment, integration, architecture and development references.
+- `RUST.md` — historical migration checklist and verification evidence.
 - `SECURITY.md` — responsible reporting and deployment posture.
 - `THIRD_PARTY_NOTICES.md` — dependency notices.
 
-Never commit secrets, private signing keys, live JWTs, or production configuration. Update the relevant human-facing documentation whenever behavior or deployment changes.
+Never commit secrets, private signing keys, live JWTs, or production configuration. Update the authoritative human-facing reference and affected module README, config example and scoped AGENTS.md whenever a setting, wire contract, security boundary or module responsibility changes. Run `python3 .github/scripts/check-doc-links.py` for documentation changes. Do not duplicate entire contracts in module READMEs; link to the authoritative reference.

@@ -26,8 +26,7 @@ topic parsing
 | [`mod.rs`](mod.rs) | Public policy API and denial-context helpers. |
 
 Subscribe permission and final delivery visibility are separate decisions.
-This distinction protects private routes and ensures LIMITED projection is
-identical for live traffic and retained replay.
+This distinction protects private routes and ensures each compiled policy's projection applies to live traffic, retained replay, queued messages and retransmission. The broker adapter owns the mandatory final delivery gate; [config/policies.rs](../../config/policies.rs) compiles subscriber definitions.
 
-See the parent [MQTT overview](../README.md) and
+See the [policy reference](../../../docs/policies.md) and the parent [MQTT overview](../README.md) and
 [`AGENTS.md`](AGENTS.md) for policy invariants.

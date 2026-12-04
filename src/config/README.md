@@ -26,6 +26,9 @@ successor of the deprecated `serde_yaml`; deployments keep the same
 | [`environment.rs`](environment.rs) | Typed `MESHCORE_*` environment overrides. |
 | [`iata.rs`](iata.rs) | IATA normalization and friendly-name validation. |
 | [`validation.rs`](validation.rs) | Listener, URL, range, TLS, and integration validation. |
+| [`policies.rs`](policies.rs) | Compiles immutable topic grants and field selectors; projects recipient copies. |
+| [`redaction.rs`](redaction.rs) | Parses JSON while rejecting duplicate keys for fail-closed redaction. |
+| [`builtin-policies.yaml`](builtin-policies.yaml) | Reserved numeric compatibility policies. |
 | [`types.rs`](types.rs) | Runtime configuration types and secret-redacted `Debug` output. |
 
 ## Important behavior
@@ -36,5 +39,5 @@ successor of the deprecated `serde_yaml`; deployments keep the same
 - Subscriber passwords, Target MQTT credentials, and MeshCore.io signing keys
   are never included in debug output.
 
-See the [project README](../../README.md) for deployment options and
+See the [configuration reference](../../docs/configuration.md) and [policies](../../docs/policies.md) for supported settings and
 [`AGENTS.md`](AGENTS.md) for maintenance invariants.

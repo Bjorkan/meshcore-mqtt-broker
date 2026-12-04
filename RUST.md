@@ -1,13 +1,13 @@
-# Rust migration
+# Historical Rust migration checklist
 
-This branch replaces the Bun/Aedes implementation with one long-lived Rust
+The migration replaced the Bun/Aedes implementation with one long-lived Rust
 process embedding RMQTT. It remains a single, stateless broker: sessions,
 retained packets, observer ownership, connection limits and forwarding queues
 live only in process memory.
 
-## Current phase
+## Historical implementation checklist
 
-Status: **in progress**
+This file preserves the migration record and historical verification evidence. For current supported behavior and maintenance instructions, see [architecture](docs/architecture.md), [development](docs/development.md) and [migration](docs/migration.md). Checked items describe completed migration work, not a guarantee of current deployment status.
 
 - [x] Compile named subscriber policies, retain numeric role compatibility, and
       authorize each destination session before live, retained or resumed PUBLISH.
@@ -294,6 +294,4 @@ optional integrations. Target MQTT remains at-most-once with no retry queue;
 MeshCore.io retries only transient network, 408/429 and 5xx failures in bounded
 process memory. Both integrations and every counter reset on restart.
 
-The legacy JavaScript runtime is intentionally absent from this branch. Until
-all checklist items required by deployment are complete, the branch is a
-migration work branch and not a release candidate.
+The legacy JavaScript runtime is intentionally absent from the current project. Consult the current release workflow and deployment guide for release readiness, not this historical checklist.
