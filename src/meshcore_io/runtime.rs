@@ -136,7 +136,10 @@ impl MeshcoreIoRuntime {
         if state.ingress.len() + state.ingress_in_flight as usize >= MAX_INGRESS_ENTRIES {
             state.ingress_full += 1;
             if state.ingress_full.is_power_of_two() {
-                tracing::warn!(drops = state.ingress_full, "MeshCore.io ingress full; messages dropped");
+                tracing::warn!(
+                    drops = state.ingress_full,
+                    "MeshCore.io ingress full; messages dropped"
+                );
             }
             return;
         }
@@ -272,7 +275,10 @@ impl MeshcoreIoRuntime {
                     if entry.attempts >= MAX_INGRESS_ATTEMPTS {
                         state.ingress_retry_exhausted += 1;
                         if state.ingress_retry_exhausted.is_power_of_two() {
-                            tracing::warn!(drops = state.ingress_retry_exhausted, "MeshCore.io ingress retries exhausted");
+                            tracing::warn!(
+                                drops = state.ingress_retry_exhausted,
+                                "MeshCore.io ingress retries exhausted"
+                            );
                         }
                     } else {
                         entry.retry_at = tokio::time::Instant::now()
@@ -476,7 +482,9 @@ impl MeshcoreIoRuntime {
         }
         let result = self.inner.poster.post(&row.job).await;
         match result {
-            result @ (PosterResult::Accepted | PosterResult::PermanentlyRejected(_) | PosterResult::DryRun) => {
+            result @ (PosterResult::Accepted
+            | PosterResult::PermanentlyRejected(_)
+            | PosterResult::DryRun) => {
                 self.finish_completed(&row.job, result);
             }
             PosterResult::Retry(_error) if row.attempt_count < row.job.retries_allowed.max(1) => {
