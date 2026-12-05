@@ -67,7 +67,7 @@ Use docker compose ps, docker compose logs --tail=100, docker compose logs -f, a
 | Successful SUBACK, no messages | actual publications, canonical IATA/key, concrete grants, protected roots, redaction drop |
 | Unexpected missing fields | redact selectors and MQTT 5 property stripping |
 | Duplicate observer disconnect | client ID collision, same-key takeover, stale connection errors |
-| Status update rejected | observer device clock, latest accepted timestamp |
+| Status update rejected | observer ownership, IATA, JSON identity or size limits |
 | Target disconnected or drops rise | URL, credentials, DNS, CA/hostname, remote availability, FIFO pressure |
 | MeshCore.io jobs retry/drop | valid ADVERT, radio status, capacity, endpoint response and signing |
 | Retained data disappeared | authorized clear, expiry or restart; remote retention independent |
@@ -110,12 +110,12 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `PUBLISH_UNKNOWN_IATA` | verify allowed primary list |
 | `PUBLISH_KEY_MISMATCH` | topic key must match authenticated observer |
 | `PUBLISH_STALE_CONNECTION` | another established connection owns key; investigate duplicate sessions |
-| `PUBLISH_STALE_STATUS` | device timestamp older than accepted status; check clocks |
+| `PUBLISH_STALE_STATUS` | reserved legacy code; no longer emitted (device clocks are not interpreted) |
 | `PUBLISH_RESERVED_SUBTOPIC` | check protected root, command ACL or observer subscription |
 | `PUBLISH_SERIAL_RESPONSE_INVALID` | three nonempty base64url-shaped parts required |
 | `PUBLISH_PAYLOAD_TOO_LARGE` | reduce payload within configured/topic limits |
 | `PUBLISH_INVALID_JSON` | send valid JSON object |
-| `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except retained clear |
+| `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except exact packets topic and retained clear |
 | `PUBLISH_ORIGIN_MISMATCH` | origin_id must match authenticated key |
 | `PUBLISH_UNKNOWN_CLIENT` | authenticate first (ACL rejection reason for unknown identity) |
 | `PUBLISH_INTERNAL_ERROR` | reserved compatibility code; not currently emitted |

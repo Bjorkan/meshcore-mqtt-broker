@@ -16,9 +16,9 @@ This module contains synchronous decisions. It receives `Config`, `Principal`, a
 
 `parse_meshcore_topic` accepts the lowercase meshcore namespace, nonempty levels and a 64-hex key. It normalizes IATA and key while preserving subtopic spelling. The caller must enforce additional protocol/resource limits.
 
-`authorize_publish_with_retain` first enforces topic depth, then dispatches by Principal. `Subscriber` commands require an allowed primary IATA, serial/commands shape, 4096-byte limit and matching policy grant against the canonical topic. Observer traffic checks IATA, key binding, current ownership, reserved roots, serial response shape or JSON origin_id. An authorized empty retained clear bypasses JSON/response-body validation, not authorization.
+`authorize_publish_with_retain` first enforces topic depth, then dispatches by Principal. `Subscriber` commands require an allowed primary IATA, serial/commands shape, 4096-byte limit and matching policy grant against the canonical topic. Observer traffic checks IATA, key binding, current ownership, reserved roots, serial response shape or JSON origin_id. Exact packets may omit origin_id (authenticated topic identity is authoritative); if present it must match. Signed polling and other telemetry retain the origin requirement. An authorized empty retained clear bypasses JSON/response-body validation, not authorization.
 
-`AllowedPublish` returns a normalized topic and the original `RETAIN` bit; denial returns `ObserverError` with stable code, optional context and close flag. Status freshness and integrations are adapter concerns, not part of this pure result.
+`AllowedPublish` returns a normalized topic and the original `RETAIN` bit; denial returns `ObserverError` with stable code, optional context and close flag. Integrations are adapter concerns, not part of this pure result. Application freshness is a consumer concern.
 
 ## Subscription versus concrete delivery
 

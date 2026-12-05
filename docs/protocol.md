@@ -66,9 +66,9 @@ Concrete telemetry names are `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`. The name
 | Subtopic / topic | Publisher | Payload |
 | --- | --- | --- |
 | status | owning observer | JSON object with string `origin_id` matching key (ASCII case-insensitive) |
-| packets | owning observer | JSON object with origin_id; radio bytes may be embedded |
+| packets | owning observer | JSON object; `origin_id` optional, must match if present; original radio bytes in `raw` |
 | neighbors | owning observer | JSON object with origin_id; larger payload floor |
-| other public extension subtopics | owning observer | same JSON origin validation |
+| `polling`, `telemetry`, `battery`, `pollkey` and other public extension subtopics | owning observer | JSON object with matching `origin_id`; application-level signature and freshness checks belong to consumers |
 | `serial/commands` | authorized subscriber | arbitrary payload up to 4096 bytes; allowed primary IATA only |
 | `serial/responses` | owning observer | three nonempty dot-separated base64url-shaped segments, up to 4096 bytes; shape, not signature, validated |
 | error | broker | denial JSON |
@@ -77,7 +77,7 @@ Concrete telemetry names are `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`. The name
 | `heartbeat/` | broker | UTF-8 "Hjärtat slår", QoS 0, non-retained, immediately at start then every 30 seconds |
 | `$SYS and $SYS/...` | broker/system | only permitted subscribers; no client publication |
 
-The default JSON payload limit is 8192 bytes (mqtt.json_publish_max_bytes); neighbors messages allow at least 10240 bytes. The separate complete WebSocket message and MQTT packet limit defaults to 65536 bytes. An authorized empty retained payload clears stored data without needing origin_id. The status freshness guard rejects device timestamps older than latest accepted for that key; equal passes, missing/unparseable skips. The `timestamp` field accepts positive epoch milliseconds (JSON number) or RFC 3339 date/time strings with an explicit timezone (for example `2026-01-02T03:04:05Z`). Numeric strings, offset-less dates, date-only and RFC 2822 strings are no longer interpreted; they skip freshness checks rather than rejecting the publication. The 48-hour receipt-age history is swept on subsequent valid status processing, not a retained-message expiry.
+The default JSON payload limit is 8192 bytes (mqtt.json_publish_max_bytes); neighbors messages allow at least 10240 bytes. The separate complete WebSocket message and MQTT packet limit defaults to 65536 bytes. An authorized empty retained payload clears stored data without needing origin_id. Device timestamps are opaque application data. The broker does not order status by a device clock or retain timestamp history. An authorized offline Last Will generated at connection time must still be delivered after newer online updates.
 
 Observers may subscribe to own error and serial/commands routes; serial requires permitted IATA and ownership. Delivery is restricted to exact authorized error and commands subtopics even where broader observer subscription filters were admitted. A stale observer can receive its own error notification, but not serial commands. See [subscriber policies](policies.md) for other clients.
 
@@ -91,7 +91,7 @@ A retained message is the last stored value for a topic. It can be delivered to 
 | RETAIN=0 | Leave any existing value unchanged |
 | RETAIN=1, empty payload | Clear |
 
-The broker honors an explicit MQTT 5 Message Expiry Interval. Otherwise there is no automatic 48-hour expiry or fixed topic-count cap. All retained data is lost on restart. Last Wills (messages sent on unexpected disconnection) obey the same authorization, freshness and integration rules; denied Wills are neither delivered nor retained. Retained commands may execute again after reconnect.
+The broker honors an explicit MQTT 5 Message Expiry Interval. Otherwise there is no automatic 48-hour expiry or fixed topic-count cap. All retained data is lost on restart. Last Wills (messages sent on unexpected disconnection) obey the same authorization, payload and integration rules; denied Wills are neither delivered nor retained. Retained commands may execute again after reconnect.
 
 The broker checks every outgoing publication against the actual recipient's permissions, including live traffic, retained replay, queued messages and retransmission. Earlier routing checks reduce unnecessary work but do not replace that final authorization. Shared subscriptions are disabled. Subscriber SUBACK does not guarantee visibility. Limits: 32 topic levels including empty, 128 unique subscriptions per session.
 
@@ -104,3 +104,13 @@ The broker validates the envelope, origin and selected constraints, not a comple
 For implementation details, see the [MQTT source guide](../src/mqtt/README.md).
 
 Sources: [JWT parser](../src/mqtt/auth/jwt.rs), [auth](../src/mqtt/auth/mod.rs), [publish](../src/mqtt/policy/publish.rs), [subscribe](../src/mqtt/policy/subscribe.rs), [delivery](../src/mqtt/policy/delivery.rs), [errors](../src/mqtt/errors.rs), [heartbeat](../src/mqtt/broker/heartbeat.rs).
+
+## Client implementation references
+
+These pinned sources describe the observed wire contract, not a claim that every deployed firmware has been tested:
+
+- [Observer firmware payload builder](https://github.com/agessaman/MeshCore/blob/896655d48d0ff927783f1f5dd0c0a5c9bbeeb8ec/src/helpers/MQTTPayloadBuilder.cpp), [radio/status construction](https://github.com/agessaman/MeshCore/blob/896655d48d0ff927783f1f5dd0c0a5c9bbeeb8ec/src/helpers/bridges/MQTTBridge.cpp#L3542-L3556).
+- [Packet Capture offline Will and online status](https://github.com/agessaman/meshcore-packet-capture/blob/122d959f047cb1750218abfadbab7e05bc6c9ba2/src/meshcore_packet_capture/packet_capture.py#L2708-L2720).
+- [OffbandMesh packet envelope omits origin_id](https://github.com/OffbandMesh/meshcore-firmware/blob/92bc0c8c34837c7d44cc2b32f94dbdc5e2ed9f21/src/helpers/wifi_observer/MqttPayload.cpp#L249-L267).
+- [Beacon dispatcher](https://github.com/MeshCore-Beacon/beacon-server/blob/90c9ac5473f7b694ed9c763aa752354e9e6ca3a3/internal/ingest/ingest.go#L420-L473), [status](https://github.com/MeshCore-Beacon/beacon-server/blob/90c9ac5473f7b694ed9c763aa752354e9e6ca3a3/internal/ingest/status.go#L152-L235), [packet parser](https://github.com/MeshCore-Beacon/beacon-server/blob/90c9ac5473f7b694ed9c763aa752354e9e6ca3a3/internal/ingest/packet.go#L285-L320).
+- [Observer polling protocol](https://github.com/agessaman/MeshCore/blob/4da3e0a85f281ae6a422897e009ff21a78f74b29/POLLING_PROTOCOL.md), [remote serial bridge](https://github.com/Cisien/meshcoretomqtt/blob/9b4e022e298020ef3359b36d8c364931de058af5/bridge/remote_serial.py).

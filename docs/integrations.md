@@ -21,7 +21,7 @@ An empty URL disables forwarding. Use mqtts:// (default port 8883) for TLS or mq
 
 Use TLS for remote destinations. Certificate and hostname verification cannot be disabled. Omit the deprecated reject_unauthorized setting; false still prevents startup. For a private certificate authority (CA), mount the appropriate CA bundle and set SSL_CERT_FILE.
 
-The bridge forwards only accepted observer-owned status, packets and neighbors messages on their exact topics, preserving the original RETAIN flag. It sends QoS 0 messages in queue order; a successful write is not a remote acknowledgement. A timed-out write cannot be mistaken for a later successful write: later submissions may be dropped until the original callback or disconnect. A reconnect uses a fresh connection without replaying old requests. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
+The bridge forwards accepted observer-owned public telemetry, including status, packets, neighbors, polling, telemetry, battery, pollkey and future public extensions, preserving original bytes and RETAIN. It never forwards serial, internal, error or raw roots, including their descendants and case variants. This expands the previous three-topic forwarding scope; review downstream access before enabling it. It sends QoS 0 messages in queue order; a successful write is not a remote acknowledgement. A timed-out write cannot be mistaken for a later successful write: later submissions may be dropped until the original callback or disconnect. A reconnect uses a fresh connection without replaying old requests. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
 
 After restarting with the integration enabled, check target.connected and the droppedMessages/successfulMessages counters in [status](operations.md#health-and-status).
 
@@ -38,7 +38,7 @@ meshcore_io:
   max_queued_uploads: 250
 ```
 
-The integration extracts ADVERT candidates from accepted JSON packet messages with matching observer identity, verifies their signatures, combines them with radio information from status messages and signs an HTTP upload request. Test ingress is not forwarded.
+The integration extracts ADVERT candidates from accepted JSON packet messages using authenticated topic identity and the `raw` field, verifies their signatures, combines them with the four-value `radio` CSV from status messages (frequency, bandwidth, spreading factor, coding rate) and signs an HTTP upload request. Test ingress is not forwarded to MeshCore.io. Decoded `packet`, `payload` and `data` aliases, prefixed hex, labeled radio strings and separate radio fields are not supported by this integration; ordinary MQTT transport still forwards authorized JSON unchanged.
 
 An empty signing key generates a new identity on startup. If you need a stable upload identity, configure a protected key: a 32-byte Ed25519 seed or valid 64-byte expanded MeshCore key, encoded as hexadecimal. The default API URL points to the public map uploader; use HTTPS for live uploads.
 
