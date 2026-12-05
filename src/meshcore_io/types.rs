@@ -40,6 +40,7 @@ pub struct UploadJob {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PosterResult {
     Accepted,
+    DryRun,
     PermanentlyRejected(String),
     Retry(String),
 }

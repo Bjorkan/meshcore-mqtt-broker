@@ -49,7 +49,12 @@ Example response (illustrative, integrations disabled):
 | ingressPending | queued and active ingress work (maximum 1024) |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |
 | dedupEntries, observerEntries, nodeEntries | transient cache sizes, not global mesh totals |
-| completedUploads | finished jobs, including terminal HTTP rejections; dry-run is not a real upload |
+| completedUploads | finished jobs, including terminal HTTP rejections and dry-run |
+| acceptedUploads, rejectedUploads, dryRunUploads | separate completion outcomes |
+| httpRetries | scheduled HTTP retries |
+| ingressOversized, ingressFull, ingressExpired | ingress capacity/expiry losses |
+| ingressFailed, ingressRetryExhausted | terminal ingress failures and exhausted retries |
+| ingressInvalidRadio, ingressUnusableRaw | unusable status radio samples and explicitly supplied unusable packet fields |
 | droppedUploads | dropped upload work |
 | capacityRejectedUploads | work rejected at capacity |
 

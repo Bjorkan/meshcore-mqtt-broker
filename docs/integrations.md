@@ -47,3 +47,5 @@ The integration accepts only exact non-test status and packets topics. It buffer
 Inspect /status and sanitized logs before disabling dry_run. Verify intended public data exposure. See [configuration](configuration.md), [operations](operations.md), [Target MQTT implementation](../src/target_mqtt/README.md), [MeshCore.io implementation](../src/meshcore_io/README.md) and [external tests](../tests/external/README.md).
 
 Remote plaintext destinations require explicit `allow_insecure_transport: true` in the relevant integration section. Literal loopback IPs and localhost remain available for local tests. Use TLS for production. The bridge stops admitting new messages during shutdown and attempts to drain its existing queue for up to five seconds; remaining messages are counted as dropped before stopping the sink.
+
+MeshCore.io exposes separate completion and ingress-reason counters in `/status`; normal packet traffic without ADVERT work is not an upload failure. `NODES_INSERTED` indicates remote acceptance only on successful HTTP status. Signed uploads do not follow redirects.

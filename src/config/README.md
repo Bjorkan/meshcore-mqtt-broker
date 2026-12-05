@@ -35,3 +35,5 @@ The loader resolves the mandatory allowlist, listener settings and supported ove
 Resource bounds are checked before compiling filters and during traversal; see the [policy limits](../../docs/policies.md#limits). The projection never mutates retained storage.
 
 Tests are in mod.rs, policies.rs and the broker wire suite. Follow [AGENTS.md](AGENTS.md) for schema and secret-handling invariants.
+
+Integration validation requires TLS for non-loopback destinations unless the operator explicitly opts into plaintext. Target MQTT exports the original three telemetry topics by default; `forward_public_extensions` is an explicit opt-in.

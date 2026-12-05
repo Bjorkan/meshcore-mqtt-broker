@@ -18,6 +18,8 @@ pub struct HttpMeshcorePoster {
 impl HttpMeshcorePoster {
     pub fn new(config: MeshcoreIoConfig) -> Result<Self, MeshcoreIoError> {
         let client = reqwest::Client::builder()
+            // Do not redirect signed observer data to an unexpected destination.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
             .map_err(MeshcoreIoError::HttpClient)?;
@@ -42,7 +44,7 @@ impl MeshcorePoster for HttpMeshcorePoster {
             Err(error) => return PosterResult::PermanentlyRejected(error.to_string()),
         };
         if self.config.dry_run {
-            return PosterResult::PermanentlyRejected("dry-run".into());
+            return PosterResult::DryRun;
         }
         let response = match self
             .client
@@ -81,7 +83,7 @@ fn classify_response(status: reqwest::StatusCode, text: &str) -> PosterResult {
     let code = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|value| value.get("code")?.as_str().map(str::to_owned));
-    if code.as_deref() == Some("NODES_INSERTED") {
+    if status.is_success() && code.as_deref() == Some("NODES_INSERTED") {
         return PosterResult::Accepted;
     }
     let terminal_code = code

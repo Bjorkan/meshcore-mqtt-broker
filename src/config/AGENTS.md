@@ -23,3 +23,5 @@ overrides and builds the validated runtime configuration. Follow
 - Update config unit tests and `tests/fixtures/` together for schema changes.
   Test YAML, environment precedence, invalid input, policy compile/projection bounds, built-in equivalence, legacy alias conflicts and secret redaction. Do
   not write back to the mounted configuration or add dynamic reload state.
+
+Remote plaintext integration URLs require an explicit `allow_insecure_transport` override; localhost and literal loopback are allowed for tests. Target MQTT public-extension export is opt-in.

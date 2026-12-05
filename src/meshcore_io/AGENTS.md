@@ -20,3 +20,5 @@ shutdown. Follow `src/AGENTS.md` as well. The broker supplies accepted original 
 - Changes require focused parser/signing/queue tests plus the full
   `meshcore_io` unit suite. Do not add persistence, unbounded queues, detached
   tasks, speculative traits or extra worker processes.
+
+Keep `completedUploads` compatible and expose accepted/rejected/dry-run separately. Count ingress loss and unusable formats by reason; aggregate recurring warnings. Do not follow HTTP redirects or accept positive API codes on unsuccessful HTTP statuses.

@@ -54,6 +54,17 @@ struct RuntimeState {
     node_state: IndexMap<String, NodeState>,
     ingress_in_flight: bool,
     completed_uploads: u64,
+    accepted_uploads: u64,
+    rejected_uploads: u64,
+    dry_run_uploads: u64,
+    http_retries: u64,
+    ingress_oversized: u64,
+    ingress_full: u64,
+    ingress_failed: u64,
+    ingress_retry_exhausted: u64,
+    ingress_expired: u64,
+    ingress_invalid_radio: u64,
+    ingress_unusable_raw: u64,
     dropped_uploads: u64,
     capacity_rejected_uploads: u64,
 }
@@ -104,10 +115,11 @@ impl MeshcoreIoRuntime {
 
     /// Accept only publications already authorized by the broker hooks.
     pub(crate) fn offer_publish(&self, topic: &str, payload: &[u8]) {
-        if self.inner.stopped.load(Ordering::Acquire)
-            || payload.len() > MAX_MQTT_PAYLOAD_BYTES
-            || !relevant_topic(topic)
-        {
+        if self.inner.stopped.load(Ordering::Acquire) || !relevant_topic(topic) {
+            return;
+        }
+        if payload.len() > MAX_MQTT_PAYLOAD_BYTES {
+            self.inner.state.lock().unwrap().ingress_oversized += 1;
             return;
         }
         let now = now_ms();
@@ -122,7 +134,10 @@ impl MeshcoreIoRuntime {
             return;
         }
         if state.ingress.len() + state.ingress_in_flight as usize >= MAX_INGRESS_ENTRIES {
-            tracing::warn!(topic, "MeshCore.io ingress full; message dropped");
+            state.ingress_full += 1;
+            if state.ingress_full.is_power_of_two() {
+                tracing::warn!(drops = state.ingress_full, "MeshCore.io ingress full; messages dropped");
+            }
             return;
         }
         if let Some(expires) = state.dedup.get(&digest).copied() {
@@ -190,6 +205,17 @@ impl MeshcoreIoRuntime {
                 .filter(|row| node_state_live(row, now))
                 .count(),
             completed_uploads: state.completed_uploads,
+            accepted_uploads: state.accepted_uploads,
+            rejected_uploads: state.rejected_uploads,
+            dry_run_uploads: state.dry_run_uploads,
+            http_retries: state.http_retries,
+            ingress_oversized: state.ingress_oversized,
+            ingress_full: state.ingress_full,
+            ingress_failed: state.ingress_failed,
+            ingress_retry_exhausted: state.ingress_retry_exhausted,
+            ingress_expired: state.ingress_expired,
+            ingress_invalid_radio: state.ingress_invalid_radio,
+            ingress_unusable_raw: state.ingress_unusable_raw,
             dropped_uploads: state.dropped_uploads,
             capacity_rejected_uploads: state.capacity_rejected_uploads,
         }
@@ -244,7 +270,10 @@ impl MeshcoreIoRuntime {
                 Err(reason) if reason.retryable() => {
                     entry.attempts += 1;
                     if entry.attempts >= MAX_INGRESS_ATTEMPTS {
-                        tracing::warn!(topic = %entry.topic, "MeshCore.io ingress retries exhausted");
+                        state.ingress_retry_exhausted += 1;
+                        if state.ingress_retry_exhausted.is_power_of_two() {
+                            tracing::warn!(drops = state.ingress_retry_exhausted, "MeshCore.io ingress retries exhausted");
+                        }
                     } else {
                         entry.retry_at = tokio::time::Instant::now()
                             + Duration::from_millis(INGRESS_RETRY_DELAY_MS);
@@ -252,7 +281,10 @@ impl MeshcoreIoRuntime {
                     }
                 }
                 Err(reason) => {
-                    tracing::warn!(topic = %entry.topic, reason = %format_error(&reason.to_string()), "MeshCore.io ingress dropped permanently");
+                    state.ingress_failed += 1;
+                    if state.ingress_failed.is_power_of_two() {
+                        tracing::warn!(drops = state.ingress_failed, reason = %format_error(&reason.to_string()), "MeshCore.io ingress dropped permanently");
+                    }
                 }
             }
         }
@@ -283,6 +315,18 @@ impl MeshcoreIoRuntime {
         // Keepalives, retained clears and envelopes without usable raw
         // data are not ADVERT work; do not retry or warn for them.
         let Some(raw_packet) = packet_candidate(payload) else {
+            // Keepalives without raw are expected. Count explicitly supplied
+            // unusable raw values so format regressions are observable.
+            if serde_json::from_slice::<Value>(payload)
+                .ok()
+                .is_some_and(|value| {
+                    ["raw", "packet", "payload", "data"]
+                        .iter()
+                        .any(|key| value.get(*key).is_some())
+                })
+            {
+                self.inner.state.lock().unwrap().ingress_unusable_raw += 1;
+            }
             return Ok(());
         };
         if !is_advert_packet(&raw_packet) {
@@ -329,6 +373,7 @@ impl MeshcoreIoRuntime {
         };
         let params = parse_radio_params(object);
         if !params.valid() {
+            self.inner.state.lock().unwrap().ingress_invalid_radio += 1;
             return;
         }
         let mut state = self.inner.state.lock().unwrap();
@@ -431,8 +476,9 @@ impl MeshcoreIoRuntime {
         }
         let result = self.inner.poster.post(&row.job).await;
         match result {
-            PosterResult::Accepted => self.finish_completed(&row.job, true),
-            PosterResult::PermanentlyRejected(_reason) => self.finish_completed(&row.job, false),
+            result @ (PosterResult::Accepted | PosterResult::PermanentlyRejected(_) | PosterResult::DryRun) => {
+                self.finish_completed(&row.job, result);
+            }
             PosterResult::Retry(_error) if row.attempt_count < row.job.retries_allowed.max(1) => {
                 self.schedule_retry(&row.job.node_public_key)
             }
@@ -462,16 +508,23 @@ impl MeshcoreIoRuntime {
         };
         row.status = JobStatus::Retry;
         row.next_attempt_at = now + backoff + jitter;
+        state.http_retries += 1;
     }
 
-    fn finish_completed(&self, job: &UploadJob, accepted: bool) {
+    fn finish_completed(&self, job: &UploadJob, result: PosterResult) {
         let now = now_ms();
         let mut state = self.inner.state.lock().unwrap();
         state
             .jobs
             .retain(|row| row.job.node_public_key != job.node_public_key);
         state.completed_uploads += 1;
-        if accepted {
+        match &result {
+            PosterResult::Accepted => state.accepted_uploads += 1,
+            PosterResult::PermanentlyRejected(_) => state.rejected_uploads += 1,
+            PosterResult::DryRun => state.dry_run_uploads += 1,
+            PosterResult::Retry(_) => unreachable!("retry is not a completion"),
+        }
+        if result == PosterResult::Accepted {
             state.node_state.shift_remove(&job.node_public_key);
             state.node_state.insert(
                 job.node_public_key.clone(),
@@ -490,7 +543,9 @@ impl MeshcoreIoRuntime {
         let mut state = self.inner.state.lock().unwrap();
         state.jobs.retain(|row| row.job.node_public_key != key);
         state.dropped_uploads += 1;
-        tracing::warn!(reason = %format_error(reason), "MeshCore.io upload dropped");
+        if state.dropped_uploads.is_power_of_two() {
+            tracing::warn!(drops = state.dropped_uploads, reason = %format_error(reason), "MeshCore.io uploads dropped");
+        }
     }
 }
 
@@ -501,7 +556,9 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 fn sweep_state(state: &mut RuntimeState, now: u64) {
+    let before = state.ingress.len();
     state.ingress.retain(|row| row.expires_at > now);
+    state.ingress_expired += (before - state.ingress.len()) as u64;
     state.dedup.retain(|_, expires| *expires > now);
     state.observer_radio.retain(|_, row| row.expires_at > now);
     state.node_state.retain(|_, row| node_state_live(row, now));
@@ -576,6 +633,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ingress_oversize_is_counted_without_admission() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let topic = format!("meshcore/STO/{}/packets", "a".repeat(64));
+        runtime.offer_publish(&topic, &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1]);
+        assert_eq!(runtime.stats().ingress_oversized, 1);
+        assert_eq!(runtime.stats().ingress_pending, 0);
+    }
+
     #[tokio::test]
     async fn retry_completion_drop_and_queue_counters_match_contract() {
         let poster = Arc::new(SequencePoster {
@@ -595,6 +668,8 @@ mod tests {
         assert_eq!(retry.attempt_count, 2);
         runtime.process_job(retry).await;
         assert_eq!(runtime.stats().completed_uploads, 1);
+        assert_eq!(runtime.stats().accepted_uploads, 1);
+        assert_eq!(runtime.stats().http_retries, 1);
         assert_eq!(runtime.stats().dropped_uploads, 0);
         assert_eq!(poster.calls.load(Ordering::Acquire), 2);
         assert_eq!(runtime.admit_job(job('1')), JobAdmission::Duplicate);
