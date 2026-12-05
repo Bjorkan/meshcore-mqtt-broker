@@ -712,15 +712,15 @@ mod tests {
         let old_scope = radio_scope(&status_topic, "old");
         let new_scope = radio_scope(&status_topic, "new");
         let mut snapshot = None;
-        runtime.remember_status(
-            old_scope,
-            br#"{"radio":"869.525,125,11,5"}"#,
-            now_ms(),
-        );
+        runtime.remember_status(old_scope, br#"{"radio":"869.525,125,11,5"}"#, now_ms());
         for scope in [new_scope, radio_scope(&other_iata, "old")] {
             assert!(matches!(
                 runtime.process_ingress_with_scope(
-                    &packet_topic, payload.as_bytes(), now_ms(), scope, &mut snapshot
+                    &packet_topic,
+                    payload.as_bytes(),
+                    now_ms(),
+                    scope,
+                    &mut snapshot
                 ),
                 Err(IngressError::InvalidRadioParameters)
             ));
@@ -728,21 +728,30 @@ mod tests {
         assert_eq!(runtime.admit_job(job('1')), JobAdmission::Enqueued);
         assert!(matches!(
             runtime.process_ingress_with_scope(
-                &packet_topic, payload.as_bytes(), now_ms(), old_scope, &mut snapshot
+                &packet_topic,
+                payload.as_bytes(),
+                now_ms(),
+                old_scope,
+                &mut snapshot
             ),
             Err(IngressError::UploadQueueAtCapacity)
         ));
         assert_eq!(snapshot.unwrap().freq, Some(869.525));
-        runtime.remember_status(
-            old_scope,
-            br#"{"radio":"868.125,125,11,5"}"#,
-            now_ms(),
-        );
+        runtime.remember_status(old_scope, br#"{"radio":"868.125,125,11,5"}"#, now_ms());
         runtime.inner.state.lock().unwrap().jobs.clear();
-        runtime.process_ingress_with_scope(
-            &packet_topic, payload.as_bytes(), now_ms(), old_scope, &mut snapshot
-        ).unwrap();
-        assert_eq!(runtime.claim_job().unwrap().job.radio_params.freq, Some(869.525));
+        runtime
+            .process_ingress_with_scope(
+                &packet_topic,
+                payload.as_bytes(),
+                now_ms(),
+                old_scope,
+                &mut snapshot,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.claim_job().unwrap().job.radio_params.freq,
+            Some(869.525)
+        );
     }
 
     #[test]
@@ -756,7 +765,11 @@ mod tests {
             false,
         );
         let topic = format!("meshcore/STO/{}/packets", "a".repeat(64));
-        runtime.offer_publish("test-generation", &topic, &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1]);
+        runtime.offer_publish(
+            "test-generation",
+            &topic,
+            &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1],
+        );
         assert_eq!(runtime.stats().ingress_oversized, 1);
         assert_eq!(runtime.stats().ingress_pending, 0);
     }
@@ -919,7 +932,8 @@ mod tests {
                 scope.spawn(move || {
                     let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
                     for index in 0..128 {
-                        runtime.offer_publish("test-generation", 
+                        runtime.offer_publish(
+                            "test-generation",
                             &topic,
                             format!("worker-{worker}-message-{index}").as_bytes(),
                         );
