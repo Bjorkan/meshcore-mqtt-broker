@@ -18,8 +18,6 @@ pub(super) struct IngressEntry {
 pub(super) enum IngressError {
     #[error("unknown ingress topic")]
     UnknownTopic,
-    #[error("unparseable packet ingress")]
-    UnparseablePacket,
     #[error(transparent)]
     InvalidAdvert(#[from] AdvertError),
     #[error("invalid radio parameters")]
@@ -44,11 +42,6 @@ pub(super) struct ObserverState {
     pub(super) expires_at: u64,
 }
 
-pub(super) struct PacketCandidate {
-    pub(super) raw_packet: Vec<u8>,
-    pub(super) observer_id: String,
-}
-
 pub(super) fn relevant_topic(topic: &str) -> bool {
     let mut parts = topic.split('/');
     parts.next() == Some("meshcore")
@@ -62,45 +55,14 @@ fn is_public_key(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// The authorized topic supplies the observer identity; packet origin_id is optional.
-pub(super) fn observer_identity(
-    topic: &str,
-    object: &serde_json::Map<String, Value>,
-) -> Option<String> {
-    let topic_key = topic.split('/').nth(2)?;
-    if !is_public_key(topic_key) {
-        return None;
-    }
-    match object.get("origin_id") {
-        Some(origin)
-            if !origin
-                .as_str()
-                .is_some_and(|id| id.eq_ignore_ascii_case(topic_key)) =>
-        {
-            return None;
-        }
-        None if !topic.ends_with("/packets") => return None,
-        _ => {}
-    }
-    Some(topic_key.to_ascii_lowercase())
-}
-
-pub(super) fn packet_candidate(topic: &str, payload: &[u8]) -> Option<PacketCandidate> {
-    if payload.len() > MAX_MQTT_PAYLOAD_BYTES {
-        return None;
-    }
+/// Parse only the original radio bytes. Identity was checked by broker ACL.
+pub(super) fn packet_candidate(payload: &[u8]) -> Option<Vec<u8>> {
     let value = serde_json::from_slice::<Value>(payload).ok()?;
-    let object = value.as_object()?;
-    let observer_id = observer_identity(topic, object)?;
-    let raw = object.get("raw")?.as_str()?;
-    let normalized = raw.replace(' ', "");
-    if normalized.is_empty() || normalized.len() > MAX_PACKET_HEX_CHARS {
+    let raw = value.get("raw")?.as_str()?.replace(' ', "");
+    if raw.is_empty() || raw.len() > MAX_PACKET_HEX_CHARS {
         return None;
     }
-    Some(PacketCandidate {
-        raw_packet: hex::decode(normalized).ok()?,
-        observer_id,
-    })
+    hex::decode(raw).ok()
 }
 
 #[cfg(test)]
@@ -118,23 +80,19 @@ mod tests {
     }
 
     #[test]
-    fn actual_packet_envelopes_use_raw_and_topic_identity() {
+    fn actual_packet_envelopes_use_raw() {
         let key = "a".repeat(64);
-        let topic = format!("meshcore/STO/{}/packets", key.to_ascii_uppercase());
         for raw in ["AB00", "ab00", "AB 00"] {
             for payload in [
                 serde_json::json!({"origin_id": key, "raw": raw}),
                 serde_json::json!({"origin":"observer","type":"PACKET","direction":"rx","raw":raw,"SNR":"9.0","RSSI":"-90"}),
             ] {
-                let candidate = packet_candidate(&topic, payload.to_string().as_bytes()).unwrap();
-                assert_eq!(candidate.raw_packet, [0xab, 0]);
-                assert_eq!(candidate.observer_id, key);
+                assert_eq!(packet_candidate(payload.to_string().as_bytes()).unwrap(), [0xab, 0]);
             }
         }
         for payload in [
             b"0200".as_slice(),
             br#""0200""#,
-            br#"{"origin_id":null,"raw":"0200"}"#,
             br#"{"raw":"0X0200"}"#,
             br#"{"raw":"xyz"}"#,
             br#"{"raw":""}"#,
@@ -143,9 +101,8 @@ mod tests {
             br#"{"data":"0200"}"#,
             b"",
         ] {
-            assert!(packet_candidate(&topic, payload).is_none());
+            assert!(packet_candidate(payload).is_none());
         }
-        let wrong = serde_json::json!({"origin_id": "b".repeat(64), "raw": "0200"});
-        assert!(packet_candidate(&topic, wrong.to_string().as_bytes()).is_none());
+        assert!(packet_candidate(br#"{"len":"0"}"#).is_none());
     }
 }

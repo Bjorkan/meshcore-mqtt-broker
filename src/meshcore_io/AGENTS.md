@@ -9,7 +9,7 @@ shutdown. Follow `src/AGENTS.md` as well. The broker supplies accepted original 
 - Observer `status` supplies radio parameters used by later `packets` ADVERT
   ingress. Missing/late radio state is retryable; malformed bytes and invalid
   signatures are terminal.
-- Use accepted JSON objects and authenticated topic identity; exact packets may omit `origin_id`, but a supplied value must match. Extract only `raw` hex (upper/lowercase, ASCII spaces) and `radio` four-number CSV with older CSV unit normalization. Do not revive decoded aliases, hex prefixes, standalone text, labeled radio strings or direct radio fields. Keep `UploadJob` limited to queue/signing inputs; decoded advert names/coordinates are not separately uploaded. Preserve signature, supported advert type and coordinate-length checks.
+- Only the crate-internal broker adapter may offer ingress. Use the already-authorized topic identity; the ACL (not this integration) verifies any supplied packet origin_id and requires it on status. Do not repeat payload identity validation here. Ignore packet keepalives and retained clears. Extract only `raw` hex (upper/lowercase, ASCII spaces) and `radio` four-number CSV with older CSV unit normalization. Do not revive decoded aliases, hex prefixes, standalone text, labeled radio strings or direct radio fields. Keep `UploadJob` limited to queue/signing inputs; decoded advert names/coordinates are not separately uploaded. Preserve signature, supported advert type and coordinate-length checks.
 - `ingress.rs`, `advert.rs` and `radio.rs` must be reviewed together when a
   firmware format changes. Keep legacy comma-separated and labelled radio
   forms covered by tests.

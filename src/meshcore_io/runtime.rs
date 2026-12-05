@@ -1,7 +1,7 @@
 use super::advert::{is_advert_packet, parse_verified_advert};
 use super::ingress::{
-    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, ObserverState, observer_identity,
-    packet_candidate, relevant_topic,
+    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, ObserverState, packet_candidate,
+    relevant_topic,
 };
 use super::poster::{HttpMeshcorePoster, format_error};
 use super::queue::{JobAdmission, JobRow, JobStatus, NodeState, QueueStats, node_state_live};
@@ -102,7 +102,8 @@ impl MeshcoreIoRuntime {
         runtime
     }
 
-    pub fn offer_publish(&self, topic: &str, payload: &[u8]) {
+    /// Accept only publications already authorized by the broker hooks.
+    pub(crate) fn offer_publish(&self, topic: &str, payload: &[u8]) {
         if self.inner.stopped.load(Ordering::Acquire)
             || payload.len() > MAX_MQTT_PAYLOAD_BYTES
             || !relevant_topic(topic)
@@ -263,26 +264,38 @@ impl MeshcoreIoRuntime {
         payload: &[u8],
         received_at: u64,
     ) -> Result<(), IngressError> {
-        let subtopic = topic.split('/').nth(3).unwrap_or_default();
+        // offer_publish admitted an exact status/packets topic after broker
+        // authentication and ACL. Do not derive identity from the JSON again.
+        let mut parts = topic.splitn(4, '/');
+        let (Some("meshcore"), Some(_), Some(observer), Some(subtopic)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(IngressError::UnknownTopic);
+        };
+        let observer_id = observer.to_ascii_lowercase();
         if subtopic == "status" {
-            self.remember_status(topic, payload, received_at);
+            self.remember_status(&observer_id, payload, received_at);
             return Ok(());
         }
         if subtopic != "packets" {
             return Err(IngressError::UnknownTopic);
         }
-        let candidate = packet_candidate(topic, payload).ok_or(IngressError::UnparseablePacket)?;
-        if !is_advert_packet(&candidate.raw_packet) {
+        // Keepalives, retained clears and envelopes without usable raw
+        // data are not ADVERT work; do not retry or warn for them.
+        let Some(raw_packet) = packet_candidate(payload) else {
+            return Ok(());
+        };
+        if !is_advert_packet(&raw_packet) {
             return Ok(());
         }
-        let advert = parse_verified_advert(&candidate.raw_packet)?;
+        let advert = parse_verified_advert(&raw_packet)?;
         if !advert.uploadable_type {
             return Ok(());
         }
         let state = self.inner.state.lock().unwrap();
         let observer = state
             .observer_radio
-            .get(&candidate.observer_id)
+            .get(&observer_id)
             .filter(|row| row.expires_at > now_ms())
             .cloned();
         drop(state);
@@ -298,7 +311,7 @@ impl MeshcoreIoRuntime {
             retries_allowed: self.inner.config.attempts,
             advert_timestamp: advert.timestamp,
             node_public_key: advert.public_key,
-            raw_packet_hex: hex::encode(candidate.raw_packet),
+            raw_packet_hex: hex::encode(raw_packet),
             radio_params: params,
         };
         match self.admit_job(job) {
@@ -307,14 +320,11 @@ impl MeshcoreIoRuntime {
         }
     }
 
-    fn remember_status(&self, topic: &str, payload: &[u8], received_at: u64) {
+    fn remember_status(&self, observer_id: &str, payload: &[u8], received_at: u64) {
         let Ok(value) = serde_json::from_slice::<Value>(payload) else {
             return;
         };
         let Some(object) = value.as_object() else {
-            return;
-        };
-        let Some(observer_id) = observer_identity(topic, object) else {
             return;
         };
         let params = parse_radio_params(object);
@@ -324,13 +334,13 @@ impl MeshcoreIoRuntime {
         let mut state = self.inner.state.lock().unwrap();
         if state
             .observer_radio
-            .get(&observer_id)
+            .get(observer_id)
             .is_some_and(|current| current.updated_at >= received_at)
         {
             return;
         }
         state.observer_radio.insert(
-            observer_id,
+            observer_id.to_owned(),
             ObserverState {
                 params,
                 updated_at: received_at,
@@ -746,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn status_identity_must_match_and_retained_clear_cannot_create_radio_state() {
+    fn retained_clears_and_packet_keepalives_create_no_upload_work() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
             Arc::new(SequencePoster {
@@ -757,22 +767,15 @@ mod tests {
         );
         let key = "a".repeat(64);
         let topic = format!("meshcore/STO/{}/status", key.to_ascii_uppercase());
-        for payload in [
-            serde_json::json!({"radio":"869.525000,125.0,11,5"}),
-            serde_json::json!({"origin_id":"b".repeat(64),"radio":"869.525000,125.0,11,5"}),
-        ] {
-            runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
-        }
-        runtime.remember_status(&topic, b"", now_ms());
+        runtime.process_ingress(&topic, b"", now_ms()).unwrap();
         assert_eq!(runtime.stats().observer_entries, 0);
         let payload = serde_json::json!({"origin_id":key,"radio":"869.525000,125.0,11,5"});
-        runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
+        runtime.process_ingress(&topic, payload.to_string().as_bytes(), now_ms()).unwrap();
         assert_eq!(runtime.stats().observer_entries, 1);
         let packets = topic.replace("/status", "/packets");
-        assert!(matches!(
-            runtime.process_ingress(&packets, b"", now_ms()),
-            Err(IngressError::UnparseablePacket)
-        ));
+        for payload in [b"".as_slice(), br#"{"len":"0","raw":""}"#, br#"{"raw":"invalid"}"#] {
+            runtime.process_ingress(&packets, payload, now_ms()).unwrap();
+        }
         assert_eq!(runtime.stats().jobs_pending, 0);
     }
 
