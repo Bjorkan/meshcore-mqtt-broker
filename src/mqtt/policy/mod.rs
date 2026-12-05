@@ -157,24 +157,55 @@ mod tests {
     fn packet_identity_may_be_implicit_but_never_conflicting() {
         let topic = format!("meshcore/STO/{KEY}/packets");
         let body = br#"{"origin":"observer","type":"PACKET","direction":"rx","raw":"0200","SNR":"9.0","RSSI":"-90"}"#;
-        assert!(authorize_publish_with_retain(&config(), &publisher(), true, &topic, body, false).is_ok());
+        assert!(
+            authorize_publish_with_retain(&config(), &publisher(), true, &topic, body, false)
+                .is_ok()
+        );
         assert_eq!(
-            authorize_publish_with_retain(&config(), &publisher(), false, &topic, body, false).unwrap_err().code,
+            authorize_publish_with_retain(&config(), &publisher(), false, &topic, body, false)
+                .unwrap_err()
+                .code,
             Code::PublishStaleConnection
         );
         let other_topic = format!("meshcore/STO/{OTHER_KEY}/packets");
         assert_eq!(
-            authorize_publish_with_retain(&config(), &publisher(), true, &other_topic, body, false).unwrap_err().code,
+            authorize_publish_with_retain(&config(), &publisher(), true, &other_topic, body, false)
+                .unwrap_err()
+                .code,
             Code::PublishKeyMismatch
         );
-        for value in [serde_json::json!(OTHER_KEY), serde_json::json!(null), serde_json::json!(42), serde_json::json!("")] {
+        for value in [
+            serde_json::json!(OTHER_KEY),
+            serde_json::json!(null),
+            serde_json::json!(42),
+            serde_json::json!(""),
+        ] {
             let payload = serde_json::json!({"origin_id": value, "raw": "0200"});
-            assert!(authorize_publish_with_retain(&config(), &publisher(), true, &topic, payload.to_string().as_bytes(), false).is_err());
+            assert!(
+                authorize_publish_with_retain(
+                    &config(),
+                    &publisher(),
+                    true,
+                    &topic,
+                    payload.to_string().as_bytes(),
+                    false
+                )
+                .is_err()
+            );
         }
-        for leaf in ["status", "neighbors", "polling", "telemetry", "battery", "pollkey"] {
+        for leaf in [
+            "status",
+            "neighbors",
+            "polling",
+            "telemetry",
+            "battery",
+            "pollkey",
+        ] {
             let topic = format!("meshcore/STO/{KEY}/{leaf}");
             assert_eq!(
-                authorize_publish_with_retain(&config(), &publisher(), true, &topic, b"{}", false).unwrap_err().code,
+                authorize_publish_with_retain(&config(), &publisher(), true, &topic, b"{}", false)
+                    .unwrap_err()
+                    .code,
                 Code::PublishOriginMissing
             );
         }

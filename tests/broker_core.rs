@@ -734,13 +734,31 @@ async fn registered_offline_will_reaches_subscribers_and_integrations_after_onli
     )
     .await;
     assert_eq!(subscribe(&mut admin, 1, &topic).await, 0);
-    let older = format!(r#"{{"origin_id":"{public_key}","status":"offline","timestamp":"2026-01-02T12:00:00+00:00"}}"#);
+    let older = format!(
+        r#"{{"origin_id":"{public_key}","status":"offline","timestamp":"2026-01-02T12:00:00+00:00"}}"#
+    );
     let mut observer = websocket(broker.port).await;
-    observer.send(Message::Binary(
-        mqtt_connect_with_will("status-owner", &username, &token, &topic, older.as_bytes(), true).into()
-    )).await.unwrap();
-    assert_eq!(read_packet(&mut observer).await, vec![0x20, 0x02, 0x00, 0x00]);
-    let newer = format!(r#"{{"origin_id":"{public_key}","status":"online","timestamp":"2026-01-02T12:05:00+00:00"}}"#);
+    observer
+        .send(Message::Binary(
+            mqtt_connect_with_will(
+                "status-owner",
+                &username,
+                &token,
+                &topic,
+                older.as_bytes(),
+                true,
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut observer).await,
+        vec![0x20, 0x02, 0x00, 0x00]
+    );
+    let newer = format!(
+        r#"{{"origin_id":"{public_key}","status":"online","timestamp":"2026-01-02T12:05:00+00:00"}}"#
+    );
     // MessagePublish precedes ACL in RMQTT. Calling just that hook must
     // canonicalize, not offer work to either integration.
     let owner = session(&broker, "status-owner").await;
@@ -785,21 +803,30 @@ async fn registered_offline_will_reaches_subscribers_and_integrations_after_onli
     assert_eq!(sink.writes.lock().unwrap().len(), 1);
     assert_eq!(meshcore.stats().ingress_pending, 1);
     observer.close(None).await.unwrap();
-    assert_eq!(decode_publish(&read_packet(&mut admin).await), (topic.clone(), older.as_bytes().to_vec()));
+    assert_eq!(
+        decode_publish(&read_packet(&mut admin).await),
+        (topic.clone(), older.as_bytes().to_vec())
+    );
     for _ in 0..100 {
         if sink.writes.lock().unwrap().len() == 2 {
             break;
         }
         sleep(Duration::from_millis(2)).await;
     }
-    assert_eq!(sink.writes.lock().unwrap().as_slice(), &[
-        (topic.clone(), newer.as_bytes().to_vec(), false),
-        (topic.clone(), older.as_bytes().to_vec(), true),
-    ]);
+    assert_eq!(
+        sink.writes.lock().unwrap().as_slice(),
+        &[
+            (topic.clone(), newer.as_bytes().to_vec(), false),
+            (topic.clone(), older.as_bytes().to_vec(), true),
+        ]
+    );
     assert_eq!(meshcore.stats().ingress_pending, 2);
     let mut late = connect(broker.port, "will-replay", "full", broker.password.as_str()).await;
     assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
-    assert_eq!(decode_publish(&read_packet(&mut late).await), (topic, older.into_bytes()));
+    assert_eq!(
+        decode_publish(&read_packet(&mut late).await),
+        (topic, older.into_bytes())
+    );
     target.stop().await;
     meshcore.stop().await;
 }
@@ -1232,10 +1259,18 @@ async fn observer_status_is_forwarded_without_interpreting_device_timestamps() {
     let mut full = connect(broker.port, "clock-full", "full", broker.password.as_str()).await;
     let topic = format!("meshcore/STO/{key}/status");
     assert_eq!(subscribe(&mut full, 1, &topic).await, 0);
-    for timestamp in [serde_json::json!("2026-01-02T00:00:00Z"), serde_json::json!("2026-01-01T00:00:00Z"), serde_json::json!(null), serde_json::json!("unrecognized")] {
+    for timestamp in [
+        serde_json::json!("2026-01-02T00:00:00Z"),
+        serde_json::json!("2026-01-01T00:00:00Z"),
+        serde_json::json!(null),
+        serde_json::json!("unrecognized"),
+    ] {
         let payload = serde_json::json!({"origin_id":key,"timestamp":timestamp}).to_string();
         publish(&mut observer, &topic, payload.as_bytes()).await;
-        assert_eq!(decode_publish(&read_packet(&mut full).await), (topic.clone(), payload.into_bytes()));
+        assert_eq!(
+            decode_publish(&read_packet(&mut full).await),
+            (topic.clone(), payload.into_bytes())
+        );
     }
 }
 
