@@ -1,6 +1,6 @@
 # Coding-agent instructions
 
-This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT. External MQTT and MeshCore.io behavior matters more than preserving internal implementation. Read `README.md` for quick start and `docs/README.md` for current authoritative references.
+This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT. External MQTT and MeshCore.io behavior matters more than preserving internal implementation. Read `README.md` for the project overview and `docs/README.md` for current authoritative references.
 
 ## Scope and delivery
 
@@ -75,9 +75,9 @@ For dependency/security policy changes, also run `cargo deny check advisories li
 - `src/AGENTS.md` — Rust source invariants and sensitive integrations.
 - `tests/AGENTS.md` — MQTT wire and regression-test requirements.
 - `.github/AGENTS.md` — workflows, supply chain and smoke tests.
-- `README.md` — installation, configuration and operation.
+- `README.md` — project overview and entry point.
 - `docs/README.md` — current configuration, policy, protocol, operations, deployment, integration, architecture and development references.
 - `SECURITY.md` — responsible reporting and deployment posture.
 - `THIRD_PARTY_NOTICES.md` — dependency notices.
 
-Never commit secrets, private signing keys, live JWTs, or production configuration. Update the authoritative human-facing reference and affected module README, config example and scoped AGENTS.md whenever a setting, wire contract, security boundary or module responsibility changes. Run `python3 .github/scripts/check-doc-links.py` for documentation changes. Do not duplicate entire contracts in module READMEs; link to the authoritative reference.
+Never commit secrets, private signing keys, live JWTs, or production configuration. Update the authoritative human-facing reference and affected module README, config example and scoped AGENTS.md whenever a setting, wire contract, security boundary or module responsibility changes. Run `python3 .github/scripts/check-doc-links.py` for documentation changes. Keep the root README short and task-oriented. Human-facing guides explain practical use in plain language before reference details; module READMEs may describe concrete Rust types, call flows, state ownership, async boundaries and invariants. Do not duplicate entire contracts in module READMEs; link to the authoritative reference.

@@ -2,9 +2,11 @@
 
 [Home](../README.md) · [All documentation](README.md)
 
-These features are optional. If you have not installed the broker yet, start with [deployment](deployment.md#quick-start-with-docker-compose). Both integrations are independently authorized and process-local. They consume accepted original observer input, not a subscriber's redacted view. Review their data exposure independently. No durable delivery.
+These features are optional. If you have not installed the broker yet, start with [deployment](deployment.md#quick-start-with-docker-compose). Both integrations receive the original accepted observer data, not the redacted copy delivered to a subscriber. Configure their access and destination separately. Their queues are held in memory; they cannot guarantee delivery after a restart.
 
 ## Target MQTT
+
+Use Target MQTT when another MQTT broker should receive MeshCore telemetry, for example to feed a separate dashboard or data-processing system. Add the following settings to config.yaml and replace the placeholders.
 
 ```yaml
 target_mqtt:
@@ -16,11 +18,17 @@ target_mqtt:
   connect_timeout_ms: 30000
 ```
 
-Empty URL disables. mqtt:// defaults to 1883 and mqtts:// to 8883; ordinary outbound TCP MQTT unlike inbound WS. Separate nonempty credentials override URL credentials independently; URL credentials are percent-decoded, not form-decoded. Use TLS. Certificate and hostname checks mandatory; false reject_unauthorized fails startup. For private CA mount appropriate bundle and configure SSL_CERT_FILE.
+An empty URL disables forwarding. Use mqtts:// (default port 8883) for TLS or mqtt:// (default port 1883) for plaintext. This outbound connection uses ordinary MQTT over TCP, unlike the inbound WebSocket listener. Separate nonempty username and password settings override the corresponding URL credentials. URL credentials use percent decoding.
 
-Only authorized observer-owned exact status, packets and neighbors telemetry is offered, original RETAIN preserved. A single bounded FIFO worker submits QoS 0 messages and records outgoing write callbacks. Offline, full queue, timeout or failed work drops; no durable retries or synthetic clears. Remote retention can outlive local restart. Watch target.connected, droppedMessages and successfulMessages.
+Use TLS for remote destinations. Certificate and hostname verification cannot be disabled: reject_unauthorized: false prevents startup. For a private certificate authority (CA), mount the appropriate CA bundle and set SSL_CERT_FILE.
+
+The bridge forwards only accepted observer-owned status, packets and neighbors messages on their exact topics, preserving the original RETAIN flag. It sends QoS 0 messages in queue order. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
+
+After restarting with the integration enabled, check target.connected and the droppedMessages/successfulMessages counters in [status](operations.md#health-and-status).
 
 ## MeshCore.io
+
+Enable this integration if you want to share cryptographically verified repeater, room and sensor adverts with the public MeshCore.io map. First use dry-run mode so you can inspect the behavior without uploading to the public service.
 
 ```yaml
 meshcore_io:
@@ -31,8 +39,10 @@ meshcore_io:
   max_queued_uploads: 250
 ```
 
-Start in dry-run. Extracts ADVERT candidates from authorized packets, verifies MeshCore advert signatures, uses radio state from status, signs HTTP upload requests for eligible repeater, room and sensor adverts. Test ingress not forwarded to this service. Empty signing key generates new key at startup; configure protected persistent key only if stable identity required. Key is 32-byte Ed25519 seed or valid 64-byte expanded MeshCore key encoded as hex. Default API URL is public map uploader; use HTTPS.
+The integration extracts ADVERT candidates from accepted packet messages, verifies their signatures, combines them with radio information from status messages and signs an HTTP upload request. Test ingress is not forwarded.
 
-Bounded process-local queues, deduplication, per-node cooldown, workers and retries limit work. Transport errors and HTTP 408, 429, 5xx retryable; invalid adverts/signatures and permanent API failures terminal. Missing radio state may retry until status supplies it. Restart clears queue, caches, radio state, cooldowns and counters. Dry-run is not evidence remote service received anything.
+An empty signing key generates a new identity on startup. If you need a stable upload identity, configure a protected key: a 32-byte Ed25519 seed or valid 64-byte expanded MeshCore key, encoded as hexadecimal. The default API URL points to the public map uploader; use HTTPS for live uploads.
+
+The integration limits queue size, avoids duplicate adverts and applies a per-node cooldown. Transport errors and HTTP 408, 429 or 5xx can be retried. Invalid adverts, invalid signatures and permanent API failures are not retried. Missing radio information may cause an ingress retry while waiting for status data. Restart clears the queues, caches and counters. A successful dry-run does not establish that the remote service received anything.
 
 Inspect /status and sanitized logs before disabling dry_run. Verify intended public data exposure. See [configuration](configuration.md), [operations](operations.md), [Target MQTT implementation](../src/target_mqtt/README.md), [MeshCore.io implementation](../src/meshcore_io/README.md) and [external tests](../tests/external/README.md).

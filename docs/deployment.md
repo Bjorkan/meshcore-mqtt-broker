@@ -89,6 +89,8 @@ Production uses one stateless broker behind a trusted TLS proxy; no database, cl
 
 ### Docker and proxy
 
+A reverse proxy accepts encrypted traffic from clients and forwards it to the broker over a private connection. You can use Traefik or another proxy with WebSocket support. The following steps assume you manage your own proxy and domain; they are not a complete proxy configuration.
+
 1. Copy [compose.yaml.example](../compose.yaml.example) to compose.yaml. Pin a reviewed release tag or digest for controlled upgrades.
 2. Keep the listener bound to an appropriate container interface (template 0.0.0.0:8883) and published host port loopback-only for a host-local reverse proxy. The supplied 127.0.0.1:443:8883 mapping is plaintext, not TLS; change the host port if proxy uses 443.
 3. For a containerized proxy, attach proxy and broker to a private Docker network; route to container port 8883 and omit host port publication if unnecessary.

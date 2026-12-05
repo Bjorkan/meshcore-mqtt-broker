@@ -2,11 +2,13 @@
 
 [Home](../README.md) · [All documentation](README.md)
 
-Use this guide after installing the broker. For connectivity setup, see [deployment](deployment.md) and [connecting clients](protocol.md#connect-a-client).
+Use this guide to check whether the broker is running, interpret status counters and diagnose connection or message-delivery problems. For connectivity setup, see [deployment](deployment.md) and [connecting clients](protocol.md#connect-a-client).
 
 ## Health and status
 
-GET /status is unauthenticated on the same listener as MQTT; restrict external access if needed. Example (illustrative, integrations disabled):
+Open the broker's /status URL or run curl against it. For the local quick start, use curl http://127.0.0.1:8883/status. The endpoint does not require authentication, so restrict external access if needed.
+
+Example response (illustrative, integrations disabled):
 
 ```json
 {
@@ -38,10 +40,10 @@ GET /status is unauthenticated on the same listener as MQTT; restrict external a
 | instanceId | generated per startup; change indicates restart |
 | uptimeMs | elapsed milliseconds since status state initialization |
 | observers | number of keys registered as established owners, not all MQTT clients |
-| target.enabled | outbound bridge enabled |
-| target.connected | target connection state (when enabled) |
-| target.successfulMessages | successful outgoing QoS 0 write callbacks, not durable remote receipt |
-| target.droppedMessages | offline, full queue, timeout or failed publish drops |
+| `target.enabled` | outbound bridge enabled |
+| `target.connected` | target connection state (when enabled) |
+| `target.successfulMessages` | successful outgoing QoS 0 write callbacks, not durable remote receipt |
+| `target.droppedMessages` | offline, full queue, timeout or failed publish drops |
 | meshcoreIo.enabled | upload integration enabled |
 | ingressPending | pending ingress work |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |
@@ -50,7 +52,9 @@ GET /status is unauthenticated on the same listener as MQTT; restrict external a
 | droppedUploads | dropped upload work |
 | capacityRejectedUploads | work rejected at capacity |
 
-Target fields other than enabled omitted when disabled. MeshCore.io fields present even when disabled. Counters and cache state reset on restart. Compare trends; no universal alarm thresholds. Increasing drops, retries, queues or disconnected Target warrant investigation. Healthy status alone does not imply fresh telemetry or working integrations. Source: [status.rs](../src/frontend/status.rs).
+When Target MQTT is disabled, only its enabled field is returned. MeshCore.io counters appear even when disabled. Counters and cache state reset on restart.
+
+Compare snapshots over time instead of interpreting a single counter in isolation. If the process is healthy but the observer count is zero, check observer connections. If Target is disconnected or its drop counter rises, check the destination. If MeshCore.io work keeps accumulating or retrying, check the remote endpoint and queue capacity. A healthy status response alone does not prove that fresh telemetry is arriving or integrations are working. Source: [status.rs](../src/frontend/status.rs).
 
 ## Troubleshooting
 
@@ -83,38 +87,38 @@ Restarting or stopping the broker loses local runtime state. RUST_LOG defaults t
 
 ## Error reference
 
-Stable code names from [ObserverErrorCode](../src/mqtt/errors.rs). Auth errors normally appear in logs and CONNACK rejection, not an observer notification before connection. Publish and subscribe denial paths can use the observer's own error topic ([protocol](protocol.md)). Close behavior depends on path; do not infer disconnect from name alone.
+Use the error code (rather than the exact message text) when diagnosing observer failures. Stable code names come from [ObserverErrorCode](../src/mqtt/errors.rs). Auth errors normally appear in logs and CONNACK rejection, not an observer notification before connection. Publish and subscribe denial paths can use the observer's own error topic ([protocol](protocol.md)). Close behavior depends on path; do not infer disconnect from name alone.
 
 | Code | Meaning / corrective action |
 | --- | --- |
-| AUTH_INVALID_USERNAME_FORMAT | use configured subscriber or v1_ identity |
-| AUTH_INVALID_PUBLIC_KEY | check 64-hex Ed25519 key |
-| AUTH_MISSING_TOKEN | supply signed observer token |
-| AUTH_INVALID_TOKEN | verify header, claims, signature and encoding |
-| AUTH_INVALID_PASSWORD | check subscriber credentials |
-| AUTH_WRONG_AUDIENCE | align expected audience and token aud |
-| AUTH_STALE_TOKEN | check exp, iat, age policy and clocks |
-| AUTH_SHUTTING_DOWN | retry when available |
-| AUTH_INTERNAL_ERROR | inspect logs, report reproducible failure |
-| SUBSCRIBER_CONNECTION_LIMIT | close unused sessions or review limit |
-| PUBLISH_NOT_MESHCORE_TOPIC | use meshcore namespace |
-| PUBLISH_BAD_TOPIC_SHAPE | check canonical topic structure, depth and command path |
-| PUBLISH_PLACEHOLDER_IATA | replace XXX with primary IATA |
-| PUBLISH_TEST_INGRESS_DISABLED | use permitted primary or explicitly enable test ingress for testing |
-| PUBLISH_INVALID_IATA_FORMAT | use three-letter IATA code |
-| PUBLISH_SECONDARY_IATA | use configured primary code |
-| PUBLISH_UNKNOWN_IATA | verify allowed primary list |
-| PUBLISH_KEY_MISMATCH | topic key must match authenticated observer |
-| PUBLISH_STALE_CONNECTION | another established connection owns key; investigate duplicate sessions |
-| PUBLISH_STALE_STATUS | device timestamp older than accepted status; check clocks |
-| PUBLISH_RESERVED_SUBTOPIC | check protected root, command ACL or observer subscription |
-| PUBLISH_SERIAL_RESPONSE_INVALID | three nonempty base64url-shaped parts required |
-| PUBLISH_PAYLOAD_TOO_LARGE | reduce payload within configured/topic limits |
-| PUBLISH_INVALID_JSON | send valid JSON object |
-| PUBLISH_ORIGIN_MISSING | include nonempty origin_id except retained clear |
-| PUBLISH_ORIGIN_MISMATCH | origin_id must match authenticated key |
-| PUBLISH_UNKNOWN_CLIENT | authenticate first |
-| PUBLISH_INTERNAL_ERROR | inspect logs, report reproducible failure |
+| `AUTH_INVALID_USERNAME_FORMAT` | use configured subscriber or v1_ identity |
+| `AUTH_INVALID_PUBLIC_KEY` | check 64-hex Ed25519 key |
+| `AUTH_MISSING_TOKEN` | supply signed observer token |
+| `AUTH_INVALID_TOKEN` | verify header, claims, signature and encoding |
+| `AUTH_INVALID_PASSWORD` | check subscriber credentials |
+| `AUTH_WRONG_AUDIENCE` | align expected audience and token aud |
+| `AUTH_STALE_TOKEN` | check exp, iat, age policy and clocks |
+| `AUTH_SHUTTING_DOWN` | retry when available |
+| `AUTH_INTERNAL_ERROR` | inspect logs, report reproducible failure |
+| `SUBSCRIBER_CONNECTION_LIMIT` | close unused sessions or review limit |
+| `PUBLISH_NOT_MESHCORE_TOPIC` | use meshcore namespace |
+| `PUBLISH_BAD_TOPIC_SHAPE` | check canonical topic structure, depth and command path |
+| `PUBLISH_PLACEHOLDER_IATA` | replace XXX with primary IATA |
+| `PUBLISH_TEST_INGRESS_DISABLED` | use permitted primary or explicitly enable test ingress for testing |
+| `PUBLISH_INVALID_IATA_FORMAT` | use three-letter IATA code |
+| `PUBLISH_SECONDARY_IATA` | use configured primary code |
+| `PUBLISH_UNKNOWN_IATA` | verify allowed primary list |
+| `PUBLISH_KEY_MISMATCH` | topic key must match authenticated observer |
+| `PUBLISH_STALE_CONNECTION` | another established connection owns key; investigate duplicate sessions |
+| `PUBLISH_STALE_STATUS` | device timestamp older than accepted status; check clocks |
+| `PUBLISH_RESERVED_SUBTOPIC` | check protected root, command ACL or observer subscription |
+| `PUBLISH_SERIAL_RESPONSE_INVALID` | three nonempty base64url-shaped parts required |
+| `PUBLISH_PAYLOAD_TOO_LARGE` | reduce payload within configured/topic limits |
+| `PUBLISH_INVALID_JSON` | send valid JSON object |
+| `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except retained clear |
+| `PUBLISH_ORIGIN_MISMATCH` | origin_id must match authenticated key |
+| `PUBLISH_UNKNOWN_CLIENT` | authenticate first |
+| `PUBLISH_INTERNAL_ERROR` | inspect logs, report reproducible failure |
 
 Some enum variants are reserved or used only in particular paths. Listing a code does not guarantee emission by every protocol version. MQTT acknowledgements and disconnects differ from observer JSON notifications. A denial may trigger a delayed close; QoS 0 cannot guarantee notification arrival.
 

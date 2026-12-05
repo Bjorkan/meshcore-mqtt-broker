@@ -4,10 +4,21 @@
 
 Start with [architecture](architecture.md) and the [source module map](../src/README.md) to understand the implementation.
 
-Follow [AGENTS.md](../AGENTS.md) and nearest scoped instructions. Use the exact compiler in [rust-toolchain.toml](../rust-toolchain.toml), locked Cargo resolution and focused PRs.
+Follow [AGENTS.md](../AGENTS.md) and the nearest scoped instructions. Use the exact compiler in [rust-toolchain.toml](../rust-toolchain.toml), locked Cargo resolution and focused PRs.
+
+## Run from source
+
+Clone the repository, install Rust through rustup and prepare config.yaml using the [configuration guide](configuration.md). The repository pins the compiler version. Cargo uses Cargo.lock to resolve dependencies reproducibly.
 
 ```sh
 cargo run --locked --release
+```
+
+## Verification before a PR
+
+Run from the repository root:
+
+```sh
 cargo fmt --all -- --check
 cargo check --all-targets --locked
 cargo clippy --all-targets --locked -- -D warnings
