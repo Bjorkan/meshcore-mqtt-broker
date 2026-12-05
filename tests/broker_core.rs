@@ -736,6 +736,38 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     assert_eq!(subscribe(&mut admin, 1, &topic).await, 0);
     let mut observer = connect(broker.port, "status-owner", &username, &token).await;
     let newer = format!(r#"{{"origin_id":"{public_key}","timestamp":2000}}"#);
+    // MessagePublish precedes ACL in RMQTT. Calling just that hook must
+    // canonicalize, not mutate freshness or offer work to either integration.
+    let owner = session(&broker, "status-owner").await;
+    let pre_acl: rmqtt::types::Publish = rmqtt::types::CodecPublish {
+        topic: topic.to_ascii_lowercase().into(),
+        payload: Bytes::copy_from_slice(newer.as_bytes()),
+        qos: rmqtt::codec::types::QoS::AtMostOnce,
+        retain: false,
+        dup: false,
+        packet_id: None,
+        properties: None,
+    }
+    .into();
+    let (_, transformed) = broker
+        .handler
+        .hook(
+            &rmqtt::hook::Parameter::MessagePublish(
+                Some(&owner),
+                rmqtt::types::From::from_custom(owner.id.clone()),
+                &pre_acl,
+            ),
+            None,
+        )
+        .await;
+    assert!(matches!(
+        transformed,
+        Some(rmqtt::hook::HookResult::Publish(value)) if value.topic.as_ref() == topic.as_str()
+    ));
+    assert_eq!(meshcore.stats().ingress_pending, 0);
+    assert_eq!(target.status().successful_messages, 0);
+    assert!(sink.writes.lock().unwrap().is_empty());
+
     publish(&mut observer, &topic, newer.as_bytes()).await;
     let (_, delivered) = decode_publish(&read_packet(&mut admin).await);
     assert_eq!(delivered, newer.as_bytes());

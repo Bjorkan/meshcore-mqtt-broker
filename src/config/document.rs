@@ -71,6 +71,7 @@ pub(super) struct TargetMqttDocument {
     pub(super) password: String,
     pub(super) reconnect_period_ms: i64,
     pub(super) connect_timeout_ms: i64,
+    /// Deprecated compatibility input: false is rejected; TLS is mandatory.
     pub(super) reject_unauthorized: bool,
 }
 
@@ -261,6 +262,7 @@ fn connection_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D:
 
 #[derive(Default, Deserialize)]
 pub(super) struct Iata {
+    /// Deprecated compatibility input: the allowlist is always mandatory.
     pub(super) allowlist_enabled: Option<bool>,
     #[serde(default)]
     pub(super) allow_test_ingress: bool,

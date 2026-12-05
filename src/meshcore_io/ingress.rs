@@ -50,8 +50,12 @@ pub(super) struct PacketCandidate {
 }
 
 pub(super) fn relevant_topic(topic: &str) -> bool {
-    let parts = topic.split('/').collect::<Vec<_>>();
-    parts.len() >= 4 && parts[0] == "meshcore" && matches!(parts[3], "status" | "packets")
+    let mut parts = topic.split('/');
+    parts.next() == Some("meshcore")
+        && parts.next().is_some_and(|iata| iata != "test")
+        && parts.next().is_some_and(is_public_key)
+        && matches!(parts.next(), Some("status" | "packets"))
+        && parts.next().is_none()
 }
 
 fn is_public_key(value: &str) -> bool {
@@ -103,6 +107,16 @@ pub(super) fn packet_candidate(topic: &str, payload: &[u8]) -> Option<PacketCand
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_non_test_observer_telemetry_enters_the_integration() {
+        let key = "a".repeat(64);
+        assert!(relevant_topic(&format!("meshcore/STO/{key}/status")));
+        assert!(relevant_topic(&format!("meshcore/STO/{key}/packets")));
+        assert!(!relevant_topic(&format!("meshcore/STO/{key}/status/extra")));
+        assert!(!relevant_topic(&format!("meshcore/test/{key}/packets")));
+        assert!(!relevant_topic(&format!("meshcore/STO/{key}/neighbors")));
+    }
 
     #[test]
     fn authorized_json_packet_aliases_and_hex_encodings_are_accepted() {

@@ -559,6 +559,21 @@ mod tests {
     }
 
     #[test]
+    fn mandatory_allowlist_needs_no_enable_flag_and_upload_queue_is_bounded() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("expected_audience: aud")
+            .replace("iata:\n  allowlist_enabled: true\n", "");
+        let dir = write_config(&base);
+        assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+        let disabled = format!("{base}iata:\n  allowlist_enabled: false\n");
+        let dir = write_config(&disabled);
+        assert!(Config::load(dir.path().join("config.yaml")).is_err());
+        let excessive = format!("{base}meshcore_io:\n  max_queued_uploads: 4097\n");
+        let dir = write_config(&excessive);
+        assert!(Config::load(dir.path().join("config.yaml")).is_err());
+    }
+
+    #[test]
     fn target_tls_verification_cannot_be_disabled() {
         let _lock = ENV_LOCK.lock().unwrap();
         let document = format!(

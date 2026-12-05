@@ -203,7 +203,7 @@ pub(super) fn validate_meshcore_io(
             120_000,
         )? as u64,
         workers: env_bounded("workers", raw.workers, 1, 32)? as usize,
-        max_queued_uploads: env_bounded("max_queued_uploads", raw.max_queued_uploads, 1, 100_000)?
+        max_queued_uploads: env_bounded("max_queued_uploads", raw.max_queued_uploads, 1, 4_096)?
             as usize,
         attempts: env_bounded("attempts", raw.attempts, 1, 100)? as u32,
         retry_delay_ms: env_bounded("retry_delay_ms", raw.retry_delay_ms, 0, 300_000)? as u64,

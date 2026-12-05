@@ -120,7 +120,7 @@ impl MeshcoreIoRuntime {
         if self.inner.stopped.load(Ordering::Acquire) {
             return;
         }
-        if state.ingress.len() + usize::from(state.ingress_in_flight) >= MAX_INGRESS_ENTRIES {
+        if state.ingress.len() + state.ingress_in_flight as usize >= MAX_INGRESS_ENTRIES {
             tracing::warn!(topic, "MeshCore.io ingress full; message dropped");
             return;
         }
@@ -157,7 +157,7 @@ impl MeshcoreIoRuntime {
                 .iter()
                 .filter(|row| row.expires_at > now)
                 .count()
-                + usize::from(state.ingress_in_flight),
+                + state.ingress_in_flight as usize,
             jobs_pending: state
                 .jobs
                 .iter()
@@ -242,7 +242,7 @@ impl MeshcoreIoRuntime {
                 Err(reason) if reason.retryable() => {
                     entry.attempts += 1;
                     if entry.attempts >= MAX_INGRESS_ATTEMPTS {
-                        tracing::warn!(topic = entry.topic, "MeshCore.io ingress retries exhausted");
+                        tracing::warn!(topic = %entry.topic, "MeshCore.io ingress retries exhausted");
                     } else {
                         entry.retry_at = tokio::time::Instant::now()
                             + Duration::from_millis(INGRESS_RETRY_DELAY_MS);
@@ -250,7 +250,7 @@ impl MeshcoreIoRuntime {
                     }
                 }
                 Err(reason) => {
-                    tracing::warn!(topic = entry.topic, reason = %format_error(&reason.to_string()), "MeshCore.io ingress dropped permanently");
+                    tracing::warn!(topic = %entry.topic, reason = %format_error(&reason.to_string()), "MeshCore.io ingress dropped permanently");
                 }
             }
         }
