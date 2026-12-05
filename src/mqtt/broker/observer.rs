@@ -58,7 +58,8 @@ impl ObserverRegistry {
     }
 
     /// The currently established generation for `public_key`, if any.
-    pub fn owner(&self, public_key: &str) -> Option<Id> {
+    #[cfg(test)]
+    fn owner(&self, public_key: &str) -> Option<Id> {
         self.owners
             .lock()
             .expect("observer registry lock")
@@ -69,14 +70,10 @@ impl ObserverRegistry {
     /// The number of currently owned observer keys. This is the observer
     /// count: it derives from the same registry as every authorization
     /// decision, so the two cannot diverge.
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.owners.lock().expect("observer registry lock").len()
     }
 
-    /// Whether any observer key is currently owned.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 #[cfg(test)]

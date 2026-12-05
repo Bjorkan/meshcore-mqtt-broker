@@ -10,7 +10,7 @@ pub use heartbeat::{BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher};
 pub use hooks::MeshcoreHandler;
 pub use observer::ObserverRegistry;
 pub use retained::MemoryRetainStorage;
-pub use router::RoleRouter;
+pub use router::PolicyRouter;
 
 /// A delayed disconnect or observer takeover targets one connection generation.
 async fn kick_session(scx: &rmqtt::context::ServerContext, id: rmqtt::types::Id) {

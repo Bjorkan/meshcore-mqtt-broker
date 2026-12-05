@@ -11,7 +11,7 @@ use meshcore_mqtt_broker::meshcore_io::{
 };
 use meshcore_mqtt_broker::mqtt::broker::{
     BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler,
-    ObserverRegistry, RoleRouter,
+    ObserverRegistry, PolicyRouter,
 };
 use meshcore_mqtt_broker::target_mqtt::{TargetBridge, TargetError, TargetSink};
 use rmqtt::context::ServerContext;
@@ -125,7 +125,7 @@ async fn start_broker_inner(
     });
     let scx = ServerContext::new().build().await;
     let observers = ObserverRegistry::default();
-    *scx.extends.router_mut().await = Box::new(RoleRouter::new(
+    *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
         config.clone(),
         observers.clone(),
@@ -1083,7 +1083,7 @@ fn legacy_wire_matrix_is_versioned_complete_and_explicit_about_differences() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_neighbors_are_filtered_per_role_without_mutating_stored_payload() {
+async fn retained_neighbors_are_filtered_per_policy_without_mutating_stored_payload() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
     let mut observer = connect(

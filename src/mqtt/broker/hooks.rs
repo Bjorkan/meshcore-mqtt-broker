@@ -263,7 +263,7 @@ impl Handler for MeshcoreHandler {
                     Ok(_) => {
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
-                        // ClientConnected, once the session is stored.
+                        // ClientEstablished, after successful CONNACK transmission.
                         // Credential verification alone must never disturb
                         // a surviving established observer.
                         (
@@ -312,8 +312,8 @@ impl Handler for MeshcoreHandler {
                         tracing::warn!(client = %session.id, code = %error.code, topic = %subscribe.topic_filter, "subscription denied");
                         self.notifications.notify(session, &principal, &error).await;
                         if error.close {
-                            // The legacy broker closed the observer socket when
-                            // it subscribed outside its own error/serial topics.
+                            // Close the observer socket when
+                            // it subscribes outside its own error/command topics.
                             self.notifications.close_after_flush(session.id.clone());
                         }
                         (
@@ -350,7 +350,7 @@ impl Handler for MeshcoreHandler {
                     publish.retain,
                 ) {
                     Ok(_) => {
-                        // The legacy broker rejects status messages whose
+                        // Reject status messages whose
                         // device timestamp is older than the newest accepted
                         // one per public key, before routing or forwarding.
                         if let Err(error) = self.validate_status(&principal, publish) {
