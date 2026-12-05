@@ -8,24 +8,24 @@ Authentication answers who is connecting, not whether that connection currently 
 
 | File | Responsibility |
 | --- | --- |
-| [mod.rs](mod.rs) | Principal enum, AuthService, principal_from_username and token clock/audience rules |
+| [mod.rs](mod.rs) | `Principal` enum, `AuthService`, `principal_from_username` and token clock/audience rules |
 | [jwt.rs](jwt.rs) | Header/Claims parsing and Ed25519 signature verification |
-| [subscribers.rs](subscribers.rs) | SubscriberConnections and atomic connection admission/release |
+| [subscribers.rs](subscribers.rs) | `SubscriberConnections` and atomic connection admission/release |
 
-Principal::Subscriber contains the exact configured username and Arc<AccessPolicy>. Principal::Publisher contains a normalized uppercase public key. AuthService holds Arc<Config> and SubscriberConnections.
+`Principal::Subscriber` contains the exact configured username and Arc<`AccessPolicy`>. `Principal::Publisher` contains a normalized uppercase public key. `AuthService` holds `Arc<Config>` and SubscriberConnections.
 
-principal_from_username reconstructs the principal from a known session username; it does not verify a password or reserve a connection. Use it only with an identity already authenticated by the broker. It is not a public authentication API.
+`principal_from_username` reconstructs the principal from a known session username; it does not verify a password or reserve a connection. Use it only with an identity already authenticated by the broker. It is not a public authentication API.
 
 ## Subscriber path
 
-AuthService::authenticate first looks up the exact subscriber username. SubscriberConnections compares the supplied password against the configured bytes using subtle::ConstantTimeEq after checking length. It then locks Arc<Mutex<HashMap<String, HashSet<String>>>>, where each set contains exact connection-generation IDs. It checks the account limit and inserts the generation under the same lock. Releasing a generation is idempotent and removes empty account entries.
+`AuthService::authenticate` first looks up the exact subscriber username. `SubscriberConnections` compares the supplied password against the configured bytes using `subtle::ConstantTimeEq` after checking length. It then locks `Arc<Mutex<HashMap<String, HashSet<String>>>>`, where each set contains exact connection-generation IDs. It checks the account limit and inserts the generation under the same lock. Releasing a generation is idempotent and removes empty account entries.
 
-Authentication failures must not reserve a slot or erase another generation. The adapter calls release on failed handshakes, disconnect and session termination, including MQTT 3.1.1 and MQTT 5.
+Authentication failures must not reserve a slot or erase another generation. The adapter calls `release` on failed handshakes, disconnect and session termination, including MQTT 3.1.1 and MQTT 5.
 
 ## Observer path
 
-The username must begin with v1_ and contain a 64-hex key. jwt::verify_token decodes two unpadded base64url JSON components and a hex-encoded 64-byte signature. Header alg/typ and publicKey binding are checked, and ed25519-dalek verifies the literal header.claims bytes. AuthService then checks exact configured audience and iat policy (300 seconds future skew; optional maximum age). JWT expiry is checked by the verifier.
+The username must begin with v1_ and contain a 64-hex key. `jwt::verify_token` decodes two unpadded base64url JSON components and a hex-encoded 64-byte signature. Header alg/typ and publicKey binding are checked, and ed25519-dalek verifies the literal header.claims bytes. `AuthService` then checks exact configured audience and iat policy (300 seconds future skew; optional maximum age). JWT expiry is checked by the verifier.
 
-A successful result only identifies a publisher. Ownership activates in ClientEstablished after successful CONNACK send; pending authentication cannot invalidate an established observer. See [broker lifecycle](../broker/README.md). Never log credentials, JWTs or signing keys.
+A successful result only identifies a publisher. Ownership activates in `ClientEstablished` after successful CONNACK send; pending authentication cannot invalidate an established observer. See [broker lifecycle](../broker/README.md). Never log credentials, JWTs or signing keys.
 
-Unit tests exercise credential failures, clock/audience validation and generation-specific subscriber release; wire tests cover actual handshake failures. Follow [AGENTS.md](AGENTS.md).
+Unit tests exercise credential failures, clock/audience validation and generation-specific subscriber `release`; wire tests cover actual handshake failures. Follow [AGENTS.md](AGENTS.md).

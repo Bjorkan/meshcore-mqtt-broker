@@ -8,10 +8,10 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 
 | File | Responsibility |
 | --- | --- |
-| [hooks.rs](hooks.rs) | MeshcoreHandler and RMQTT Handler registration |
-| [observer.rs](observer.rs) | ObserverRegistry and exact-generation lifecycle |
-| [router.rs](router.rs) | RoleRouter wraps DefaultRouter, filters candidate relations |
-| [retained.rs](retained.rs) | MemoryRetainStorage implements RetainStorage |
+| [hooks.rs](hooks.rs) | `MeshcoreHandler` and RMQTT Handler registration |
+| [observer.rs](observer.rs) | `ObserverRegistry` and exact-generation lifecycle |
+| [router.rs](router.rs) | `RoleRouter` wraps `DefaultRouter`, filters candidate relations |
+| [retained.rs](retained.rs) | `MemoryRetainStorage` implements `RetainStorage` |
 | [status_guard.rs](status_guard.rs) | Per-key timestamp ordering |
 | [notifications.rs](notifications.rs) | Denial publication and tracked delayed closes |
 | [heartbeat.rs](heartbeat.rs) | Broker-originated periodic message |
@@ -20,36 +20,36 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 
 | Hook | Decision |
 | --- | --- |
-| ClientAuthenticate | Verify credentials; reserve subscriber slot; no observer activation |
-| ClientEstablished | After CONNACK send, check session generation and activate observer registry |
-| HandshakeFailed | Release exact generation, no restoration of older ownership |
-| ClientSubscribeCheckAcl | Check subscription admission |
-| MessagePublishCheckAcl | Check ingress authorization (including denied paths) |
-| MessagePublish | Canonicalize, validate freshness, offer accepted original input to integrations; handle Wills |
-| RetainAuthorize | Check exact retained destination before enqueue; never project storage |
-| BeforeDelivery | Mandatory final authorization and recipient projection/drop |
-| ClientDisconnected / SessionTerminated | Idempotent exact-generation release |
+| `ClientAuthenticate` | Verify credentials; reserve subscriber slot; no observer activation |
+| `ClientEstablished` | After CONNACK send, check session generation and `activate` observer registry |
+| `HandshakeFailed` | Release exact generation, no restoration of older ownership |
+| `ClientSubscribeCheckAcl` | Check subscription admission |
+| `MessagePublishCheckAcl` | Check ingress authorization (including denied paths) |
+| `MessagePublish` | Canonicalize, validate freshness, offer accepted original input to integrations; handle Wills |
+| `RetainAuthorize` | Check exact retained destination before enqueue; never project storage |
+| `BeforeDelivery` | Mandatory final authorization and recipient projection/drop |
+| `ClientDisconnected` / `SessionTerminated` | Idempotent exact-generation `release` |
 
-MeshcoreHandler shares Arc<Config>, AuthService, ServerContext, ObserverRegistry and optional integration handles. register installs the hooks before listener startup. transform_and_forward returns the canonical publication with its original RETAIN bit; only observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
+`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. `transform_and_forward` returns the canonical publication with its original `RETAIN` bit; only observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
 
 ## Established ownership
 
-ObserverRegistry uses Arc<Mutex<HashMap<String, Id>>>. Id represents an exact connection generation, not merely client ID. activate atomically replaces/returns the displaced owner; release compares the full generation before removing. Routing, authorization and observer_count all derive from the same registry. Displaced sessions are kicked only after releasing locks, with exact-generation targeting.
+`ObserverRegistry` uses Arc<Mutex<`HashMap`<String, `Id`>>>. `Id` represents an exact connection generation, not merely client ID. `activate` atomically replaces/returns the displaced owner; `release` compares the full generation before removing. Routing, authorization and `observer_count` all derive from the same registry. Displaced sessions are kicked only after releasing locks, with exact-generation targeting.
 
-The post-CONNACK handler currently uses the RMQTT per-client try_lock, checks id_same and updates the registry inside its scope. It skips activation on contention. That is a known potential availability edge case, not evidence that every interleaving is safe; see [architecture limitations](../../../docs/architecture.md#limitations). Do not add a second ownership map or hold a synchronous lock across await.
+The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks `id_same` and updates the registry inside its scope. It skips activation on contention. That is a known potential availability edge case, not evidence that every interleaving is safe; see [architecture limitations](../../../docs/architecture.md#limitations). Do not add a second ownership map or hold a synchronous lock across await.
 
 ## Routing, retained storage and delivery
 
-RoleRouter delegates relation management to DefaultRouter and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so RetainAuthorize is a separate early check.
+`RoleRouter` delegates relation management to `DefaultRouter` and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so `RetainAuthorize` is a separate early check.
 
-MemoryRetainStorage has Arc<Inner> with a Tokio Mutex<State>. State uses a BTreeMap of topic to original Retain plus optional Instant deadline, and a BTreeSet of expiry keys. Expired entries are purged during storage operations. get scans matching entries; storage is not capped and never applies recipient redaction. maximum_entries tracks a high-water mark, not a capacity limit.
+`MemoryRetainStorage` has `Arc<Inner>` with a Tokio Mutex<State>. State uses a `BTreeMap` of topic to original Retain plus optional `Instant` deadline, and a `BTreeSet` of expiry keys. Expired entries are purged during storage operations. `get` scans matching entries; storage is not capped and never applies recipient redaction. `maximum_entries` tracks a high-water mark, not a capacity limit.
 
-BeforeDelivery calls delivery_decision with the destination Id and publication source. Unknown principal or disallowed concrete topic => Drop. Authorized observer => Unchanged. Subscriber projection error => Drop; unmatched rule => Unchanged; matched rule => Replace (possibly unchanged payload bytes, but User Properties, Response Topic and Correlation Data stripped). The vendored engine applies this gate before packet ID/inflight handling, including retransmissions. Original retained/queued input is preserved.
+`BeforeDelivery` calls `delivery_decision` with the destination `Id` and publication source. Unknown principal or disallowed concrete topic => Drop. Authorized observer => Unchanged. `Subscriber` projection error => Drop; unmatched rule => Unchanged; matched rule => Replace (possibly unchanged payload bytes, but User Properties, Response Topic and Correlation Data stripped). The vendored engine applies this gate before packet ID/inflight handling, including retransmissions. Original retained/queued input is preserved.
 
 ## Other runtime state
 
-StatusGuard tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL and periodic cleanup; this is unrelated to retained message lifetime.
+`StatusGuard` tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL and periodic cleanup; this is unrelated to retained message lifetime.
 
-HeartbeatPublisher uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
+`HeartbeatPublisher` uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
 
 Read [broker invariants](AGENTS.md), [wire tests](../../../tests/broker_core.rs) and [vendor verification](../../../docs/development.md#vendor-maintenance-and-release) before changing hooks or session semantics.

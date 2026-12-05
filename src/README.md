@@ -18,11 +18,11 @@ This directory implements one stateless broker process. The application owns the
 
 [`lib.rs`](lib.rs) exports the modules for the binary and integration tests. [`main.rs`](main.rs) is the composition root: it constructs and connects those modules.
 
-1. Tokio starts the async runtime; tracing reads RUST_LOG (default info). Config::discover validates all configuration and the result is shared as Arc<Config>. The healthcheck CLI path probes HTTP and exits without starting a broker.
-2. run_broker binds the external listener and reserves a loopback address for RMQTT. SO_REUSEPORT allows RMQTT to bind before the reservation is dropped, avoiding an ephemeral-port close/rebind race.
-3. One ServerContext, ObserverRegistry, RoleRouter and MemoryRetainStorage are created. Optional integrations start. MeshcoreHandler registers security hooks before the MQTT server runs.
-4. The RMQTT listener disables anonymous access, enables PROXY protocol, and applies packet, topic-level and subscription-count limits. A JoinSet owns external connection tasks; a Semaphore limits them to 4096.
-5. The main tokio::select! loop handles accepts, completed tasks, shutdown signals and unexpected MQTT server termination.
+1. Tokio starts the async runtime; tracing reads `RUST_LOG` (default info). `Config::discover` validates all configuration and the result is shared as Arc<`Config`>. The healthcheck CLI path probes HTTP and exits without starting a broker.
+2. `run_broker` binds the external listener and reserves a loopback address for RMQTT. `SO_REUSEPORT` allows RMQTT to bind before the reservation is dropped, avoiding an ephemeral-port close/rebind race.
+3. One `ServerContext`, `ObserverRegistry`, `RoleRouter` and `MemoryRetainStorage` are created. Optional integrations start. `MeshcoreHandler` registers security hooks before the MQTT server runs.
+4. The RMQTT listener disables anonymous access, enables PROXY protocol, and applies packet, topic-level and subscription-count limits. A `JoinSet` owns external connection tasks; a `Semaphore` limits them to 4096.
+5. The main `tokio::select!` loop handles accepts, completed tasks, shutdown signals and unexpected MQTT server termination.
 
 ## Ownership and shutdown
 
