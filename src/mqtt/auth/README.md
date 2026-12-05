@@ -1,30 +1,31 @@
-# MQTT authentication
+# Authentication internals
 
-This module identifies MQTT clients, verifies credentials and reserves subscriber connection slots. Observer ownership belongs to the broker's [ObserverRegistry](../broker/observer.rs), not authentication.
+[MQTT implementation](../README.md) · [Client protocol](../../../docs/protocol.md)
 
-## Client types
+Authentication answers who is connecting, not whether that connection currently owns an observer key. The broker adapter owns the latter decision through ObserverRegistry.
 
-### Observers
-
-Observers use the username `v1_<64-hex-public-key>` and an Ed25519-signed
-JWT-style password. Authentication verifies the key binding, issued-at time,
-optional expiry, configured audience, and clock policy.
-
-### Subscribers
-
-Named subscribers are loaded from configuration. Passwords are compared in
-constant time, compiled policies are attached to the resulting principal, and each account
-has a process-local connection limit.
-
-## Files
+## Files and types
 
 | File | Responsibility |
 | --- | --- |
-| [`mod.rs`](mod.rs) | Exposes `AuthService` and maps usernames to publisher or subscriber principals. |
-| [`jwt.rs`](jwt.rs) | Parses and verifies observer tokens and claims. |
-| [`subscribers.rs`](subscribers.rs) | Verifies subscriber credentials and tracks connection limits. |
+| [mod.rs](mod.rs) | Principal enum, AuthService, principal_from_username and token clock/audience rules |
+| [jwt.rs](jwt.rs) | Header/Claims parsing and Ed25519 signature verification |
+| [subscribers.rs](subscribers.rs) | SubscriberConnections and atomic connection admission/release |
 
-Credential verification alone never transfers ownership. The broker activates ownership at ClientEstablished after successful CONNACK transmission. See the [protocol reference](../../../docs/protocol.md) for token encoding and the [broker adapter](../broker/README.md) for lifecycle.
+Principal::Subscriber contains the exact configured username and Arc<AccessPolicy>. Principal::Publisher contains a normalized uppercase public key. AuthService holds Arc<Config> and SubscriberConnections.
 
-See the parent [MQTT overview](../README.md) and
-[`AGENTS.md`](AGENTS.md) for security invariants.
+principal_from_username reconstructs the principal from a known session username; it does not verify a password or reserve a connection. Use it only with an identity already authenticated by the broker. It is not a public authentication API.
+
+## Subscriber path
+
+AuthService::authenticate first looks up the exact subscriber username. SubscriberConnections compares the supplied password against the configured bytes using subtle::ConstantTimeEq after checking length. It then locks Arc<Mutex<HashMap<String, HashSet<String>>>>, where each set contains exact connection-generation IDs. It checks the account limit and inserts the generation under the same lock. Releasing a generation is idempotent and removes empty account entries.
+
+Authentication failures must not reserve a slot or erase another generation. The adapter calls release on failed handshakes, disconnect and session termination, including MQTT 3.1.1 and MQTT 5.
+
+## Observer path
+
+The username must begin with v1_ and contain a 64-hex key. jwt::verify_token decodes two unpadded base64url JSON components and a hex-encoded 64-byte signature. Header alg/typ and publicKey binding are checked, and ed25519-dalek verifies the literal header.claims bytes. AuthService then checks exact configured audience and iat policy (300 seconds future skew; optional maximum age). JWT expiry is checked by the verifier.
+
+A successful result only identifies a publisher. Ownership activates in ClientEstablished after successful CONNACK send; pending authentication cannot invalidate an established observer. See [broker lifecycle](../broker/README.md). Never log credentials, JWTs or signing keys.
+
+Unit tests exercise credential failures, clock/audience validation and generation-specific subscriber release; wire tests cover actual handshake failures. Follow [AGENTS.md](AGENTS.md).

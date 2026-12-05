@@ -1,42 +1,55 @@
-# MQTT broker adapter
+# RMQTT broker adapter
 
-This module connects the pure [authentication](../auth/) and
-[policy](../policy/) layers to RMQTT sessions, hooks, routing, and retained
-storage.
+[MQTT implementation](../README.md) · [Architecture](../../../docs/architecture.md)
 
-## Runtime flow
-
-```text
-CONNECT   → authenticate → CONNACK send → ClientEstablished → ObserverRegistry
-SUBSCRIBE → policy check → RMQTT relation
-PUBLISH   → policy + status guard → local routing/retention
-                                  → Target MQTT / MeshCore.io
-REPLAY    → RetainAuthorize before enqueue
-DELIVERY  → BeforeDelivery (destination ACL + projection or drop) → client
-```
-
-Ordinary publishes and Last Wills share canonicalization, status freshness,
-and integration forwarding. Their protocol-specific denial behavior remains
-different: an ordinary observer publish can receive error JSON, while a denied
-Last Will is redirected to an internal sink and never reaches subscribers.
+This module binds the synchronous auth/policy/config modules to RMQTT's asynchronous sessions and hooks. It owns established observer identity, ingress side effects and recipient-specific delivery, but does not implement MQTT packet encoding or socket protocol state itself.
 
 ## Files
 
 | File | Responsibility |
 | --- | --- |
-| [`observer.rs`](observer.rs) | Single authoritative established-owner registry and generation-aware activation/release. |
-| [`hooks.rs`](hooks.rs) | RMQTT authentication, ACL, publish, delivery, and cleanup hooks. |
-| [`router.rs`](router.rs) | Applies principal visibility to RMQTT route relations. |
-| [`retained.rs`](retained.rs) | RAM-only MQTT retained storage with explicit MQTT 5 expiry. |
-| [`notifications.rs`](notifications.rs) | Observer denial delivery and tracked delayed disconnects. |
-| [`status_guard.rs`](status_guard.rs) | Rejects older per-observer status timestamps. |
-| [`heartbeat.rs`](heartbeat.rs) | Publishes the broker heartbeat immediately and periodically. |
+| [hooks.rs](hooks.rs) | MeshcoreHandler and RMQTT Handler registration |
+| [observer.rs](observer.rs) | ObserverRegistry and exact-generation lifecycle |
+| [router.rs](router.rs) | RoleRouter wraps DefaultRouter, filters candidate relations |
+| [retained.rs](retained.rs) | MemoryRetainStorage implements RetainStorage |
+| [status_guard.rs](status_guard.rs) | Per-key timestamp ordering |
+| [notifications.rs](notifications.rs) | Denial publication and tracked delayed closes |
+| [heartbeat.rs](heartbeat.rs) | Broker-originated periodic message |
 
-The registry is shared by routing, authorization and observer counts. Ownership is not assigned during credential verification. Final BeforeDelivery is mandatory for every outgoing PUBLISH, including replay and retransmission; early filters do not replace it. Redaction never changes stored data.
+## Hook lifecycle
 
-Retained values have no implicit topic cap or automatic 48-hour expiry. They
-are replaced or cleared only by incoming retained publishes, explicit message
-expiry, or process restart.
+| Hook | Decision |
+| --- | --- |
+| ClientAuthenticate | Verify credentials; reserve subscriber slot; no observer activation |
+| ClientEstablished | After CONNACK send, check session generation and activate observer registry |
+| HandshakeFailed | Release exact generation, no restoration of older ownership |
+| ClientSubscribeCheckAcl | Check subscription admission |
+| MessagePublishCheckAcl | Check ingress authorization (including denied paths) |
+| MessagePublish | Canonicalize, validate freshness, offer accepted original input to integrations; handle Wills |
+| RetainAuthorize | Check exact retained destination before enqueue; never project storage |
+| BeforeDelivery | Mandatory final authorization and recipient projection/drop |
+| ClientDisconnected / SessionTerminated | Idempotent exact-generation release |
 
-See [architecture](../../../docs/architecture.md) and the parent [MQTT overview](../README.md) and
-[`AGENTS.md`](AGENTS.md) for broker-runtime invariants.
+MeshcoreHandler shares Arc<Config>, AuthService, ServerContext, ObserverRegistry and optional integration handles. register installs the hooks before listener startup. transform_and_forward returns the canonical publication with its original RETAIN bit; only observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
+
+## Established ownership
+
+ObserverRegistry uses Arc<Mutex<HashMap<String, Id>>>. Id represents an exact connection generation, not merely client ID. activate atomically replaces/returns the displaced owner; release compares the full generation before removing. Routing, authorization and observer_count all derive from the same registry. Displaced sessions are kicked only after releasing locks, with exact-generation targeting.
+
+The post-CONNACK handler currently uses the RMQTT per-client try_lock, checks id_same and updates the registry inside its scope. It skips activation on contention. That is a known potential availability edge case, not evidence that every interleaving is safe; see [architecture limitations](../../../docs/architecture.md#limitations). Do not add a second ownership map or hold a synchronous lock across await.
+
+## Routing, retained storage and delivery
+
+RoleRouter delegates relation management to DefaultRouter and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so RetainAuthorize is a separate early check.
+
+MemoryRetainStorage has Arc<Inner> with a Tokio Mutex<State>. State uses a BTreeMap of topic to original Retain plus optional Instant deadline, and a BTreeSet of expiry keys. Expired entries are purged during storage operations. get scans matching entries; storage is not capped and never applies recipient redaction. maximum_entries tracks a high-water mark, not a capacity limit.
+
+BeforeDelivery calls delivery_decision with the destination Id and publication source. Unknown principal or disallowed concrete topic => Drop. Authorized observer => Unchanged. Subscriber projection error => Drop; unmatched rule => Unchanged; matched rule => Replace (possibly unchanged payload bytes, but User Properties, Response Topic and Correlation Data stripped). The vendored engine applies this gate before packet ID/inflight handling, including retransmissions. Original retained/queued input is preserved.
+
+## Other runtime state
+
+StatusGuard tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL and periodic cleanup; this is unrelated to retained message lifetime.
+
+HeartbeatPublisher uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
+
+Read [broker invariants](AGENTS.md), [wire tests](../../../tests/broker_core.rs) and [vendor verification](../../../docs/development.md#vendor-maintenance-and-release) before changing hooks or session semantics.
