@@ -310,24 +310,30 @@ fn validate_json_origin(
     let value: serde_json::Value = serde_json::from_slice(payload).map_err(|_| {
         denied_parsed(
             Code::PublishInvalidJson,
-            "Payload must be a JSON object with origin_id matching the authenticated public key.",
+            "Payload must be a JSON object.",
             parsed,
         )
     })?;
     let object = value.as_object().ok_or_else(|| {
         denied_parsed(
             Code::PublishInvalidJson,
-            "Payload must be a JSON object with origin_id matching the authenticated public key.",
+            "Payload must be a JSON object.",
             parsed,
         )
     })?;
-    let origin = object.get("origin_id").ok_or_else(|| {
-        denied_parsed(
+    // OffbandMesh packet envelopes omit origin_id: the authenticated
+    // topic already identifies the observer. Other message types (including
+    // signed polling envelopes) keep their existing identity requirement.
+    let Some(origin) = object.get("origin_id") else {
+        if parsed.subtopic == "packets" {
+            return Ok(());
+        }
+        return Err(denied_parsed(
             Code::PublishOriginMissing,
             "Message must contain origin_id matching the authenticated public key.",
             parsed,
-        )
-    })?;
+        ));
+    };
     if origin.is_null() || origin.as_str() == Some("") {
         return Err(denied_parsed(
             Code::PublishOriginMissing,

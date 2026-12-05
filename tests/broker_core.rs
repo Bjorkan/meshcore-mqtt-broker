@@ -709,7 +709,7 @@ async fn last_wills_follow_acl_takeover_and_neighbor_retention_contracts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
+async fn registered_offline_will_reaches_subscribers_and_integrations_after_online_status() {
     let sink = Arc::new(RecordingTarget::default());
     sink.connected.store(true, Ordering::Release);
     let target = TargetBridge::with_sink(sink.clone());
@@ -734,10 +734,15 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     )
     .await;
     assert_eq!(subscribe(&mut admin, 1, &topic).await, 0);
-    let mut observer = connect(broker.port, "status-owner", &username, &token).await;
-    let newer = format!(r#"{{"origin_id":"{public_key}","timestamp":2000}}"#);
+    let older = format!(r#"{{"origin_id":"{public_key}","status":"offline","timestamp":"2026-01-02T12:00:00+00:00"}}"#);
+    let mut observer = websocket(broker.port).await;
+    observer.send(Message::Binary(
+        mqtt_connect_with_will("status-owner", &username, &token, &topic, older.as_bytes(), true).into()
+    )).await.unwrap();
+    assert_eq!(read_packet(&mut observer).await, vec![0x20, 0x02, 0x00, 0x00]);
+    let newer = format!(r#"{{"origin_id":"{public_key}","status":"online","timestamp":"2026-01-02T12:05:00+00:00"}}"#);
     // MessagePublish precedes ACL in RMQTT. Calling just that hook must
-    // canonicalize, not mutate freshness or offer work to either integration.
+    // canonicalize, not offer work to either integration.
     let owner = session(&broker, "status-owner").await;
     let pre_acl: rmqtt::types::Publish = rmqtt::types::CodecPublish {
         topic: topic.to_ascii_lowercase().into(),
@@ -780,32 +785,21 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     assert_eq!(sink.writes.lock().unwrap().len(), 1);
     assert_eq!(meshcore.stats().ingress_pending, 1);
     observer.close(None).await.unwrap();
-
-    let older = format!(r#"{{"origin_id":"{public_key}","timestamp":1000}}"#);
-    let mut stale_will = websocket(broker.port).await;
-    stale_will
-        .send(Message::Binary(
-            mqtt_connect_with_will(
-                "stale-status-will",
-                &username,
-                &token,
-                &topic,
-                older.as_bytes(),
-                false,
-            )
-            .into(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        read_packet(&mut stale_will).await,
-        vec![0x20, 0x02, 0x00, 0x00]
-    );
-    stale_will.close(None).await.unwrap();
-    assert_no_packet(&mut admin).await;
-    sleep(Duration::from_millis(20)).await;
-    assert_eq!(sink.writes.lock().unwrap().len(), 1);
-    assert_eq!(meshcore.stats().ingress_pending, 1);
+    assert_eq!(decode_publish(&read_packet(&mut admin).await), (topic.clone(), older.as_bytes().to_vec()));
+    for _ in 0..100 {
+        if sink.writes.lock().unwrap().len() == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(sink.writes.lock().unwrap().as_slice(), &[
+        (topic.clone(), newer.as_bytes().to_vec(), false),
+        (topic.clone(), older.as_bytes().to_vec(), true),
+    ]);
+    assert_eq!(meshcore.stats().ingress_pending, 2);
+    let mut late = connect(broker.port, "will-replay", "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
+    assert_eq!(decode_publish(&read_packet(&mut late).await), (topic, older.into_bytes()));
     target.stop().await;
     meshcore.stop().await;
 }
@@ -1231,86 +1225,18 @@ async fn heartbeat_publishes_immediately_then_periodically_per_role() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_status_is_denied_with_code_and_never_delivered() {
+async fn observer_status_is_forwarded_without_interpreting_device_timestamps() {
     let broker = start_broker().await;
-    let (public_key, token) = observer_identity();
-    let mut observer = connect(
-        broker.port,
-        "stale-observer",
-        &format!("v1_{public_key}"),
-        &token,
-    )
-    .await;
-    let mut full = connect(broker.port, "stale-full", "full", broker.password.as_str()).await;
-    assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
-    assert_eq!(
-        subscribe(
-            &mut observer,
-            1,
-            &format!("meshcore/STO/{public_key}/error")
-        )
-        .await,
-        0
-    );
-
-    let status_topic = format!("meshcore/STO/{public_key}/status");
-    let status =
-        |timestamp: &str| format!(r#"{{"origin_id":"{public_key}","timestamp":"{timestamp}"}}"#);
-
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-02T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
-
-    // Equal device timestamps are accepted, not rejected.
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-02T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
-
-    // An older device timestamp is denied with PUBLISH_STALE_STATUS on the
-    // observer error topic; the stale packet itself is never delivered.
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-01T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (error_topic, error_payload) = decode_publish(&read_packet(&mut observer).await);
-    assert_eq!(error_topic, format!("meshcore/STO/{public_key}/error"));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&error_payload).unwrap()["code"],
-        "PUBLISH_STALE_STATUS"
-    );
-    assert_no_packet(&mut full).await;
-
-    // Missing timestamps skip the guard and are delivered.
-    publish(
-        &mut observer,
-        &status_topic,
-        format!(r#"{{"origin_id":"{public_key}"}}"#).as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
-
-    // A newer device timestamp recovers acceptance.
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-03T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
+    let (key, token) = observer_identity();
+    let mut observer = connect(broker.port, "clock-observer", &format!("v1_{key}"), &token).await;
+    let mut full = connect(broker.port, "clock-full", "full", broker.password.as_str()).await;
+    let topic = format!("meshcore/STO/{key}/status");
+    assert_eq!(subscribe(&mut full, 1, &topic).await, 0);
+    for timestamp in [serde_json::json!("2026-01-02T00:00:00Z"), serde_json::json!("2026-01-01T00:00:00Z"), serde_json::json!(null), serde_json::json!("unrecognized")] {
+        let payload = serde_json::json!({"origin_id":key,"timestamp":timestamp}).to_string();
+        publish(&mut observer, &topic, payload.as_bytes()).await;
+        assert_eq!(decode_publish(&read_packet(&mut full).await), (topic.clone(), payload.into_bytes()));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,7 +1,6 @@
 use super::notifications::DenialNotifier;
 use super::observer::ObserverRegistry;
 use super::router::DENIED_WILL_SINK_TOPIC;
-use super::status_guard::StatusGuard;
 use crate::config::{Config, MAX_TOPIC_LEVELS, Projection, topic_levels};
 use crate::meshcore_io::MeshcoreIoRuntime;
 use crate::mqtt::auth::{AuthService, Principal, principal_from_username};
@@ -28,7 +27,6 @@ pub struct MeshcoreHandler {
     observers: ObserverRegistry,
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
-    status_guard: StatusGuard,
     notifications: DenialNotifier,
 }
 
@@ -41,7 +39,6 @@ impl MeshcoreHandler {
             observers,
             target: None,
             meshcore_io: None,
-            status_guard: StatusGuard::new(),
             notifications: DenialNotifier::new(scx.clone()),
         }
     }
@@ -102,7 +99,6 @@ impl MeshcoreHandler {
             publish.payload.as_ref(),
             publish.retain,
         )?;
-        self.validate_status(principal, publish)?;
 
         let mut changed = publish.clone();
         changed.topic = allowed.topic.into();
@@ -221,29 +217,6 @@ impl MeshcoreHandler {
         }
     }
 
-    fn validate_status(
-        &self,
-        principal: &Principal,
-        publish: &Publish,
-    ) -> Result<(), ObserverError> {
-        let Principal::Publisher { public_key } = principal else {
-            return Ok(());
-        };
-        let Some(parsed) = parse_meshcore_topic(publish.topic.as_ref()) else {
-            return Ok(());
-        };
-        if !parsed.subtopic.eq_ignore_ascii_case("status") {
-            return Ok(());
-        }
-        self.status_guard
-            .accept_status(public_key, publish.payload.as_ref())
-            .map_err(|mut error| {
-                error.topic = Some(String::from_utf8_lossy(publish.topic.as_bytes()).into_owned());
-                error.iata = Some(parsed.iata);
-                error
-            })
-    }
-
     pub async fn stop_delayed_closes(&self) {
         self.notifications.stop().await;
     }
@@ -354,20 +327,6 @@ impl Handler for MeshcoreHandler {
                     publish.retain,
                 ) {
                     Ok(_) => {
-                        // Reject status messages whose
-                        // device timestamp is older than the newest accepted
-                        // one per public key, before routing or forwarding.
-                        if let Err(error) = self.validate_status(&principal, publish) {
-                            tracing::warn!(client = %session.id, code = %error.code, topic = %publish.topic, "publish denied");
-                            self.notifications.notify(session, &principal, &error).await;
-                            return (
-                                false,
-                                Some(HookResult::PublishAclResult(PublishAclResult::rejected(
-                                    false,
-                                    Some(error.reason().into()),
-                                ))),
-                            );
-                        }
                         // RMQTT invokes MessagePublish before ACL. Only this
                         // acceptance point may update outbound integrations.
                         self.forward_accepted(&principal, publish);
@@ -422,13 +381,13 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::MessagePublish(Some(_), _, publish) => {
                 // This hook precedes ACL and is only a canonicalizer for
-                // ordinary publishes. No ownership decision, status mutation
+                // ordinary publishes. No ownership decision
                 // or integration side effect is allowed here. An unparseable
                 // topic is left intact for the ACL to reject with its code.
                 if topic_levels(publish.topic.as_ref()) <= MAX_TOPIC_LEVELS
                     && let Some(parsed) = parse_meshcore_topic(publish.topic.as_ref())
                 {
-                    let mut changed = publish.clone();
+                    let mut changed = (*publish).clone();
                     changed.topic = normalized_topic(&parsed).into();
                     (false, Some(HookResult::Publish(changed)))
                 } else {
