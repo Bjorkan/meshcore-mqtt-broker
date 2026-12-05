@@ -126,19 +126,24 @@ pub struct SessionTx {
     #[cfg(feature = "debug")]
     scx: ServerContext,
     tx: Arc<std::sync::Mutex<futures::channel::mpsc::Sender<Message>>>,
+    // One reserved kick slot, independent of data saturation. Entry locks
+    // serialize kick requests; no second general-purpose delivery queue.
+    kick: Arc<std::sync::Mutex<futures::channel::mpsc::Sender<Message>>>,
 }
 
 impl SessionTx {
     pub fn new(
         capacity: usize,
         #[cfg(feature = "debug")] scx: ServerContext,
-    ) -> (Self, Rx) {
+    ) -> (Self, Rx, Rx) {
         let (tx, rx) = futures::channel::mpsc::channel(capacity);
+        let (kick, kick_rx) = futures::channel::mpsc::channel(0);
         (Self {
             tx: Arc::new(std::sync::Mutex::new(tx)),
+            kick: Arc::new(std::sync::Mutex::new(kick)),
             #[cfg(feature = "debug")]
             scx,
-        }, rx)
+        }, rx, kick_rx)
     }
 
     #[inline]
@@ -151,7 +156,8 @@ impl SessionTx {
         &self,
         msg: Message,
     ) -> std::result::Result<(), futures::channel::mpsc::TrySendError<Message>> {
-        match self.tx.lock().expect("session sender lock").try_send(msg) {
+        let sender = if matches!(&msg, Message::Kick(..)) { &self.kick } else { &self.tx };
+        match sender.lock().expect("session sender lock").try_send(msg) {
             Ok(()) => {
                 #[cfg(feature = "debug")]
                 self.scx.stats.debug_session_channels.inc();

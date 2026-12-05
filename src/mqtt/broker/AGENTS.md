@@ -27,3 +27,5 @@ Pass the authenticated exact connection generation to MeshCore.io on both ordina
 Compare exact `Id` values directly for observer ownership; schedule at most one denial-close task per generation. Keep the listener's implicit expiry disabled and preserve explicit MQTT 5 expiry, bounded RMQTT sessions/mailbox, and typed retained quota rejection. Nonzero observer Will Delay is rejected at CONNECT; zero is immediate. Do not retain historical ownership for delayed Wills.
 
 Retained replay admission runs in the owning session task and preserves original creation time. No detached per-SUBSCRIBE replay tasks.
+
+Keep one reserved kick control slot independent of data saturation. Close mailbox admission before draining for takeover; restore pending inflight entries and offline backlog in existing queues, not in the mailbox.

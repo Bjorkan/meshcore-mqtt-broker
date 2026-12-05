@@ -1720,7 +1720,7 @@ async fn session_limit_counts_offline_sessions() {
 #[tokio::test]
 async fn session_mailbox_is_bounded_across_sender_clones() {
     use rmqtt::types::{Message as SessionMessage, Reason, SessionTx};
-    let (tx, mut rx) = SessionTx::new(1);
+    let (tx, mut rx, mut kick_rx) = SessionTx::new(1);
     let mut accepted = 0;
     for _ in 0..10 {
         match tx
@@ -1735,6 +1735,10 @@ async fn session_mailbox_is_bounded_across_sender_clones() {
         }
     }
     assert!((1..=2).contains(&accepted));
+    let (reply, _ack) = tokio::sync::oneshot::channel();
+    let id = rmqtt::types::Id::from(0, "mailbox-test".into());
+    assert!(tx.try_send(SessionMessage::Kick(reply, id, true, false)).is_ok());
+    assert!(matches!(kick_rx.next().await, Some(SessionMessage::Kick(..))));
     for _ in 0..accepted {
         assert!(rx.next().await.is_some());
     }
@@ -4475,4 +4479,32 @@ async fn stale_observer_handshake_cannot_steal_ownership() {
         decode_publish(&read_packet(&mut watcher).await),
         (topic, payload.into_bytes())
     );
+}
+
+#[tokio::test]
+async fn restored_inflight_respects_new_credit_and_keeps_packet_ids() {
+    use rmqtt::inflight::{MomentStatus, OutInflight, OutInflightMessage};
+    use rmqtt::types::From;
+    use rmqtt::codec::types::QoS;
+    let mut window = OutInflight::new(1, 0, 0);
+    let from = From::from_system(rmqtt::types::Id::from(0, "source".into()));
+    let mut messages = Vec::new();
+    for id in 1..=3 {
+        let mut publish = local_publish("heartbeat/", QoS::ExactlyOnce, b"old");
+        publish.packet_id = std::num::NonZeroU16::new(id);
+        messages.push(OutInflightMessage::new(MomentStatus::UnComplete, from.clone(), publish));
+    }
+    window.restore(messages);
+    assert_eq!(window.len(), 3);
+    assert!(window.has_credit());
+    assert!(![1, 2, 3].contains(&window.next_id().unwrap()));
+    for id in 1..=3 {
+        let replay = window.pop_resume().unwrap();
+        assert_eq!(replay.publish.packet_id.unwrap().get(), id);
+        window.push_back(replay);
+        assert!(window.pop_resume().is_none());
+        assert!(!window.has_credit());
+        assert!(window.remove(&id).is_some());
+    }
+    assert!(window.is_empty());
 }

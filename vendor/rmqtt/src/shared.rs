@@ -484,7 +484,7 @@ impl Entry for LockEntry {
             let (tx, rx) = oneshot::channel();
             let sent = peer_tx.try_send(Message::Kick(tx, self.id.clone(), clean_start, is_admin));
             if sent.as_ref().is_err_and(|error| error.is_full()) {
-                return Err(anyhow!("session mailbox full; kick not enqueued"));
+                return Err(anyhow!("session kick already pending"));
             }
             if sent.is_ok() {
                 match tokio::time::timeout(Duration::from_secs(5), rx).await {
@@ -506,6 +506,8 @@ impl Entry for LockEntry {
                             self.id,
                             self.session().map(|s| s.id.clone())
                         );
+                        // A timed-out request must not detach a live generation.
+                        return Err(anyhow!("session kick timed out"));
                     }
                 }
             }
