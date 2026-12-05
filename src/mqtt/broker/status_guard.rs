@@ -3,7 +3,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-/// Mirrors the legacy stale-status guard: a status message whose device
+/// A status message whose device
 /// timestamp is older than the newest accepted one for the same public key
 /// is rejected with `PUBLISH_STALE_STATUS`. Equal timestamps are accepted
 /// (two observers may legitimately re-send the same device timestamp).
@@ -58,7 +58,7 @@ impl StatusGuard {
         };
         let key = public_key.to_ascii_uppercase();
         let mut state = self.state.lock().expect("status guard lock");
-        // Sweep amortized over the legacy hourly cadence: entry age is
+        // Sweep once per minute: entry age is
         // measured from broker receipt time, never the device timestamp,
         // so a slow device clock cannot expire the record early.
         if now.saturating_sub(state.last_sweep_at) >= SWEEP_INTERVAL_MS {
@@ -113,10 +113,8 @@ impl Default for StatusGuard {
     }
 }
 
-/// Extract a device timestamp the same way the legacy broker did:
-/// JSON numbers are epoch milliseconds, strings are ISO-8601 dates
-/// (`new Date(raw).getTime()`). Invalid or non-positive values skip the
-/// guard and are accepted without being recorded.
+/// The freshness contract is positive epoch milliseconds or RFC 3339.
+/// Missing, unsupported or non-positive values skip the guard.
 fn device_timestamp(payload: &[u8]) -> Option<i64> {
     let value: Value = serde_json::from_slice(payload).ok()?;
     let raw = value.get("timestamp")?;
@@ -131,33 +129,11 @@ fn device_timestamp(payload: &[u8]) -> Option<i64> {
 }
 
 fn parse_timestamp(text: &str) -> Option<i64> {
-    use time::OffsetDateTime;
-    use time::format_description::well_known::{Rfc2822, Rfc3339};
-
-    // Explicit offsets take precedence; RFC 2822 also permits "GMT".
-    let parsed = OffsetDateTime::parse(text, &Rfc3339)
-        .ok()
-        .or_else(|| OffsetDateTime::parse(text, &Rfc2822).ok())
-        .or_else(|| {
-            // Legacy observers send ISO dates and offset-less datetimes.
-            // Interpret these as UTC, independent of the host timezone.
-            // Numeric strings must never be interpreted as epoch milliseconds.
-            if !text.is_ascii() {
-                return None;
-            }
-            let utc = if text.len() == 10 {
-                format!("{text}T00:00:00Z")
-            } else if text.as_bytes().get(10) == Some(&b'T') {
-                format!("{text}Z")
-            } else if text.as_bytes().get(10) == Some(&b' ') {
-                format!("{}T{}Z", &text[..10], &text[11..])
-            } else {
-                return None;
-            };
-            OffsetDateTime::parse(&utc, &Rfc3339).ok()
-        })?;
-    // Floor division preserves the old timestamp_millis() behavior for
-    // timestamps before 1970 as well as positive timestamps.
+    let parsed = time::OffsetDateTime::parse(
+        text,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
     i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
 }
 
@@ -183,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_equal_and_older_timestamps_follow_the_legacy_policy() {
+    fn newer_equal_and_older_timestamps_follow_freshness_policy() {
         let guard = StatusGuard::new();
         assert!(
             guard
@@ -264,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_strings_cover_javascript_date_formats_used_by_observers() {
+    fn rfc3339_timestamps_with_offsets_are_equivalent() {
         let expected = time::OffsetDateTime::parse(
             "2026-01-02T03:04:05Z",
             &time::format_description::well_known::Rfc3339,
@@ -275,30 +251,23 @@ mod tests {
         for value in [
             "2026-01-02T03:04:05Z",
             "2026-01-02T03:04:05+00:00",
-            "2026-01-02T03:04:05",
-            "2026-01-02 03:04:05",
-            "Fri, 02 Jan 2026 03:04:05 GMT",
             "2026-01-02T05:04:05+02:00",
             "2026-01-02T02:04:05-01:00",
         ] {
             assert_eq!(parse_timestamp(value), Some(expected), "{value}");
         }
-        assert_eq!(
-            parse_timestamp("2026-01-02"),
-            Some(
-                time::OffsetDateTime::parse(
-                    "2026-01-02T00:00:00Z",
-                    &time::format_description::well_known::Rfc3339,
-                )
-                .unwrap()
-                .unix_timestamp_nanos()
-                .div_euclid(1_000_000) as i64
-            )
-        );
+        for unsupported in [
+            "2026-01-02",
+            "2026-01-02T03:04:05",
+            "2026-01-02 03:04:05",
+            "Fri, 02 Jan 2026 03:04:05 GMT",
+        ] {
+            assert_eq!(parse_timestamp(unsupported), None, "{unsupported}");
+        }
     }
 
     #[test]
-    fn fractional_seconds_and_invalid_dates_match_the_legacy_guard() {
+    fn fractional_seconds_and_invalid_dates_follow_rfc3339() {
         let expected = time::OffsetDateTime::parse(
             "2026-01-02T03:04:05.123Z",
             &time::format_description::well_known::Rfc3339,
@@ -310,8 +279,6 @@ mod tests {
             "2026-01-02T03:04:05.123Z",
             "2026-01-02T03:04:05.123+00:00",
             "2026-01-02T05:04:05.123+02:00",
-            "2026-01-02T03:04:05.123",
-            "2026-01-02 03:04:05.123",
         ] {
             assert_eq!(parse_timestamp(value), Some(expected), "{value}");
         }
@@ -327,9 +294,7 @@ mod tests {
 
     #[test]
     fn numeric_timestamp_strings_are_not_epoch_millis() {
-        // JavaScript `new Date("1700000000000").getTime()` is NaN, so the
-        // legacy guard skipped numeric strings instead of treating them as
-        // epoch milliseconds. Only JSON numbers carry that meaning.
+        // Only JSON numbers carry epoch-millisecond meaning.
         assert_eq!(parse_timestamp("1700000000000"), None);
         assert_eq!(parse_timestamp("42"), None);
         assert_eq!(parse_timestamp("0"), None);
@@ -344,9 +309,7 @@ mod tests {
                 .accept_status_at(KEY, &status(Value::from("2026-01-02T00:00:00.000Z")), 1_000)
                 .is_ok()
         );
-        // The numeric string is an earlier epoch value (2023-11-14); the
-        // legacy broker skipped it as an Invalid Date rather than rejecting
-        // it as stale, so it must still be accepted here.
+        // Unsupported timestamp strings do not modify freshness history.
         assert!(
             guard
                 .accept_status_at(KEY, &status(Value::from("1700000000000")), 2_000)

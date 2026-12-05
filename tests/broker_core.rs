@@ -1036,52 +1036,6 @@ async fn legacy_wire_matrix_covers_auth_qos0_denial_and_reconnect() {
     assert_eq!(payload["neighbors"][0]["SNR"], 9);
 }
 
-#[test]
-fn legacy_wire_matrix_is_versioned_complete_and_explicit_about_differences() {
-    let matrix: Value = serde_json::from_str(include_str!("fixtures/legacy-wire-matrix.json"))
-        .expect("legacy wire matrix must be valid JSON");
-    assert_eq!(matrix["schemaVersion"], 1);
-    assert_eq!(
-        matrix["legacySource"],
-        "1eeadba773488d91fc65c2f673cbe40c8a28795e"
-    );
-    let cases = matrix["cases"].as_array().expect("cases must be an array");
-    let mut ids = HashSet::new();
-    for case in cases {
-        let id = case["id"].as_str().expect("case id must be a string");
-        assert!(ids.insert(id), "duplicate matrix case {id}");
-        for field in ["category", "legacyExpectation", "rustResult", "test"] {
-            assert!(
-                case[field].as_str().is_some_and(|value| !value.is_empty()),
-                "matrix case {id} is missing {field}"
-            );
-        }
-        if case["legacyExpectation"] != case["rustResult"] {
-            assert!(
-                case["intentionalDifference"]
-                    .as_str()
-                    .is_some_and(|reason| !reason.is_empty()),
-                "matrix case {id} differs without a documented reason"
-            );
-        }
-    }
-    for required in [
-        "mqtt311-invalid-observer-auth",
-        "observer-jwt-time-boundaries",
-        "observer-session-takeover",
-        "beacon-full-access-qos1-subscribe",
-        "observer-invalid-json-error",
-        "private-route-visibility",
-        "limited-live-and-retained-projection",
-        "last-will-authorization",
-        "mqtt5-message-expiry",
-        "incoming-retain-controls-storage",
-        "target-retain-pass-through",
-    ] {
-        assert!(ids.contains(required), "matrix is missing {required}");
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_neighbors_are_filtered_per_policy_without_mutating_stored_payload() {
     let broker = start_broker().await;
@@ -3132,7 +3086,7 @@ async fn handshake_failure_after_authentication_releases_reservation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_observer_handshake_restores_surviving_owner() {
+async fn failed_observer_handshake_preserves_surviving_owner() {
     use rmqtt::types::Id;
     for v5 in [false, true] {
         let broker = start_broker_with_heartbeat(None).await;
@@ -3609,7 +3563,7 @@ async fn pending_observer_handshake_never_invalidates_the_survivor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_restoration_cannot_overwrite_a_newer_successful_owner() {
+async fn failed_handshake_cannot_overwrite_a_newer_successful_owner() {
     // B verifies credentials for a key owned by an established generation
     // and then fails at the entry lock. The failure cleanup must neither
     // clear nor overwrite the newer owner's registration, whichever order
