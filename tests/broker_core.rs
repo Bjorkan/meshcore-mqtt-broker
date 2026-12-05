@@ -1737,8 +1737,14 @@ async fn session_mailbox_is_bounded_across_sender_clones() {
     assert!((1..=2).contains(&accepted));
     let (reply, _ack) = tokio::sync::oneshot::channel();
     let id = rmqtt::types::Id::from(0, "mailbox-test".into());
-    assert!(tx.try_send(SessionMessage::Kick(reply, id, true, false)).is_ok());
-    assert!(matches!(kick_rx.next().await, Some(SessionMessage::Kick(..))));
+    assert!(
+        tx.try_send(SessionMessage::Kick(reply, id, true, false))
+            .is_ok()
+    );
+    assert!(matches!(
+        kick_rx.next().await,
+        Some(SessionMessage::Kick(..))
+    ));
     for _ in 0..accepted {
         assert!(rx.next().await.is_some());
     }
@@ -4483,16 +4489,20 @@ async fn stale_observer_handshake_cannot_steal_ownership() {
 
 #[tokio::test]
 async fn restored_inflight_respects_new_credit_and_keeps_packet_ids() {
+    use rmqtt::codec::types::QoS;
     use rmqtt::inflight::{MomentStatus, OutInflight, OutInflightMessage};
     use rmqtt::types::From;
-    use rmqtt::codec::types::QoS;
     let mut window = OutInflight::new(1, 0, 0);
     let from = From::from_system(rmqtt::types::Id::from(0, "source".into()));
     let mut messages = Vec::new();
     for id in 1..=3 {
         let mut publish = local_publish("heartbeat/", QoS::ExactlyOnce, b"old");
         publish.packet_id = std::num::NonZeroU16::new(id);
-        messages.push(OutInflightMessage::new(MomentStatus::UnComplete, from.clone(), publish));
+        messages.push(OutInflightMessage::new(
+            MomentStatus::UnComplete,
+            from.clone(),
+            publish,
+        ));
     }
     window.restore(messages);
     assert_eq!(window.len(), 3);
