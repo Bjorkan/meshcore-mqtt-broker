@@ -435,7 +435,9 @@ impl MeshcoreIoRuntime {
             | PosterResult::DryRun) => {
                 self.finish_completed(&row.job, result);
             }
-            PosterResult::Retry(_error) if row.attempt_count < self.inner.config.attempts.max(1) => {
+            PosterResult::Retry(_error)
+                if row.attempt_count < self.inner.config.attempts.max(1) =>
+            {
                 self.schedule_retry(&row.job.node_public_key)
             }
             PosterResult::Retry(error) => self.finish_dropped(&row.job.node_public_key, &error),

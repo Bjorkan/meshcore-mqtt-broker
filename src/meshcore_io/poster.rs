@@ -53,7 +53,9 @@ impl MeshcorePoster for HttpMeshcorePoster {
             .await
         {
             Ok(response) => response,
-            Err(error) => return PosterResult::Retry(format_error(&error.without_url().to_string())),
+            Err(error) => {
+                return PosterResult::Retry(format_error(&error.without_url().to_string()));
+            }
         };
         let status = response.status();
         if response
@@ -67,7 +69,9 @@ impl MeshcorePoster for HttpMeshcorePoster {
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(error) => return PosterResult::Retry(format_error(&error.without_url().to_string())),
+                Err(error) => {
+                    return PosterResult::Retry(format_error(&error.without_url().to_string()));
+                }
             };
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return PosterResult::Retry("Meshcore.io response body exceeds 64 KiB".into());
@@ -91,7 +95,11 @@ fn classify_response(status: reqwest::StatusCode, text: &str) -> PosterResult {
         || status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429;
     // Only the status and API code are needed for operational diagnosis.
     // Avoid retaining or logging arbitrary remote response bodies.
-    let reason = format!("HTTP {}: {}", status.as_u16(), format_error(code.unwrap_or("no API code")));
+    let reason = format!(
+        "HTTP {}: {}",
+        status.as_u16(),
+        format_error(code.unwrap_or("no API code"))
+    );
     if permanent {
         PosterResult::PermanentlyRejected(reason)
     } else {
