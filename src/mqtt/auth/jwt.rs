@@ -1,6 +1,6 @@
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 use base64::Engine;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -79,7 +79,7 @@ pub(super) fn verify_token(
         ObserverError::new(Code::AuthInvalidPublicKey, "Invalid Ed25519 public key.")
     })?;
     verifying_key
-        .verify(
+        .verify_strict(
             format!("{}.{}", parts[0], parts[1]).as_bytes(),
             &Signature::from_bytes(&signature_bytes),
         )
@@ -90,4 +90,24 @@ pub(super) fn verify_token(
             )
         })?;
     Ok(claims)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weak_ed25519_key_cannot_authenticate() {
+        let mut weak = [0u8; 32];
+        weak[0] = 1;
+        let key = hex::encode(weak);
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"publicKey": key, "iat": 100}).to_string());
+        let mut signature = [0u8; 64];
+        signature[0] = 1;
+        let token = format!("{header}.{claims}.{}", hex::encode(signature));
+        assert!(verify_token(&token, &key, 100).is_err());
+    }
 }

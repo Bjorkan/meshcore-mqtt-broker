@@ -1,4 +1,4 @@
-//! In-memory MQTT retained-message store, with no implicit topic cap or TTL.
+//! Bounded in-memory MQTT retained-message store without implicit TTL or eviction.
 //! A message remains until overwritten, explicitly cleared, expired by an
 //! optional MQTT 5 Message Expiry Interval, or the broker process restarts.
 use async_trait::async_trait;
@@ -7,6 +7,7 @@ use rmqtt::retain::RetainStorage;
 use rmqtt::topic::Topic;
 use rmqtt::types::{FromType, Retain, TopicFilter, TopicName};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Write};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ pub struct MemoryRetainStorage {
 struct Inner {
     scx: ServerContext,
     state: Mutex<State>,
+    limits: Limits,
 }
 
 #[derive(Default)]
@@ -28,15 +30,100 @@ struct State {
     entries: BTreeMap<String, Entry>,
     expirations: BTreeSet<(Instant, String)>,
     maximum_entries: usize,
+    used_bytes: usize,
+    owners: BTreeMap<String, usize>,
+    capacity_rejections: u64,
 }
 
 #[derive(Clone)]
 struct Entry {
     retain: Retain,
     expires_at: Option<Instant>,
+    charge: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedStats {
+    pub entries: usize,
+    pub accounted_bytes: usize,
+    pub max_accounted_bytes: usize,
+    pub capacity_rejections: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    bytes: usize,
+    owner_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            bytes: 64 * 1024 * 1024,
+            owner_bytes: 4 * 1024 * 1024,
+        }
+    }
+}
+
+// Use the target observer key, not client ID or IATA, for quota isolation.
+// Production topics are canonicalized and authorized before this store.
+fn scope(topic: &str) -> &str {
+    topic
+        .strip_prefix("meshcore/")
+        .and_then(|suffix| suffix.split('/').nth(1))
+        .unwrap_or(topic)
+}
+
+// Account for payload, identity, MQTT properties and metadata without a
+// temporary serialized allocation. This is a conservative budget estimate,
+// not a promise about allocator RSS or queued copies outside this store.
+#[derive(Default)]
+struct SizeWriter(usize);
+
+impl Write for SizeWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(data.len());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn charge(topic: &str, retain: &Retain) -> rmqtt::Result<usize> {
+    let mut size = SizeWriter::default();
+    serde_json::to_writer(&mut size, retain)?;
+    Ok(size
+        .0
+        .saturating_add(512)
+        .saturating_add(topic.len().saturating_mul(2)))
 }
 
 impl State {
+    fn remove(&mut self, topic: &str) {
+        let Some(old) = self.entries.remove(topic) else {
+            return;
+        };
+        if let Some(deadline) = old.expires_at {
+            self.expirations.remove(&(deadline, topic.to_owned()));
+        }
+        self.used_bytes -= old.charge;
+        let key = scope(topic);
+        let used = self.owners.get_mut(key).expect("retained owner usage");
+        *used -= old.charge;
+        if *used == 0 {
+            self.owners.remove(key);
+        }
+    }
+
+    fn fits(&self, topic: &str, charge: usize, limits: Limits) -> bool {
+        let old_charge = self.entries.get(topic).map_or(0, |entry| entry.charge);
+        let used = self.owners.get(scope(topic)).copied().unwrap_or_default();
+        (self.used_bytes - old_charge).saturating_add(charge) <= limits.bytes
+            && (used - old_charge).saturating_add(charge) <= limits.owner_bytes
+    }
+
     fn purge_expired(&mut self, now: Instant) {
         while let Some((deadline, _)) = self.expirations.first() {
             if *deadline > now {
@@ -51,7 +138,7 @@ impl State {
                 .get(&topic)
                 .is_some_and(|entry| entry.expires_at == Some(deadline))
             {
-                self.entries.remove(&topic);
+                self.remove(&topic);
             }
         }
     }
@@ -59,11 +146,27 @@ impl State {
 
 impl MemoryRetainStorage {
     pub fn new(scx: ServerContext) -> Self {
+        Self::with_limits(scx, Limits::default())
+    }
+
+    fn with_limits(scx: ServerContext, limits: Limits) -> Self {
         Self {
             inner: Arc::new(Inner {
                 scx,
                 state: Mutex::new(State::default()),
+                limits,
             }),
+        }
+    }
+
+    pub async fn stats(&self) -> RetainedStats {
+        let mut state = self.inner.state.lock().await;
+        state.purge_expired(Instant::now());
+        RetainedStats {
+            entries: state.entries.len(),
+            accounted_bytes: state.used_bytes,
+            max_accounted_bytes: self.inner.limits.bytes,
+            capacity_rejections: state.capacity_rejections,
         }
     }
 
@@ -93,27 +196,57 @@ impl RetainStorage for MemoryRetainStorage {
         if !matches!(retain.from.typ(), FromType::Custom | FromType::LastWill) {
             return Ok(());
         }
+        let topic_str = <TopicName as AsRef<str>>::as_ref(topic);
+        let clear = retain.publish.payload.is_empty();
+        let size = if clear {
+            0
+        } else {
+            charge(topic_str, &retain)?
+        };
         let mut state = self.inner.state.lock().await;
         state.purge_expired(Instant::now());
-        let topic_str = <TopicName as AsRef<str>>::as_ref(topic);
-        if let Some(old) = state.entries.get(topic_str)
-            && let Some(deadline) = old.expires_at
-        {
-            state.expirations.remove(&(deadline, topic_str.to_owned()));
+        if clear {
+            // A clear must remain possible even when every budget is full.
+            state.remove(topic_str);
+            return Ok(());
         }
-        if retain.publish.payload.is_empty() {
-            // MQTT 3.1.1 / 5: a retained zero-byte publish deletes the value.
-            state.entries.remove(topic_str);
-        } else {
-            let expires_at = expiry_interval.map(|period| Instant::now() + period);
-            if let Some(deadline) = expires_at {
-                state.expirations.insert((deadline, topic_str.to_owned()));
+        if !state.fits(topic_str, size, self.inner.limits) {
+            state.capacity_rejections += 1;
+            if state.capacity_rejections.is_power_of_two() {
+                tracing::warn!(
+                    rejections = state.capacity_rejections,
+                    entries = state.entries.len(),
+                    accounted_bytes = state.used_bytes,
+                    "retained storage quota exceeded"
+                );
             }
-            state
-                .entries
-                .insert(topic_str.to_owned(), Entry { retain, expires_at });
-            state.maximum_entries = state.maximum_entries.max(state.entries.len());
+            return Err(rmqtt::net::MqttError::PublishAckReason(
+                rmqtt::codec::v5::PublishAckReason::QuotaExceeded,
+                "Retained storage quota exceeded".into(),
+            )
+            .into());
         }
+        // Check before replacing so rejected writes cannot erase an old
+        // value or its expiry index.
+        state.remove(topic_str);
+        // RMQTT's zero default denotes no implicit expiry.
+        let expires_at = expiry_interval
+            .filter(|period| !period.is_zero())
+            .map(|period| Instant::now() + period);
+        if let Some(deadline) = expires_at {
+            state.expirations.insert((deadline, topic_str.to_owned()));
+        }
+        state.used_bytes += size;
+        *state.owners.entry(scope(topic_str).to_owned()).or_default() += size;
+        state.entries.insert(
+            topic_str.to_owned(),
+            Entry {
+                retain,
+                expires_at,
+                charge: size,
+            },
+        );
+        state.maximum_entries = state.maximum_entries.max(state.entries.len());
         Ok(())
     }
 
@@ -194,7 +327,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_values_have_no_implicit_topic_cap_or_ttl() {
+    async fn retained_values_support_more_than_the_old_10000_topic_limit() {
         let scx = ServerContext::new().build().await;
         let store = MemoryRetainStorage::new(scx);
         for index in 0..10_010 {
@@ -206,6 +339,125 @@ mod tests {
         }
         assert_eq!(store.count().await, 10_010);
         assert_eq!(store.max().await, 10_010);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_preserves_existing_values_and_releases_on_clear_or_expiry() {
+        let scx = ServerContext::new().build().await;
+        let a = TopicName::from("meshcore/STO/A/status");
+        let same_owner = TopicName::from("meshcore/GOT/A/packets");
+        let b = TopicName::from("meshcore/STO/B/status");
+        let c = TopicName::from("meshcore/STO/C/status");
+        // The serialized identity can vary slightly with its timestamp.
+        // Leave headroom for one value per owner but never two.
+        let budget = [a.as_ref(), same_owner.as_ref(), b.as_ref(), c.as_ref()]
+            .into_iter()
+            .map(|topic: &str| charge(topic, &client_retain(topic, b"value")).unwrap())
+            .max()
+            .unwrap()
+            + 16;
+        let store = MemoryRetainStorage::with_limits(
+            scx,
+            Limits {
+                bytes: 2 * budget,
+                owner_bytes: budget,
+            },
+        );
+        store
+            .set(&a, client_retain(a.as_ref(), b"old"), None)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set(
+                    &same_owner,
+                    client_retain(same_owner.as_ref(), b"other"),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        store
+            .set(&a, client_retain(a.as_ref(), b"new"), None)
+            .await
+            .unwrap();
+        store
+            .set(
+                &b,
+                client_retain(b.as_ref(), b"value"),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set(&c, client_retain(c.as_ref(), b"value"), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.count().await, 2);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        store
+            .set(&c, client_retain(c.as_ref(), b"value"), None)
+            .await
+            .unwrap();
+        store
+            .set(&a, client_retain(a.as_ref(), b""), None)
+            .await
+            .unwrap();
+        store
+            .set(
+                &same_owner,
+                client_retain(same_owner.as_ref(), b"value"),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.count().await, 2);
+        let state = store.inner.state.lock().await;
+        assert_eq!(state.owners.len(), 2);
+        assert_eq!(state.capacity_rejections, 2);
+        assert_eq!(
+            state.used_bytes,
+            state
+                .entries
+                .values()
+                .map(|entry| entry.charge)
+                .sum::<usize>()
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_replacement_keeps_old_value_and_expiry() {
+        let scx = ServerContext::new().build().await;
+        let topic = TopicName::from("meshcore/STO/A/status");
+        let old = client_retain(topic.as_ref(), b"old");
+        let size = charge(topic.as_ref(), &old).unwrap();
+        let store = MemoryRetainStorage::with_limits(
+            scx,
+            Limits {
+                bytes: size,
+                owner_bytes: size,
+            },
+        );
+        store
+            .set(&topic, old, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set(&topic, client_retain(topic.as_ref(), b"much larger"), None)
+                .await
+                .is_err()
+        );
+        let values = store
+            .get(&TopicFilter::from("meshcore/STO/A/status"))
+            .await
+            .unwrap();
+        assert_eq!(values[0].1.publish.payload, Bytes::from_static(b"old"));
+        let state = store.inner.state.lock().await;
+        assert_eq!(state.expirations.len(), 1);
+        assert_eq!(state.used_bytes, size);
     }
 
     #[tokio::test]

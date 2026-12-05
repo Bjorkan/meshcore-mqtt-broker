@@ -34,7 +34,7 @@ pub async fn handle_frontend_connection(
             )
             .await;
         }
-        let body = serde_json::to_vec(&status.body()).map_err(io::Error::other)?;
+        let body = serde_json::to_vec(&status.body().await).map_err(io::Error::other)?;
         return write_response(
             &mut client,
             "200 OK",

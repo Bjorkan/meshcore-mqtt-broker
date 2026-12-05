@@ -1,4 +1,3 @@
-use super::tracker::WriteTracker;
 use super::{TargetError, TargetSink};
 use crate::config::TargetMqttConfig;
 use async_trait::async_trait;
@@ -6,21 +5,34 @@ use bytes::Bytes;
 use rumqttc::{
     AsyncClient, Event, Incoming, MqttOptions, Outgoing, QoS, TlsConfiguration, Transport,
 };
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
-const TARGET_MAX_PENDING: usize = 1_000;
+type WriteCompletion = oneshot::Sender<Result<(), TargetError>>;
+
+#[derive(Default)]
+struct ConnectionState {
+    client: Option<AsyncClient>,
+    // The bridge has one forwarding worker. A timed-out write still owns
+    // this slot until its outgoing event or connection failure.
+    pending: Option<WriteCompletion>,
+}
+
+impl ConnectionState {
+    fn disconnect(&mut self, error: TargetError) {
+        self.client = None;
+        if let Some(complete) = self.pending.take() {
+            let _ = complete.send(Err(error));
+        }
+    }
+}
 
 pub(super) struct RumqttTarget {
-    client: AsyncClient,
-    connected: Arc<AtomicBool>,
-    next_write_id: AtomicU64,
-    writes: Arc<StdMutex<WriteTracker>>,
-    submit: Mutex<()>,
+    state: Arc<StdMutex<ConnectionState>>,
     task: Mutex<Option<JoinHandle<()>>>,
+    reconnect_requested: Arc<Notify>,
 }
 
 impl RumqttTarget {
@@ -37,7 +49,7 @@ impl RumqttTarget {
         let port = url.port().unwrap_or(if secure { 8_883 } else { 1_883 });
         let mut options = MqttOptions::new(client_id, host, port);
         options.set_clean_session(true);
-        options.set_request_channel_capacity(TARGET_MAX_PENDING);
+        options.set_request_channel_capacity(1);
         options.set_keep_alive(Duration::from_secs(30));
         if secure {
             options.set_transport(Transport::tls_with_config(TlsConfiguration::Native));
@@ -57,52 +69,60 @@ impl RumqttTarget {
         if !username.is_empty() || !password.is_empty() {
             options.set_credentials(username, password);
         }
-        let (client, mut eventloop) = AsyncClient::new(options, TARGET_MAX_PENDING);
-        eventloop
-            .network_options
-            .set_connection_timeout(config.connect_timeout_ms.div_ceil(1_000));
-        let connected = Arc::new(AtomicBool::new(false));
-        let connected_for_task = connected.clone();
-        let writes: Arc<StdMutex<WriteTracker>> = Arc::new(StdMutex::new(WriteTracker::new()));
-        let writes_for_task = writes.clone();
+        let state = Arc::new(StdMutex::new(ConnectionState::default()));
+        let task_state = state.clone();
+        let reconnect_requested = Arc::new(Notify::new());
+        let reconnect_signal = reconnect_requested.clone();
         let reconnect = Duration::from_millis(config.reconnect_period_ms);
+        let connect_timeout = config.connect_timeout_ms.div_ceil(1_000);
         let task = tokio::spawn(async move {
             loop {
-                match eventloop.poll().await {
-                    Ok(Event::Incoming(Incoming::ConnAck(_))) => {
-                        connected_for_task.store(true, Ordering::Release);
-                        tracing::info!("connected to target MQTT broker");
-                    }
-                    Ok(Event::Outgoing(Outgoing::Publish(_))) => {
-                        // FIFO: channel submission order equals event order,
-                        // so the front entry belongs to this exact publish.
-                        if let Some((_, complete)) = writes_for_task.lock().unwrap().pop_front() {
-                            let _ = complete.send(Ok(()));
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        connected_for_task.store(false, Ordering::Release);
-                        let error = TargetError::Publish(error.to_string());
-                        for (_, complete) in writes_for_task.lock().unwrap().drain() {
-                            let _ = complete.send(Err(error.clone()));
-                        }
-                        tracing::warn!(%error, "target MQTT connection unavailable");
-                        if reconnect.is_zero() {
+                // A fresh pair on each connection discards old requests and
+                // callbacks. QoS 0 forwarding has no reconnect replay queue.
+                let (client, mut eventloop) = AsyncClient::new(options.clone(), 1);
+                eventloop
+                    .network_options
+                    .set_connection_timeout(connect_timeout);
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = reconnect_signal.notified() => {
+                            task_state.lock().unwrap().disconnect(TargetError::Timeout);
                             break;
                         }
-                        tokio::time::sleep(reconnect).await;
+                        event = eventloop.poll() => event,
+                    };
+                    match event {
+                        Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                            task_state.lock().unwrap().client = Some(client.clone());
+                            tracing::info!("connected to target MQTT broker");
+                        }
+                        Ok(Event::Outgoing(Outgoing::Publish(_))) => {
+                            if let Some(complete) = task_state.lock().unwrap().pending.take() {
+                                let _ = complete.send(Ok(()));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            let error = TargetError::Publish(error.to_string());
+                            task_state.lock().unwrap().disconnect(error.clone());
+                            tracing::warn!(%error, "target MQTT connection unavailable");
+                            break;
+                        }
                     }
                 }
+                drop(eventloop);
+                drop(client);
+                if reconnect.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(reconnect).await;
             }
         });
         Ok(Arc::new(Self {
-            client,
-            connected,
-            next_write_id: AtomicU64::new(0),
-            writes,
-            submit: Mutex::new(()),
+            state,
             task: Mutex::new(Some(task)),
+            reconnect_requested,
         }))
     }
 }
@@ -110,48 +130,46 @@ impl RumqttTarget {
 #[async_trait]
 impl TargetSink for RumqttTarget {
     fn connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.state.lock().unwrap().client.is_some()
     }
 
     async fn publish(&self, topic: &str, payload: Bytes, retain: bool) -> Result<(), TargetError> {
-        let id = self.next_write_id.fetch_add(1, Ordering::Relaxed);
-        let (complete, completed) = tokio::sync::oneshot::channel();
-        // Serialize submission + association: the callback is registered and
-        // the publish is sent to the channel while no other submission is in
-        // flight, so the eventloop's FIFO pop_front always completes the
-        // callback registered for this exact publish.
-        let _submit = self.submit.lock().await;
-        self.writes.lock().unwrap().submit(id, complete);
-        if let Err(error) = self
-            .client
-            .publish(topic, QoS::AtMostOnce, retain, payload)
-            .await
-        {
-            // The request never entered the channel, so no Outgoing event
-            // will arrive for it: remove only this submission.
-            self.writes.lock().unwrap().remove(id);
-            return Err(TargetError::Publish(error.to_string()));
-        }
-        drop(_submit);
-        // Cancellation-safe by design: if the caller abandons this future
-        // (publish timeout), the tracker entry stays and is consumed by its
-        // own Outgoing event, whose send then fails on the dropped receiver.
-        // Entries are only ever removed when the request never entered the
-        // channel, so a later event can never consume a wrong callback.
+        let completed = {
+            let mut state = self.state.lock().unwrap();
+            let client = state.client.as_ref().ok_or(TargetError::NotReady)?;
+            if state.pending.is_some() {
+                return Err(TargetError::NotReady);
+            }
+            // Nonblocking submission under the same short lock as callback
+            // handling prevents cancellation between registration and send.
+            client
+                .try_publish(topic, QoS::AtMostOnce, retain, payload)
+                .map_err(|error| TargetError::Publish(error.to_string()))?;
+            let (complete, completed) = oneshot::channel();
+            state.pending = Some(complete);
+            completed
+        };
+        // If this future times out, later calls are rejected until the old
+        // event consumes the slot or the entire connection is discarded.
         completed.await.map_err(|_| TargetError::CallbackStopped)?
     }
 
-    async fn stop(&self) {
-        self.connected.store(false, Ordering::Release);
-        for (_, complete) in self.writes.lock().unwrap().drain() {
-            let _ = complete.send(Err(TargetError::Stopping));
+    fn on_publish_timeout(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending.is_some() {
+            // Never reuse a slot while its old event loop can emit callbacks.
+            state.disconnect(TargetError::Timeout);
+            self.reconnect_requested.notify_one();
         }
-        let _ = self.client.disconnect().await;
+    }
+
+    async fn stop(&self) {
         let task = self.task.lock().await.take();
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
         }
+        self.state.lock().unwrap().disconnect(TargetError::Stopping);
     }
 }
 
@@ -164,6 +182,48 @@ pub(super) fn percent_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abandoned_write_cannot_complete_a_later_request() {
+        let mut state = ConnectionState::default();
+        let (first, abandoned) = oneshot::channel();
+        state.pending = Some(first);
+        drop(abandoned);
+        assert!(state.pending.is_some());
+        // A late event consumes only the abandoned slot.
+        assert!(state.pending.take().unwrap().send(Ok(())).is_err());
+        let (next, completed) = oneshot::channel();
+        state.pending = Some(next);
+        state.disconnect(TargetError::NotReady);
+        assert_eq!(completed.await.unwrap(), Err(TargetError::NotReady));
+        assert!(state.pending.is_none());
+        assert!(state.client.is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_timeout_invalidates_connection_before_reusing_slot() {
+        let (client, _eventloop) =
+            AsyncClient::new(MqttOptions::new("timeout-test", "127.0.0.1", 1883), 1);
+        let (complete, abandoned) = oneshot::channel();
+        drop(abandoned);
+        let target = RumqttTarget {
+            state: Arc::new(StdMutex::new(ConnectionState {
+                client: Some(client),
+                pending: Some(complete),
+            })),
+            task: Mutex::new(None),
+            reconnect_requested: Arc::new(Notify::new()),
+        };
+        target.on_publish_timeout();
+        assert!(!target.connected());
+        assert!(target.state.lock().unwrap().pending.is_none());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            target.reconnect_requested.notified(),
+        )
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn target_url_credentials_use_url_percent_decoding_not_form_decoding() {

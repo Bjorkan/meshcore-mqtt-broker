@@ -1,6 +1,4 @@
 use std::io;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -51,7 +49,7 @@ pub(super) async fn proxy_websocket(
 ) -> io::Result<()> {
     let (mut client_read, mut client_write) = client.split();
     let (mut upstream_read, mut upstream_write) = upstream.split();
-    let mut client_read = PrefixedReader::new(client_trailing, &mut client_read);
+    let mut client_read = io::Cursor::new(client_trailing).chain(&mut client_read);
     tokio::select! {
         result = copy_websocket_frames_limited(
             &mut client_read,
@@ -59,38 +57,6 @@ pub(super) async fn proxy_websocket(
             max_message_size,
         ) => result.map(|_| ()),
         result = tokio::io::copy(&mut upstream_read, &mut client_write) => result.map(|_| ()),
-    }
-}
-
-struct PrefixedReader<R> {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: R,
-}
-
-impl<R> PrefixedReader<R> {
-    fn new(prefix: Vec<u8>, inner: R) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            inner,
-        }
-    }
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if self.offset < self.prefix.len() {
-            let take = buffer.remaining().min(self.prefix.len() - self.offset);
-            buffer.put_slice(&self.prefix[self.offset..self.offset + take]);
-            self.offset += take;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut self.inner).poll_read(context, buffer)
     }
 }
 

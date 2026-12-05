@@ -66,11 +66,14 @@ impl Default for HealthcheckDocument {
 #[derive(Deserialize)]
 #[serde(default)]
 pub(super) struct TargetMqttDocument {
+    pub(super) forward_public_extensions: bool,
+    pub(super) allow_insecure_transport: bool,
     pub(super) url: String,
     pub(super) username: String,
     pub(super) password: String,
     pub(super) reconnect_period_ms: i64,
     pub(super) connect_timeout_ms: i64,
+    /// Deprecated compatibility input: false is rejected; TLS is mandatory.
     pub(super) reject_unauthorized: bool,
 }
 
@@ -83,6 +86,8 @@ impl Default for TargetMqttDocument {
             reconnect_period_ms: 5_000,
             connect_timeout_ms: 30_000,
             reject_unauthorized: true,
+            forward_public_extensions: false,
+            allow_insecure_transport: false,
         }
     }
 }
@@ -90,6 +95,7 @@ impl Default for TargetMqttDocument {
 #[derive(Deserialize)]
 #[serde(default)]
 pub(super) struct MeshcoreIoDocument {
+    pub(super) allow_insecure_transport: bool,
     pub(super) enabled: bool,
     pub(super) api_url: String,
     pub(super) dry_run: bool,
@@ -100,7 +106,6 @@ pub(super) struct MeshcoreIoDocument {
     pub(super) max_queued_uploads: i64,
     pub(super) attempts: i64,
     pub(super) retry_delay_ms: i64,
-    pub(super) ingress_dedup_ms: i64,
 }
 
 impl Default for MeshcoreIoDocument {
@@ -108,6 +113,7 @@ impl Default for MeshcoreIoDocument {
         Self {
             enabled: false,
             api_url: "https://map.meshcore.io/api/v1/uploader/node".into(),
+            allow_insecure_transport: false,
             dry_run: false,
             private_key: String::new(),
             min_reupload_seconds: 3_600,
@@ -116,7 +122,6 @@ impl Default for MeshcoreIoDocument {
             max_queued_uploads: 250,
             attempts: 3,
             retry_delay_ms: 5_000,
-            ingress_dedup_ms: 10_000,
         }
     }
 }
@@ -261,6 +266,7 @@ fn connection_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D:
 
 #[derive(Default, Deserialize)]
 pub(super) struct Iata {
+    /// Deprecated compatibility input: the allowlist is always mandatory.
     pub(super) allowlist_enabled: Option<bool>,
     #[serde(default)]
     pub(super) allow_test_ingress: bool,

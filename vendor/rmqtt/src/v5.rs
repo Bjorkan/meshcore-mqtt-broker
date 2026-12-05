@@ -375,6 +375,13 @@ async fn _handshake(
     let server_topic_alias_max = session.fitter.max_server_topic_aliases();
     let state = SessionState::new(session, hook, server_topic_alias_max, client_topic_alias_max);
 
+    //transfer session state
+    if let Some(o) = offline_info {
+        if let Err(e) = state.tx().try_send(Message::SessionStateTransfer(o, clean_session)) {
+            return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
+        }
+    }
+
     if let Err(e) = entry.set(state.session().clone(), state.tx().clone()).await {
         return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e));
     }
@@ -390,12 +397,6 @@ async fn _handshake(
     //hook, client connected
     state.hook.client_connected().await;
 
-    //transfer session state
-    if let Some(o) = offline_info {
-        if let Err(e) = state.tx().unbounded_send(Message::SessionStateTransfer(o, clean_session)) {
-            return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
-        }
-    }
 
     //automatic subscription
     #[cfg(feature = "auto-subscription")]
@@ -405,7 +406,7 @@ async fn _handshake(
             match auto_subscription.subscribes(state.id()).await {
                 Err(e) => return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e)),
                 Ok(subs) => {
-                    if let Err(e) = state.tx().unbounded_send(Message::Subscribes(subs, None)) {
+                    if let Err(e) = state.tx().try_send(Message::Subscribes(subs, None)) {
                         return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
                     }
                 }

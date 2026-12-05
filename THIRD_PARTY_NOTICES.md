@@ -33,3 +33,9 @@ and a `ClientEstablished` hook that fires after the CONNACK bytes have been
 accepted by the transport and before the session task starts processing
 normal traffic, which is the single point where established observer
 ownership activates.
+
+The local patch also bounds the session mailbox (one shared bounded sender, 1024 buffered messages plus its reserved slot), limits online and offline peers in the existing shared map, refuses a kick if it cannot be enqueued, reports retained quota failures with MQTT 5 negative PUBACK/PUBREC when available, and treats a zero Will Delay as immediate.
+
+Retained replay admission runs in the owning session task rather than a detached per-SUBSCRIBE task, and preserves original publication timestamps for MQTT 5 expiry.
+
+The patch additionally reserves one dedicated kick control slot, stops mailbox admission before transferring accepted backlog, restores inflight and offline messages directly in the existing queues under the new connection's receive credit, and refuses to detach a peer on kick timeout.

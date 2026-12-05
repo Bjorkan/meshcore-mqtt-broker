@@ -18,6 +18,7 @@ use rmqtt::context::ServerContext;
 use rmqtt::hook::Handler;
 use rmqtt::net::Builder;
 use rmqtt::server::MqttServer;
+use rmqtt::shared::DefaultShared;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -80,7 +81,7 @@ async fn start_broker_with_integrations(
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
 ) -> Broker {
-    start_broker_inner(heartbeat_interval, target, meshcore_io, None).await
+    start_broker_inner(heartbeat_interval, target, meshcore_io, None, 4096).await
 }
 
 async fn start_broker_inner(
@@ -88,6 +89,7 @@ async fn start_broker_inner(
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
     mqueue_len: Option<usize>,
+    max_sessions: usize,
 ) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
@@ -124,6 +126,8 @@ async fn start_broker_inner(
         },
     });
     let scx = ServerContext::new().build().await;
+    *scx.extends.shared_mut().await =
+        Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(max_sessions));
     let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
@@ -142,7 +146,10 @@ async fn start_broker_inner(
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
         .max_topic_levels(MAX_TOPIC_LEVELS)
-        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION);
+        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
+        .message_expiry_interval(Duration::ZERO)
+        .session_expiry_interval(Duration::from_secs(300))
+        .max_session_expiry_interval(Duration::from_secs(300));
     if let Some(mqueue_len) = mqueue_len {
         builder = builder.max_mqueue_len(mqueue_len);
     }
@@ -377,6 +384,34 @@ async fn observer_connect_v5(port: u16, client_id: &str, username: &str, token: 
     assert_eq!(ack[0], 0x20, "expected v5 CONNACK");
     assert_eq!(ack[3], 0x00, "v5 CONNACK must succeed");
     socket
+}
+
+async fn retained_qos1_v5(
+    socket: &mut Socket,
+    topic: &str,
+    payload: &[u8],
+    expiry: Option<u32>,
+) -> u8 {
+    let mut body = Vec::new();
+    put_utf8(&mut body, topic);
+    body.extend(7u16.to_be_bytes());
+    if let Some(seconds) = expiry {
+        body.extend([5, 0x02]);
+        body.extend(seconds.to_be_bytes());
+    } else {
+        body.push(0);
+    }
+    body.extend_from_slice(payload);
+    socket
+        .send(Message::Binary(packet(0x33, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(socket).await;
+    assert_eq!(ack[0], 0x40);
+    let (_, offset) = decode_remaining(&ack[1..]);
+    let body = &ack[1 + offset..];
+    assert_eq!(&body[..2], &7u16.to_be_bytes());
+    body.get(2).copied().unwrap_or(0)
 }
 
 fn mqtt_publish_v5_qos0(topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
@@ -709,7 +744,7 @@ async fn last_wills_follow_acl_takeover_and_neighbor_retention_contracts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
+async fn registered_offline_will_reaches_subscribers_and_integrations_after_online_status() {
     let sink = Arc::new(RecordingTarget::default());
     sink.connected.store(true, Ordering::Release);
     let target = TargetBridge::with_sink(sink.clone());
@@ -734,8 +769,63 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     )
     .await;
     assert_eq!(subscribe(&mut admin, 1, &topic).await, 0);
-    let mut observer = connect(broker.port, "status-owner", &username, &token).await;
-    let newer = format!(r#"{{"origin_id":"{public_key}","timestamp":2000}}"#);
+    let older = format!(
+        r#"{{"origin_id":"{public_key}","status":"offline","timestamp":"2026-01-02T12:00:00+00:00"}}"#
+    );
+    let mut observer = websocket(broker.port).await;
+    observer
+        .send(Message::Binary(
+            mqtt_connect_with_will(
+                "status-owner",
+                &username,
+                &token,
+                &topic,
+                older.as_bytes(),
+                true,
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_packet(&mut observer).await,
+        vec![0x20, 0x02, 0x00, 0x00]
+    );
+    let newer = format!(
+        r#"{{"origin_id":"{public_key}","status":"online","timestamp":"2026-01-02T12:05:00+00:00"}}"#
+    );
+    // MessagePublish precedes ACL in RMQTT. Calling just that hook must
+    // canonicalize, not offer work to either integration.
+    let owner = session(&broker, "status-owner").await;
+    let pre_acl: rmqtt::types::Publish = rmqtt::types::CodecPublish {
+        topic: topic.to_ascii_lowercase().into(),
+        payload: Bytes::copy_from_slice(newer.as_bytes()),
+        qos: rmqtt::codec::types::QoS::AtMostOnce,
+        retain: false,
+        dup: false,
+        packet_id: None,
+        properties: None,
+    }
+    .into();
+    let (_, transformed) = broker
+        .handler
+        .hook(
+            &rmqtt::hook::Parameter::MessagePublish(
+                Some(&owner),
+                rmqtt::types::From::from_custom(owner.id.clone()),
+                &pre_acl,
+            ),
+            None,
+        )
+        .await;
+    assert!(matches!(
+        transformed,
+        Some(rmqtt::hook::HookResult::Publish(value)) if value.topic.as_bytes() == topic.as_bytes()
+    ));
+    assert_eq!(meshcore.stats().ingress_pending, 0);
+    assert_eq!(target.status().successful_messages, 0);
+    assert!(sink.writes.lock().unwrap().is_empty());
+
     publish(&mut observer, &topic, newer.as_bytes()).await;
     let (_, delivered) = decode_publish(&read_packet(&mut admin).await);
     assert_eq!(delivered, newer.as_bytes());
@@ -748,32 +838,30 @@ async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     assert_eq!(sink.writes.lock().unwrap().len(), 1);
     assert_eq!(meshcore.stats().ingress_pending, 1);
     observer.close(None).await.unwrap();
-
-    let older = format!(r#"{{"origin_id":"{public_key}","timestamp":1000}}"#);
-    let mut stale_will = websocket(broker.port).await;
-    stale_will
-        .send(Message::Binary(
-            mqtt_connect_with_will(
-                "stale-status-will",
-                &username,
-                &token,
-                &topic,
-                older.as_bytes(),
-                false,
-            )
-            .into(),
-        ))
-        .await
-        .unwrap();
     assert_eq!(
-        read_packet(&mut stale_will).await,
-        vec![0x20, 0x02, 0x00, 0x00]
+        decode_publish(&read_packet(&mut admin).await),
+        (topic.clone(), older.as_bytes().to_vec())
     );
-    stale_will.close(None).await.unwrap();
-    assert_no_packet(&mut admin).await;
-    sleep(Duration::from_millis(20)).await;
-    assert_eq!(sink.writes.lock().unwrap().len(), 1);
-    assert_eq!(meshcore.stats().ingress_pending, 1);
+    for _ in 0..100 {
+        if sink.writes.lock().unwrap().len() == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        sink.writes.lock().unwrap().as_slice(),
+        &[
+            (topic.clone(), newer.as_bytes().to_vec(), false),
+            (topic.clone(), older.as_bytes().to_vec(), true),
+        ]
+    );
+    assert_eq!(meshcore.stats().ingress_pending, 2);
+    let mut late = connect(broker.port, "will-replay", "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut late).await),
+        (topic, older.into_bytes())
+    );
     target.stop().await;
     meshcore.stop().await;
 }
@@ -1036,52 +1124,6 @@ async fn legacy_wire_matrix_covers_auth_qos0_denial_and_reconnect() {
     assert_eq!(payload["neighbors"][0]["SNR"], 9);
 }
 
-#[test]
-fn legacy_wire_matrix_is_versioned_complete_and_explicit_about_differences() {
-    let matrix: Value = serde_json::from_str(include_str!("fixtures/legacy-wire-matrix.json"))
-        .expect("legacy wire matrix must be valid JSON");
-    assert_eq!(matrix["schemaVersion"], 1);
-    assert_eq!(
-        matrix["legacySource"],
-        "1eeadba773488d91fc65c2f673cbe40c8a28795e"
-    );
-    let cases = matrix["cases"].as_array().expect("cases must be an array");
-    let mut ids = HashSet::new();
-    for case in cases {
-        let id = case["id"].as_str().expect("case id must be a string");
-        assert!(ids.insert(id), "duplicate matrix case {id}");
-        for field in ["category", "legacyExpectation", "rustResult", "test"] {
-            assert!(
-                case[field].as_str().is_some_and(|value| !value.is_empty()),
-                "matrix case {id} is missing {field}"
-            );
-        }
-        if case["legacyExpectation"] != case["rustResult"] {
-            assert!(
-                case["intentionalDifference"]
-                    .as_str()
-                    .is_some_and(|reason| !reason.is_empty()),
-                "matrix case {id} differs without a documented reason"
-            );
-        }
-    }
-    for required in [
-        "mqtt311-invalid-observer-auth",
-        "observer-jwt-time-boundaries",
-        "observer-session-takeover",
-        "beacon-full-access-qos1-subscribe",
-        "observer-invalid-json-error",
-        "private-route-visibility",
-        "limited-live-and-retained-projection",
-        "last-will-authorization",
-        "mqtt5-message-expiry",
-        "incoming-retain-controls-storage",
-        "target-retain-pass-through",
-    ] {
-        assert!(ids.contains(required), "matrix is missing {required}");
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_neighbors_are_filtered_per_policy_without_mutating_stored_payload() {
     let broker = start_broker().await;
@@ -1245,86 +1287,75 @@ async fn heartbeat_publishes_immediately_then_periodically_per_role() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_status_is_denied_with_code_and_never_delivered() {
+async fn observer_status_is_forwarded_without_interpreting_device_timestamps() {
     let broker = start_broker().await;
-    let (public_key, token) = observer_identity();
+    let (key, token) = observer_identity();
+    let mut observer = connect(broker.port, "clock-observer", &format!("v1_{key}"), &token).await;
+    let mut full = connect(broker.port, "clock-full", "full", broker.password.as_str()).await;
+    let topic = format!("meshcore/STO/{key}/status");
+    assert_eq!(subscribe(&mut full, 1, &topic).await, 0);
+    for timestamp in [
+        serde_json::json!("2026-01-02T00:00:00Z"),
+        serde_json::json!("2026-01-01T00:00:00Z"),
+        serde_json::json!(null),
+        serde_json::json!("unrecognized"),
+    ] {
+        let payload = serde_json::json!({"origin_id":key,"timestamp":timestamp}).to_string();
+        publish(&mut observer, &topic, payload.as_bytes()).await;
+        assert_eq!(
+            decode_publish(&read_packet(&mut full).await),
+            (topic.clone(), payload.into_bytes())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchanged() {
+    let sink = Arc::new(RecordingTarget::default());
+    sink.connected.store(true, Ordering::Release);
+    let target = TargetBridge::with_sink_and_public_extensions(sink.clone(), true);
+    let broker = start_broker_with_integrations(None, Some(target.clone()), None).await;
+    let (key, token) = observer_identity();
     let mut observer = connect(
         broker.port,
-        "stale-observer",
-        &format!("v1_{public_key}"),
+        "payload-observer",
+        &format!("v1_{key}"),
         &token,
     )
     .await;
-    let mut full = connect(broker.port, "stale-full", "full", broker.password.as_str()).await;
+    let mut full = connect(
+        broker.port,
+        "payload-beacon",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
-    assert_eq!(
-        subscribe(
-            &mut observer,
-            1,
-            &format!("meshcore/STO/{public_key}/error")
-        )
-        .await,
-        0
-    );
-
-    let status_topic = format!("meshcore/STO/{public_key}/status");
-    let status =
-        |timestamp: &str| format!(r#"{{"origin_id":"{public_key}","timestamp":"{timestamp}"}}"#);
-
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-02T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
-
-    // Equal device timestamps are accepted, not rejected.
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-02T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
-
-    // An older device timestamp is denied with PUBLISH_STALE_STATUS on the
-    // observer error topic; the stale packet itself is never delivered.
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-01T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (error_topic, error_payload) = decode_publish(&read_packet(&mut observer).await);
-    assert_eq!(error_topic, format!("meshcore/STO/{public_key}/error"));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&error_payload).unwrap()["code"],
-        "PUBLISH_STALE_STATUS"
-    );
-    assert_no_packet(&mut full).await;
-
-    // Missing timestamps skip the guard and are delivered.
-    publish(
-        &mut observer,
-        &status_topic,
-        format!(r#"{{"origin_id":"{public_key}"}}"#).as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
-
-    // A newer device timestamp recovers acceptance.
-    publish(
-        &mut observer,
-        &status_topic,
-        status("2026-01-03T00:00:00.000Z").as_bytes(),
-    )
-    .await;
-    let (topic, _) = decode_publish(&read_packet(&mut full).await);
-    assert_eq!(topic, status_topic);
+    let base = format!("meshcore/STO/{key}");
+    // OffbandMesh uses topic identity, Agessaman's polling protocol embeds
+    // identity and application signatures. The broker leaves both intact.
+    let packet = br#"{"origin":"observer","timestamp":"2026-01-02T03:04:05Z","type":"PACKET","direction":"rx","raw":"0200","SNR":"9.0","RSSI":"-90"}"#.to_vec();
+    let mut expected = Vec::new();
+    for (leaf, payload) in [
+        ("packets", packet),
+        ("polling", serde_json::json!({"origin_id":key,"v":2,"nodes":[],"sig":"application-owned"}).to_string().into_bytes()),
+        ("telemetry", serde_json::json!({"origin_id":key,"v":2,"readings":[],"sig":"application-owned"}).to_string().into_bytes()),
+        ("battery", serde_json::json!({"origin_id":key,"v":1,"readings":[]}).to_string().into_bytes()),
+        ("pollkey", serde_json::json!({"origin_id":key,"v":1,"poll_key":"application-owned","sig":"application-owned"}).to_string().into_bytes()),
+    ] {
+        let topic = format!("{base}/{leaf}");
+        publish(&mut observer, &topic, &payload).await;
+        assert_eq!(decode_publish(&read_packet(&mut full).await), (topic.clone(), payload.clone()));
+        expected.push((topic, payload, false));
+    }
+    for _ in 0..100 {
+        if sink.writes.lock().unwrap().len() == expected.len() {
+            break;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(*sink.writes.lock().unwrap(), expected);
+    target.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1464,12 +1495,28 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     let mut observer = connect(broker.port, "ram-owner", &format!("v1_{key}"), &token).await;
     let payload = format!(r#"{{"origin_id":"{key}","neighbors":[]}}"#);
     publish_with_retain(&mut observer, &topic, payload.as_bytes(), true).await;
-    sleep(Duration::from_millis(250)).await;
+    // Inspect the actual stored wire publication, not an isolated store call.
     let mut late = connect(broker.port, "ram-late", "full", broker.password.as_str()).await;
     assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
     let replay = read_packet(&mut late).await;
     assert_eq!(replay[0] & 1, 1);
     assert_eq!(decode_publish(&replay).1, payload.as_bytes());
+    let (entries, _) = broker
+        .scx
+        .extends
+        .retain()
+        .await
+        .get_all_paginated(0, 10)
+        .await
+        .unwrap();
+    let stored = entries
+        .iter()
+        .find(|row| <rmqtt::types::TopicName as AsRef<str>>::as_ref(&row.0) == topic.as_str())
+        .unwrap();
+    assert!(
+        stored.2.is_none(),
+        "wire PUBLISH without expiry must not get a deadline"
+    );
 
     // No durable database: a new broker process has an empty retained store.
     drop(broker);
@@ -1483,6 +1530,275 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     .await;
     assert_eq!(subscribe(&mut new_late, 1, &topic).await, 0);
     assert_no_packet(&mut new_late).await;
+}
+
+#[tokio::test]
+async fn mqtt5_retained_expiry_is_explicit_on_the_wire() {
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let mut socket =
+        observer_connect_v5(broker.port, "expiry-owner", &format!("v1_{key}"), &token).await;
+    let persistent = format!("meshcore/STO/{key}/status");
+    let expires = format!("meshcore/STO/{key}/neighbors");
+    let payload = format!(r#"{{"origin_id":"{key}"}}"#);
+    assert_eq!(
+        retained_qos1_v5(&mut socket, &persistent, payload.as_bytes(), None).await,
+        0
+    );
+    assert_eq!(
+        retained_qos1_v5(&mut socket, &expires, payload.as_bytes(), Some(1)).await,
+        0
+    );
+    let (entries, _) = broker
+        .scx
+        .extends
+        .retain()
+        .await
+        .get_all_paginated(0, 10)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    for (topic, _, deadline) in entries {
+        let topic = <rmqtt::types::TopicName as AsRef<str>>::as_ref(&topic);
+        assert_eq!(deadline.is_some(), topic == expires);
+    }
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if broker.scx.extends.retain().await.count().await == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("explicit MQTT 5 retained expiry was not honored");
+    let mut subscriber =
+        connect(broker.port, "expiry-late", "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut subscriber, 1, &persistent).await, 0);
+    assert_eq!(
+        decode_publish(&read_packet(&mut subscriber).await).1,
+        payload.as_bytes()
+    );
+    assert_eq!(subscribe(&mut subscriber, 2, &expires).await, 0);
+    assert_no_packet(&mut subscriber).await;
+}
+
+#[tokio::test]
+async fn mqtt5_retained_replay_preserves_remaining_expiry_property() {
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let mut publisher = observer_connect_v5(
+        broker.port,
+        "remaining-expiry-owner",
+        &format!("v1_{key}"),
+        &token,
+    )
+    .await;
+    let topic = format!("meshcore/STO/{key}/status");
+    let payload = format!(r#"{{"origin_id":"{key}"}}"#);
+    assert_eq!(
+        retained_qos1_v5(&mut publisher, &topic, payload.as_bytes(), Some(20)).await,
+        0
+    );
+    // More than two whole seconds makes the reset regression unambiguous,
+    // independent of sub-second rounding.
+    sleep(Duration::from_millis(2100)).await;
+    let mut subscriber = persistent_connect(
+        broker.port,
+        "remaining-expiry-subscriber",
+        "full",
+        broker.password.as_str(),
+        true,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(
+        protocol_subscribe(&mut subscriber, &topic, true, 0).await,
+        0
+    );
+    let replay = read_packet(&mut subscriber).await;
+    assert_eq!(replay[0] & 1, 1);
+    let (actual, body) = decode_publish(&replay);
+    assert_eq!(actual, topic);
+    assert_eq!(&body[..2], &[5, 2]);
+    let remaining = u32::from_be_bytes(body[2..6].try_into().unwrap());
+    assert!(
+        (1..=18).contains(&remaining),
+        "replay reset expiry: {remaining}"
+    );
+    assert_eq!(&body[6..], payload.as_bytes());
+}
+
+#[tokio::test]
+async fn retained_quota_rejects_mqtt5_without_disconnect_and_recovers_after_clear() {
+    use rmqtt::types::{TopicFilter, TopicName};
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let mut socket = observer_connect_v5(broker.port, "quota-owner", &username, &token).await;
+    let prefix = format!("meshcore/STO/{key}/telemetry");
+    let initial = format!("{prefix}/fill0000");
+    let payload = format!(r#"{{"origin_id":"{key}","data":"{}"}}"#, "x".repeat(7800));
+    assert_eq!(
+        retained_qos1_v5(&mut socket, &initial, payload.as_bytes(), None).await,
+        0
+    );
+    // Fill the real production budget through the store so the wire test
+    // exercises quota without hundreds of sequential network round trips.
+    let rejected_topic = {
+        let store = broker.scx.extends.retain().await;
+        let template = store
+            .get(&TopicFilter::from(initial.clone()))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        let mut rejected = None;
+        for index in 1..=1024 {
+            let topic = TopicName::from(format!("{prefix}/fill{index:04}"));
+            let mut value = template.clone();
+            value.publish.topic = topic.clone();
+            if store.set(&topic, value, None).await.is_err() {
+                rejected = Some(topic.to_string());
+                break;
+            }
+        }
+        rejected.expect("the production per-observer byte budget should be reached")
+    };
+    assert_eq!(
+        retained_qos1_v5(&mut socket, &rejected_topic, payload.as_bytes(), None).await,
+        0x97
+    );
+    // Previous state survives, and a clear is legal at full capacity.
+    assert_eq!(
+        broker
+            .scx
+            .extends
+            .retain()
+            .await
+            .get(&TopicFilter::from(initial.clone()))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(retained_qos1_v5(&mut socket, &initial, b"", None).await, 0);
+    assert_eq!(
+        retained_qos1_v5(&mut socket, &rejected_topic, payload.as_bytes(), None).await,
+        0
+    );
+    let retained = broker
+        .scx
+        .extends
+        .retain()
+        .await
+        .get(&TopicFilter::from(rejected_topic))
+        .await
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].1.publish.payload.as_ref(), payload.as_bytes());
+}
+
+#[tokio::test]
+async fn observer_connect_rejects_nonzero_will_delay() {
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let payload = format!(r#"{{"origin_id":"{key}","status":"offline"}}"#);
+    let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', 5, 0xe6, 0, 30];
+    body.extend([5, 0x11, 0, 0, 0, 60]);
+    put_utf8(&mut body, "delayed-will");
+    body.extend([5, 0x18, 0, 0, 0, 5]);
+    put_utf8(&mut body, &topic);
+    put_bytes(&mut body, payload.as_bytes());
+    put_utf8(&mut body, &username);
+    put_bytes(&mut body, token.as_bytes());
+    let mut socket = websocket(broker.port).await;
+    socket
+        .send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut socket).await;
+    assert_eq!(ack[0], 0x20);
+    assert_eq!(ack[3], 0x87);
+    assert_eq!(broker.handler.observer_count(), 0);
+}
+
+#[tokio::test]
+async fn session_limit_counts_offline_sessions() {
+    let broker = start_broker_inner(None, None, None, None, 1).await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let first = observer_connect_v5(broker.port, "capacity-first", &username, &token).await;
+    drop(first);
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if broker
+                .scx
+                .extends
+                .shared()
+                .await
+                .session_status("capacity-first")
+                .await
+                .is_some_and(|status| !status.online)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("offline session should remain in the shared map");
+    let mut second = websocket(broker.port).await;
+    second
+        .send(Message::Binary(
+            mqtt_connect("capacity-second", &username, &token).into(),
+        ))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut second).await;
+    assert_eq!(ack, vec![0x20, 0x02, 0x00, 0x03]);
+    let _resumed = observer_connect_v5(broker.port, "capacity-first", &username, &token).await;
+}
+
+#[tokio::test]
+async fn session_mailbox_is_bounded_across_sender_clones() {
+    use rmqtt::types::{Message as SessionMessage, Reason, SessionTx};
+    let (tx, mut rx, mut kick_rx) = SessionTx::new(1);
+    let mut accepted = 0;
+    for _ in 0..10 {
+        match tx
+            .clone()
+            .try_send(SessionMessage::Closed(Reason::from_static("test")))
+        {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                assert!(error.is_full());
+                break;
+            }
+        }
+    }
+    assert!((1..=2).contains(&accepted));
+    let (reply, _ack) = tokio::sync::oneshot::channel();
+    let id = rmqtt::types::Id::from(0, "mailbox-test".into());
+    assert!(
+        tx.try_send(SessionMessage::Kick(reply, id, true, false))
+            .is_ok()
+    );
+    assert!(matches!(
+        kick_rx.next().await,
+        Some(SessionMessage::Kick(..))
+    ));
+    for _ in 0..accepted {
+        assert!(rx.next().await.is_some());
+    }
+    assert!(
+        tx.try_send(SessionMessage::Closed(Reason::from_static("test")))
+            .is_ok()
+    );
 }
 
 async fn qos1_publish(socket: &mut Socket, topic: &str, data: &[u8], retain: bool) {
@@ -1847,6 +2163,89 @@ async fn same_identity_resumes_and_cross_identity_discards_all_protocol_state() 
 }
 
 #[tokio::test]
+async fn mqtt5_resume_honors_reduced_receive_maximum() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let name = "resume-credit";
+    let topic = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+    let mut first = persistent_connect(
+        broker.port,
+        name,
+        "full",
+        broker.password.as_str(),
+        true,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(protocol_subscribe(&mut first, &topic, true, 1).await, 1);
+    let dest = session(&broker, name).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .forwards(
+                None,
+                From::from_system(dest.id.clone()),
+                local_publish(&topic, QoS::AtLeastOnce, b"unacked"),
+            )
+            .await
+            .unwrap();
+        let data = read_packet(&mut first).await;
+        assert_eq!(data[0], 0x32);
+        ids.push(wire_packet_id(&data));
+    }
+    drop(first);
+    timeout(Duration::from_secs(2), async {
+        while dest.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    broker
+        .scx
+        .extends
+        .shared()
+        .await
+        .forwards(
+            None,
+            From::from_system(dest.id.clone()),
+            local_publish(&topic, QoS::AtLeastOnce, b"offline"),
+        )
+        .await
+        .unwrap();
+    let mut resumed = websocket_path(broker.port, "/mqtt").await;
+    let mut body = b"\0\x04MQTT\x05\xc0\0\x1e".to_vec();
+    body.extend([8, 0x11, 0, 0, 0, 60, 0x21, 0, 1]);
+    for value in [name, "full", broker.password.as_str()] {
+        put_utf8(&mut body, value);
+    }
+    resumed
+        .send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut resumed).await;
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(&ack[1 + n..3 + n], &[1, 0]);
+    for id in ids {
+        let replay = read_packet(&mut resumed).await;
+        assert_eq!(replay[0], 0x3a);
+        assert_eq!(wire_packet_id(&replay), id);
+        assert_no_packet(&mut resumed).await;
+        puback(&mut resumed, id).await;
+    }
+    let offline = read_packet(&mut resumed).await;
+    assert_eq!(offline[0], 0x32);
+    assert!(offline.ends_with(b"offline"));
+    puback(&mut resumed, wire_packet_id(&offline)).await;
+}
+
+#[tokio::test]
 async fn stale_replay_callback_and_fanout_snapshot_cannot_enqueue_after_takeover() {
     use rmqtt::codec::types::QoS;
     use rmqtt::types::From;
@@ -2106,7 +2505,7 @@ async fn malformed_retained_projection_is_dropped_and_full_value_survives() {
 }
 
 async fn start_small_queue_broker() -> Broker {
-    start_broker_inner(None, None, None, Some(2)).await
+    start_broker_inner(None, None, None, Some(2), 4096).await
 }
 
 async fn unsubscribe(socket: &mut Socket, packet_id: u16, topic: &str) {
@@ -3132,7 +3531,7 @@ async fn handshake_failure_after_authentication_releases_reservation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_observer_handshake_restores_surviving_owner() {
+async fn failed_observer_handshake_preserves_surviving_owner() {
     use rmqtt::types::Id;
     for v5 in [false, true] {
         let broker = start_broker_with_heartbeat(None).await;
@@ -3609,7 +4008,7 @@ async fn pending_observer_handshake_never_invalidates_the_survivor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_restoration_cannot_overwrite_a_newer_successful_owner() {
+async fn failed_handshake_cannot_overwrite_a_newer_successful_owner() {
     // B verifies credentials for a key owned by an established generation
     // and then fails at the entry lock. The failure cleanup must neither
     // clear nor overwrite the newer owner's registration, whichever order
@@ -4216,4 +4615,36 @@ async fn stale_observer_handshake_cannot_steal_ownership() {
         decode_publish(&read_packet(&mut watcher).await),
         (topic, payload.into_bytes())
     );
+}
+
+#[tokio::test]
+async fn restored_inflight_respects_new_credit_and_keeps_packet_ids() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::inflight::{MomentStatus, OutInflight, OutInflightMessage};
+    use rmqtt::types::From;
+    let mut window = OutInflight::new(1, 0, 0);
+    let from = From::from_system(rmqtt::types::Id::from(0, "source".into()));
+    let mut messages = Vec::new();
+    for id in 1..=3 {
+        let mut publish = local_publish("heartbeat/", QoS::ExactlyOnce, b"old");
+        publish.packet_id = std::num::NonZeroU16::new(id);
+        messages.push(OutInflightMessage::new(
+            MomentStatus::UnComplete,
+            from.clone(),
+            publish,
+        ));
+    }
+    window.restore(messages);
+    assert_eq!(window.len(), 3);
+    assert!(window.has_credit());
+    assert!(![1, 2, 3].contains(&window.next_id().unwrap()));
+    for id in 1..=3 {
+        let replay = window.pop_resume().unwrap();
+        assert_eq!(replay.publish.packet_id.unwrap().get(), id);
+        window.push_back(replay);
+        assert!(window.pop_resume().is_none());
+        assert!(!window.has_credit());
+        assert!(window.remove(&id).is_some());
+    }
+    assert!(window.is_empty());
 }

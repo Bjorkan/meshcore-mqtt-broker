@@ -7,7 +7,6 @@ use serde_json::Value;
 use std::time::Duration;
 
 const MAX_RESPONSE_BYTES: usize = 64 * 1_024;
-const MAX_DIAGNOSTIC_CHARS: usize = 2_000;
 
 pub struct HttpMeshcorePoster {
     config: MeshcoreIoConfig,
@@ -18,6 +17,8 @@ pub struct HttpMeshcorePoster {
 impl HttpMeshcorePoster {
     pub fn new(config: MeshcoreIoConfig) -> Result<Self, MeshcoreIoError> {
         let client = reqwest::Client::builder()
+            // Do not redirect signed observer data to an unexpected destination.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(config.request_timeout_ms))
             .build()
             .map_err(MeshcoreIoError::HttpClient)?;
@@ -42,7 +43,7 @@ impl MeshcorePoster for HttpMeshcorePoster {
             Err(error) => return PosterResult::PermanentlyRejected(error.to_string()),
         };
         if self.config.dry_run {
-            return PosterResult::PermanentlyRejected("dry-run".into());
+            return PosterResult::DryRun;
         }
         let response = match self
             .client
@@ -52,7 +53,9 @@ impl MeshcorePoster for HttpMeshcorePoster {
             .await
         {
             Ok(response) => response,
-            Err(error) => return PosterResult::Retry(format_error(&error.to_string())),
+            Err(error) => {
+                return PosterResult::Retry(format_error(&error.without_url().to_string()));
+            }
         };
         let status = response.status();
         if response
@@ -66,7 +69,9 @@ impl MeshcorePoster for HttpMeshcorePoster {
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
-                Err(error) => return PosterResult::Retry(format_error(&error.to_string())),
+                Err(error) => {
+                    return PosterResult::Retry(format_error(&error.without_url().to_string()));
+                }
             };
             if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
                 return PosterResult::Retry("Meshcore.io response body exceeds 64 KiB".into());
@@ -78,44 +83,28 @@ impl MeshcorePoster for HttpMeshcorePoster {
 }
 
 fn classify_response(status: reqwest::StatusCode, text: &str) -> PosterResult {
-    let code = serde_json::from_str::<Value>(text)
-        .ok()
-        .and_then(|value| value.get("code")?.as_str().map(str::to_owned));
-    if code.as_deref() == Some("NODES_INSERTED") {
+    let value = serde_json::from_str::<Value>(text).ok();
+    let code = value.as_ref().and_then(|value| value.get("code")?.as_str());
+    if status.is_success() && code == Some("NODES_INSERTED") {
         return PosterResult::Accepted;
     }
-    let terminal_code = code
-        .as_deref()
-        .is_some_and(|code| code.starts_with("ERR_ADVERT_") || code.starts_with("ERR_COORDS_"));
+    let terminal_code =
+        code.is_some_and(|code| code.starts_with("ERR_ADVERT_") || code.starts_with("ERR_COORDS_"));
     let permanent = status.is_success()
         || terminal_code
         || status.is_client_error() && status.as_u16() != 408 && status.as_u16() != 429;
-    let response_text = if text.is_empty() {
-        format!("HTTP {}", status.as_u16())
-    } else {
-        text.to_owned()
-    };
+    // Only the status and API code are needed for operational diagnosis.
+    // Avoid retaining or logging arbitrary remote response bodies.
+    let reason = format!(
+        "HTTP {}: {}",
+        status.as_u16(),
+        format_error(code.unwrap_or("no API code"))
+    );
     if permanent {
-        PosterResult::PermanentlyRejected(response_text)
+        PosterResult::PermanentlyRejected(reason)
     } else {
-        PosterResult::Retry(format!(
-            "meshcore.io responded HTTP {}{}",
-            status.as_u16(),
-            diagnostic(&response_text)
-                .is_empty()
-                .then(String::new)
-                .unwrap_or_else(|| format!(": {}", diagnostic(&response_text)))
-        ))
+        PosterResult::Retry(reason)
     }
-}
-
-fn diagnostic(value: &str) -> String {
-    value
-        .replace(['\r', '\n', '\t'], " ")
-        .trim()
-        .chars()
-        .take(MAX_DIAGNOSTIC_CHARS)
-        .collect()
 }
 
 pub(super) fn format_error(value: &str) -> String {
@@ -152,7 +141,6 @@ mod tests {
 
     fn job() -> UploadJob {
         UploadJob {
-            retries_allowed: 1,
             advert_timestamp: 100,
             node_public_key: "a".repeat(64),
             raw_packet_hex: "00".into(),
@@ -172,6 +160,13 @@ mod tests {
             PosterResult::Accepted
         );
         assert!(matches!(
+            classify_response(
+                reqwest::StatusCode::BAD_GATEWAY,
+                r#"{"code":"NODES_INSERTED"}"#
+            ),
+            PosterResult::Retry(_)
+        ));
+        assert!(matches!(
             classify_response(reqwest::StatusCode::BAD_REQUEST, "{}"),
             PosterResult::PermanentlyRejected(_)
         ));
@@ -186,6 +181,14 @@ mod tests {
                 PosterResult::Retry(_)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn dry_run_is_distinct_from_rejection_and_remote_acceptance() {
+        let mut config = config();
+        config.dry_run = true;
+        let poster = HttpMeshcorePoster::new(config).unwrap();
+        assert_eq!(poster.post(&job()).await, PosterResult::DryRun);
     }
 
     #[tokio::test]

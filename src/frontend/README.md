@@ -10,7 +10,7 @@ This is the external transport boundary. It accepts plain HTTP, serves status an
 | --- | --- |
 | [server.rs](server.rs) | `handle_frontend_connection`, status response and upgrade forwarding |
 | [proxy.rs](proxy.rs) | `forwarded_source` and PROXY protocol v1 line |
-| [websocket.rs](websocket.rs) | Header parsing, `PrefixedReader` and bounded frame copying |
+| [websocket.rs](websocket.rs) | Header parsing, chained reader and bounded frame copying |
 | [status.rs](status.rs) | `StatusState` and JSON counter snapshot |
 | [health.rs](health.rs) | HTTP healthcheck, typed errors and shutdown signals |
 | [tests.rs](tests.rs) | HTTP, proxy, upgrade and fragmentation tests |
@@ -23,7 +23,7 @@ GET /status is handled locally with HTTP 200, JSON and `Cache-Control: no-store`
 
 For a trusted TCP peer, `forwarded_source` parses all `X-Forwarded-For` values and walks them right-to-left until an untrusted address. Invalid chains or untrusted transport peers fall back to the transport address. The selected source and local destination become a PROXY line written before the original HTTP request. The loopback listener must remain inaccessible externally.
 
-`proxy_websocket` splits both streams and uses `tokio::select!`: upstream-to-client is a byte copy; client-to-upstream checks frame lengths and aggregate fragmented-message size. `PrefixedReader` implements `AsyncRead` to replay bytes consumed during header parsing. Continuation frames share the accumulated budget, control frames do not count, and checked addition prevents overflow. Payloads stream through an 8 KiB buffer rather than allocating the declared length. RMQTT still enforces the MQTT packet limit and protocol validation.
+`proxy_websocket` splits both streams and uses `tokio::select!`: upstream-to-client is a byte copy; client-to-upstream checks frame lengths and aggregate fragmented-message size. `Cursor::new(client_trailing).chain(...)` replays already-read bytes using Tokio's standard reader composition. Continuation frames share the accumulated budget, control frames do not count, and checked addition prevents overflow. Payloads stream through an 8 KiB buffer rather than allocating the declared length. RMQTT still enforces the MQTT packet limit and protocol validation. Keep the frontend frame limit and trusted-proxy/status boundary until equivalent support exists at the RMQTT listener; removing the loopback transport alone would remove protections.
 
 ## Status and health
 

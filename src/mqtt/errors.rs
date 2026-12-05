@@ -26,6 +26,7 @@ pub enum ObserverErrorCode {
     PublishUnknownIata,
     PublishKeyMismatch,
     PublishStaleConnection,
+    // Reserved for clients that recognize the old code; no longer emitted.
     PublishStaleStatus,
     PublishReservedSubtopic,
     PublishSerialResponseInvalid,
@@ -33,8 +34,9 @@ pub enum ObserverErrorCode {
     PublishInvalidJson,
     PublishOriginMissing,
     PublishOriginMismatch,
-    // Reserved wire-code names; no current production emission path.
+    // ACL fallback when a principal cannot be resolved.
     PublishUnknownClient,
+    // Reserved wire-code name; no current production emission path.
     PublishInternalError,
 }
 

@@ -47,14 +47,13 @@ impl ObserverRegistry {
         }
     }
 
-    /// Whether `connection_id` (the exact generation identity string) is
-    /// the established owner of `public_key`.
-    pub fn is_owner(&self, public_key: &str, connection_id: &str) -> bool {
+    /// Whether the exact RMQTT connection generation owns this key.
+    pub fn is_owner(&self, public_key: &str, connection_id: &Id) -> bool {
         self.owners
             .lock()
             .expect("observer registry lock")
             .get(public_key)
-            .is_some_and(|owner| owner.to_string() == connection_id)
+            .is_some_and(|owner| owner == connection_id)
     }
 
     /// The currently established generation for `public_key`, if any.
@@ -89,15 +88,15 @@ mod tests {
         assert_eq!(registry.len(), 0);
         // First activation installs the owner and displaces nobody.
         assert!(registry.activate("KEY", &id("a-conn")).is_none());
-        assert!(registry.is_owner("KEY", &id("a-conn").to_string()));
+        assert!(registry.is_owner("KEY", &id("a-conn")));
         assert_eq!(registry.len(), 1);
         // The second activation atomically displaces the first: the
         // returned generation is exactly the one to disconnect, and the
         // registry already names the newcomer.
         let displaced = registry.activate("KEY", &id("b-conn"));
         assert_eq!(displaced, Some(id("a-conn")));
-        assert!(registry.is_owner("KEY", &id("b-conn").to_string()));
-        assert!(!registry.is_owner("KEY", &id("a-conn").to_string()));
+        assert!(registry.is_owner("KEY", &id("b-conn")));
+        assert!(!registry.is_owner("KEY", &id("a-conn")));
         assert_eq!(registry.len(), 1);
     }
 
@@ -107,11 +106,11 @@ mod tests {
         registry.activate("KEY", &id("a-conn"));
         // A stale generation cannot remove the current owner.
         assert!(!registry.release("KEY", &id("stale-conn")));
-        assert!(registry.is_owner("KEY", &id("a-conn").to_string()));
+        assert!(registry.is_owner("KEY", &id("a-conn")));
         // Unknown keys and exact-match removals behave.
         assert!(!registry.release("MISSING", &id("a-conn")));
         assert!(registry.release("KEY", &id("a-conn")));
-        assert!(!registry.is_owner("KEY", &id("a-conn").to_string()));
+        assert!(!registry.is_owner("KEY", &id("a-conn")));
         assert_eq!(registry.len(), 0);
         // Releasing twice is a safe no-op.
         assert!(!registry.release("KEY", &id("a-conn")));
@@ -141,12 +140,12 @@ mod tests {
         );
         assert_ne!(first, second);
         registry.activate("KEY", &first);
-        assert!(registry.is_owner("KEY", &first.to_string()));
+        assert!(registry.is_owner("KEY", &first));
         // A stale disconnect carrying the older generation string cannot
         // clear the newer owner even with an identical client ID.
         registry.activate("KEY", &second);
         assert!(!registry.release("KEY", &first));
-        assert!(registry.is_owner("KEY", &second.to_string()));
+        assert!(registry.is_owner("KEY", &second));
     }
 
     #[test]
@@ -185,6 +184,6 @@ mod tests {
         assert_eq!(displaced, 7);
         assert_eq!(registry.len(), 1);
         let owner = registry.owner("KEY").expect("exactly one owner");
-        assert!(registry.is_owner("KEY", &owner.to_string()));
+        assert!(registry.is_owner("KEY", &owner));
     }
 }
