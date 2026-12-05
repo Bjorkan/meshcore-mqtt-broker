@@ -202,9 +202,8 @@ mod tests {
 
     #[tokio::test]
     async fn publish_timeout_invalidates_connection_before_reusing_slot() {
-        let (client, _eventloop) = AsyncClient::new(
-            MqttOptions::new("timeout-test", "127.0.0.1", 1883), 1
-        );
+        let (client, _eventloop) =
+            AsyncClient::new(MqttOptions::new("timeout-test", "127.0.0.1", 1883), 1);
         let (complete, abandoned) = oneshot::channel();
         drop(abandoned);
         let target = RumqttTarget {
@@ -219,8 +218,11 @@ mod tests {
         assert!(!target.connected());
         assert!(target.state.lock().unwrap().pending.is_none());
         tokio::time::timeout(
-            Duration::from_secs(1), target.reconnect_requested.notified()
-        ).await.unwrap();
+            Duration::from_secs(1),
+            target.reconnect_requested.notified(),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

@@ -174,7 +174,10 @@ mod tests {
             PosterResult::Accepted
         );
         assert!(matches!(
-            classify_response(reqwest::StatusCode::BAD_GATEWAY, r#"{"code":"NODES_INSERTED"}"#),
+            classify_response(
+                reqwest::StatusCode::BAD_GATEWAY,
+                r#"{"code":"NODES_INSERTED"}"#
+            ),
             PosterResult::Retry(_)
         ));
         assert!(matches!(

@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{Config, HealthcheckConfig};
-use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};
 use crate::mqtt::broker::ObserverRegistry;
+use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};
 use rmqtt::context::ServerContext;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
