@@ -72,7 +72,6 @@ use async_trait::async_trait;
 #[allow(unused_imports)]
 use bitflags::Flags;
 use bytestring::ByteString;
-use futures::channel::mpsc::unbounded;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -155,9 +154,8 @@ impl SessionState {
         log::debug!("server_topic_aliases: {server_topic_aliases:?}");
         log::debug!("client_topic_aliases: {client_topic_aliases:?}");
 
-        let (tx, rx) = unbounded();
-        let tx = SessionTx::new(
-            tx,
+        let (tx, rx) = SessionTx::new(
+            1024,
             #[cfg(feature = "debug")]
             session.scx.clone(),
         );
@@ -877,7 +875,7 @@ impl SessionState {
 
     #[inline]
     async fn will_delay_interval(&self) -> Option<Duration> {
-        self.connect_info().await.ok()?.last_will().and_then(|lw| lw.will_delay_interval())
+        self.connect_info().await.ok()?.last_will().and_then(|lw| lw.will_delay_interval()).filter(|delay| !delay.is_zero())
     }
 
     #[inline]
@@ -1111,7 +1109,16 @@ impl SessionState {
             None
         };
 
-        Self::forwards(&self.scx, from, publish, message_storage_available, message_expiry_interval).await?;
+        let qos = publish.qos;
+        if let Err(error) = Self::forwards(&self.scx, from, publish, message_storage_available, message_expiry_interval).await {
+            if matches!(error.downcast_ref::<MqttError>(), Some(MqttError::PublishAckReason(PublishAckReason::QuotaExceeded, _)))
+                && qos != QoS::AtMostOnce
+                && matches!(self.connect_info().await?.as_ref(), ConnectInfo::V5(..))
+            {
+                return Ok(PublishResult::reason_code(PublishAckReason::QuotaExceeded, Some("Retained storage quota exceeded".into()), false));
+            }
+            return Err(error);
+        }
 
         Ok(PublishResult::success())
     }
@@ -1707,7 +1714,7 @@ impl SessionState {
                 }
 
                 //rerelease
-                self.tx.unbounded_send(Message::SendRerelease(iflt_msg))?;
+                self.tx.try_send(Message::SendRerelease(iflt_msg))?;
             }
         }
         Ok(())
@@ -1765,9 +1772,10 @@ impl SessionState {
 
     #[inline]
     pub(crate) async fn forward(&self, from: From, p: Publish) {
-        let res = if let Err(e) = self.tx.unbounded_send(Message::Forward(from, p)) {
+        let res = if let Err(e) = self.tx.try_send(Message::Forward(from, p)) {
+            let reason = if e.is_full() { Reason::MessageQueueFull } else { Reason::from_static("Tx is closed") };
             if let Message::Forward(from, p) = e.into_inner() {
-                Err((from, p, Reason::from("Send Publish message error, Tx is closed")))
+                Err((from, p, reason))
             } else {
                 Ok(())
             }

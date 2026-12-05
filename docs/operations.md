@@ -144,3 +144,5 @@ Save sanitized logs, exact image/commit, status snapshot and reproducible client
 Retained capacity is bounded by the limits in [the MQTT protocol guide](protocol.md#retention-and-delivery). Watch the `retained storage quota exceeded` warnings (aggregated at powers of two). A rejected replacement preserves the previous retained value. Explicit retained clears and MQTT 5 expiry release quota; restart resets all state. Optional integration exports remain independent of local retention.
 
 Session state is retained for at most five minutes after disconnect. Delayed observer Wills are not supported; configure immediate Wills. The broker deduplicates scheduled denial closes per connection generation.
+
+The 4096 total-session limit includes offline sessions. RMQTT's per-session mailbox is bounded to 1024 buffered entries plus one sender slot. At saturation, messages may be dropped and a new connection refused; reduce fan-out/publish rates and check slow consumers. MQTT 5 QoS 1/2 retained quota failures are negative acknowledgements (0x97); other versions or QoS 0 disconnect on quota failure.

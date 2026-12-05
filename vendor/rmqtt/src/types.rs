@@ -89,7 +89,7 @@ pub type AssignedClientId = bool;
 pub type IsPing = bool;
 
 pub type Tx = SessionTx;
-pub type Rx = futures::channel::mpsc::UnboundedReceiver<Message>;
+pub type Rx = futures::channel::mpsc::Receiver<Message>;
 
 pub type DashSet<V> = dashmap::DashSet<V, ahash::RandomState>;
 pub type DashMap<K, V> = dashmap::DashMap<K, V, ahash::RandomState>;
@@ -119,38 +119,39 @@ pub(crate) const UNDEFINED: &str = "undefined";
 
 /// A sender for delivering messages to a specific MQTT session.
 ///
-/// Wraps an unbounded MPSC sender with optional debug statistics tracking.
-/// When the `debug` feature is enabled, each send increments a session channel counter.
+/// Bounded mailbox: clone the handle, not the underlying futures sender,
+/// since each sender clone would reserve another slot.
 #[derive(Clone)]
 pub struct SessionTx {
     #[cfg(feature = "debug")]
     scx: ServerContext,
-    tx: futures::channel::mpsc::UnboundedSender<Message>,
+    tx: Arc<std::sync::Mutex<futures::channel::mpsc::Sender<Message>>>,
 }
 
 impl SessionTx {
     pub fn new(
-        tx: futures::channel::mpsc::UnboundedSender<Message>,
+        capacity: usize,
         #[cfg(feature = "debug")] scx: ServerContext,
-    ) -> Self {
-        Self {
-            tx,
+    ) -> (Self, Rx) {
+        let (tx, rx) = futures::channel::mpsc::channel(capacity);
+        (Self {
+            tx: Arc::new(std::sync::Mutex::new(tx)),
             #[cfg(feature = "debug")]
             scx,
-        }
+        }, rx)
     }
 
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.tx.is_closed()
+        self.tx.lock().expect("session sender lock").is_closed()
     }
 
     #[inline]
-    pub fn unbounded_send(
+    pub fn try_send(
         &self,
         msg: Message,
     ) -> std::result::Result<(), futures::channel::mpsc::TrySendError<Message>> {
-        match self.tx.unbounded_send(msg) {
+        match self.tx.lock().expect("session sender lock").try_send(msg) {
             Ok(()) => {
                 #[cfg(feature = "debug")]
                 self.scx.stats.debug_session_channels.inc();

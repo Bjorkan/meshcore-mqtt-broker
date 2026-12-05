@@ -12,6 +12,7 @@ use meshcore_mqtt_broker::target_mqtt::TargetBridge;
 use rmqtt::context::ServerContext;
 use rmqtt::net::Builder;
 use rmqtt::server::MqttServer;
+use rmqtt::shared::DefaultShared;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -52,6 +53,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let (internal_reservation, internal_addr) = reserve_loopback_address()?;
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
     let scx = ServerContext::new().build().await;
+    *scx.extends.shared_mut().await = Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(MAX_FRONTEND_CONNECTIONS));
     let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),

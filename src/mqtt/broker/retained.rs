@@ -220,7 +220,7 @@ impl RetainStorage for MemoryRetainStorage {
                     "retained storage quota exceeded"
                 );
             }
-            return Err(io::Error::other("retained storage quota exceeded").into());
+            return Err(rmqtt::net::MqttError::PublishAckReason(rmqtt::codec::v5::PublishAckReason::QuotaExceeded, "Retained storage quota exceeded".into()).into());
         }
         // Check before replacing so rejected writes cannot erase an old
         // value or its expiry index.

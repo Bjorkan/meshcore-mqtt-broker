@@ -18,6 +18,7 @@ use rmqtt::context::ServerContext;
 use rmqtt::hook::Handler;
 use rmqtt::net::Builder;
 use rmqtt::server::MqttServer;
+use rmqtt::shared::DefaultShared;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
@@ -80,7 +81,7 @@ async fn start_broker_with_integrations(
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
 ) -> Broker {
-    start_broker_inner(heartbeat_interval, target, meshcore_io, None).await
+    start_broker_inner(heartbeat_interval, target, meshcore_io, None, 4096).await
 }
 
 async fn start_broker_inner(
@@ -88,6 +89,7 @@ async fn start_broker_inner(
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
     mqueue_len: Option<usize>,
+    max_sessions: usize,
 ) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
@@ -124,6 +126,7 @@ async fn start_broker_inner(
         },
     });
     let scx = ServerContext::new().build().await;
+    *scx.extends.shared_mut().await = Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(max_sessions));
     let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
@@ -1479,7 +1482,7 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
         .unwrap();
     let stored = entries
         .iter()
-        .find(|row| row.0.as_ref() == topic.as_str())
+        .find(|row| <rmqtt::types::TopicName as AsRef<str>>::as_ref(&row.0) == topic.as_str())
         .unwrap();
     assert!(
         stored.2.is_none(),
@@ -1498,6 +1501,41 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     .await;
     assert_eq!(subscribe(&mut new_late, 1, &topic).await, 0);
     assert_no_packet(&mut new_late).await;
+}
+
+#[tokio::test]
+async fn session_limit_counts_offline_sessions() {
+    let broker = start_broker_inner(None, None, None, None, 1).await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let first = observer_connect_v5(broker.port, "capacity-first", &username, &token).await;
+    drop(first);
+    let mut second = websocket(broker.port).await;
+    second.send(Message::Binary(mqtt_connect("capacity-second", &username, &token).into())).await.unwrap();
+    let ack = read_packet(&mut second).await;
+    assert_eq!(ack, vec![0x20, 0x02, 0x00, 0x03]);
+    let _resumed = observer_connect_v5(broker.port, "capacity-first", &username, &token).await;
+}
+
+#[tokio::test]
+async fn session_mailbox_is_bounded_across_sender_clones() {
+    use rmqtt::types::{Message as SessionMessage, Reason, SessionTx};
+    let (tx, mut rx) = SessionTx::new(1);
+    let mut accepted = 0;
+    for _ in 0..10 {
+        match tx.clone().try_send(SessionMessage::Closed(Reason::from_static("test"))) {
+            Ok(()) => accepted += 1,
+            Err(error) => {
+                assert!(error.is_full());
+                break;
+            }
+        }
+    }
+    assert!((1..=2).contains(&accepted));
+    for _ in 0..accepted {
+        assert!(rx.next().await.is_some());
+    }
+    assert!(tx.try_send(SessionMessage::Closed(Reason::from_static("test"))).is_ok());
 }
 
 async fn qos1_publish(socket: &mut Socket, topic: &str, data: &[u8], retain: bool) {
@@ -2121,7 +2159,7 @@ async fn malformed_retained_projection_is_dropped_and_full_value_survives() {
 }
 
 async fn start_small_queue_broker() -> Broker {
-    start_broker_inner(None, None, None, Some(2)).await
+    start_broker_inner(None, None, None, Some(2), 4096).await
 }
 
 async fn unsubscribe(socket: &mut Socket, packet_id: u16, topic: &str) {

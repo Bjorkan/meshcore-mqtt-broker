@@ -445,6 +445,12 @@ impl Entry for LockEntry {
 
     #[inline]
     async fn set(&mut self, s: Session, tx: Tx) -> Result<()> {
+        let _admission = self.shared.admission.lock().expect("session admission lock");
+        if !self.shared.peers.contains_key(&self.id.client_id)
+            && self.shared.peers.len() >= self.shared.max_sessions
+        {
+            return Err(anyhow!("broker session capacity exceeded"));
+        }
         self.shared.peers.insert(self.id.client_id.clone(), EntryItem { s, tx });
         Ok(())
     }
@@ -476,8 +482,11 @@ impl Entry for LockEntry {
 
         if let Some(peer_tx) = self.tx().filter(|tx| !tx.is_closed()) {
             let (tx, rx) = oneshot::channel();
-            if let Ok(()) = peer_tx.unbounded_send(Message::Kick(tx, self.id.clone(), clean_start, is_admin))
-            {
+            let sent = peer_tx.try_send(Message::Kick(tx, self.id.clone(), clean_start, is_admin));
+            if sent.as_ref().is_err_and(|error| error.is_full()) {
+                return Err(anyhow!("session mailbox full; kick not enqueued"));
+            }
+            if sent.is_ok() {
                 match tokio::time::timeout(Duration::from_secs(5), rx).await {
                     Ok(Ok(())) => {
                         log::debug!("{:?} kicked, from {:?}", self.id, self.session().map(|s| s.id.clone()));
@@ -598,10 +607,10 @@ impl Entry for LockEntry {
             log::warn!("{:?} forward, from:{:?}, error: Tx is None", self.id, from);
             return Err((from, p, Reason::from_static("Tx is None")));
         };
-        if let Err(e) = tx.unbounded_send(Message::Forward(from, p)) {
-            log::warn!("{:?} forward, error: {:?}", self.id, e);
+        if let Err(e) = tx.try_send(Message::Forward(from, p)) {
+            let reason = if e.is_full() { Reason::MessageQueueFull } else { Reason::from_static("Tx is closed") };
             if let Message::Forward(from, p) = e.into_inner() {
-                return Err((from, p, Reason::from_static("Tx is closed")));
+                return Err((from, p, reason));
             }
         }
         Ok(())
@@ -648,13 +657,24 @@ pub struct DefaultShared {
     scx: Option<ServerContext>,
     lockers: Arc<DashMap<ClientId, Arc<Mutex<()>>>>,
     peers: Arc<DashMap<ClientId, EntryItem>>,
+    admission: Arc<std::sync::Mutex<()>>,
+    max_sessions: usize,
 }
 
 impl DefaultShared {
     /// Create a new `DefaultShared` instance.
     #[inline]
     pub fn new(scx: Option<ServerContext>) -> DefaultShared {
-        Self { scx, lockers: Arc::new(DashMap::default()), peers: Arc::new(DashMap::default()) }
+        Self {
+            scx, lockers: Arc::new(DashMap::default()), peers: Arc::new(DashMap::default()),
+            admission: Arc::new(std::sync::Mutex::new(())), max_sessions: usize::MAX,
+        }
+    }
+
+    /// Bound both online and offline peers using the existing session map.
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.max_sessions = max_sessions;
+        self
     }
 
     #[inline]
@@ -933,17 +953,10 @@ impl Shared for DefaultShared {
                 continue;
             };
 
-            if let Err(e) = tx.unbounded_send(Message::Forward(from.clone(), p)) {
-                log::warn!(
-                    "forwards_to failed, from:{:?}, to:{:?}, topic_filter:{:?}, topic:{:?}, reason:{:?}",
-                    from,
-                    client_id,
-                    topic_filter,
-                    publish.topic,
-                    e
-                );
+            if let Err(e) = tx.try_send(Message::Forward(from.clone(), p)) {
+                let reason = if e.is_full() { Reason::MessageQueueFull } else { Reason::from_static("Connection Tx is closed") };
                 if let Message::Forward(from, p) = e.into_inner() {
-                    errs.push((to, from, p, Reason::from_static("Connection Tx is closed")));
+                    errs.push((to, from, p, reason));
                 }
             } else {
                 // Collect successful session info with shared group expansion

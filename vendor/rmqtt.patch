@@ -880,3 +880,317 @@
      let (session_present, _has_offline_session, offline_info) =
          match entry.kick(clean_session, clean_session, false).await {
              Err(e) => {
+--- a/rmqtt-0.24.0/src/types.rs
++++ b/vendor/rmqtt/src/types.rs
+@@ -89,7 +89,7 @@
+ pub type IsPing = bool;
+ 
+ pub type Tx = SessionTx;
+-pub type Rx = futures::channel::mpsc::UnboundedReceiver<Message>;
++pub type Rx = futures::channel::mpsc::Receiver<Message>;
+ 
+ pub type DashSet<V> = dashmap::DashSet<V, ahash::RandomState>;
+ pub type DashMap<K, V> = dashmap::DashMap<K, V, ahash::RandomState>;
+--- a/rmqtt-0.24.0/src/types.rs
++++ b/vendor/rmqtt/src/types.rs
+@@ -119,38 +119,39 @@
+ 
+ /// A sender for delivering messages to a specific MQTT session.
+ ///
+-/// Wraps an unbounded MPSC sender with optional debug statistics tracking.
+-/// When the `debug` feature is enabled, each send increments a session channel counter.
+-#[derive(Clone)]
+-pub struct SessionTx {
+-    #[cfg(feature = "debug")]
+-    scx: ServerContext,
+-    tx: futures::channel::mpsc::UnboundedSender<Message>,
+-}
+-
+-impl SessionTx {
+-    pub fn new(
+-        tx: futures::channel::mpsc::UnboundedSender<Message>,
+-        #[cfg(feature = "debug")] scx: ServerContext,
+-    ) -> Self {
+-        Self {
+-            tx,
+-            #[cfg(feature = "debug")]
+-            scx,
+-        }
+-    }
+-
+-    #[inline]
+-    pub fn is_closed(&self) -> bool {
+-        self.tx.is_closed()
+-    }
+-
+-    #[inline]
+-    pub fn unbounded_send(
+-        &self,
+-        msg: Message,
+-    ) -> std::result::Result<(), futures::channel::mpsc::TrySendError<Message>> {
+-        match self.tx.unbounded_send(msg) {
++/// Bounded mailbox: clone the handle, not the underlying futures sender,
++/// since each sender clone would reserve another slot.
++#[derive(Clone)]
++pub struct SessionTx {
++    #[cfg(feature = "debug")]
++    scx: ServerContext,
++    tx: Arc<std::sync::Mutex<futures::channel::mpsc::Sender<Message>>>,
++}
++
++impl SessionTx {
++    pub fn new(
++        capacity: usize,
++        #[cfg(feature = "debug")] scx: ServerContext,
++    ) -> (Self, Rx) {
++        let (tx, rx) = futures::channel::mpsc::channel(capacity);
++        (Self {
++            tx: Arc::new(std::sync::Mutex::new(tx)),
++            #[cfg(feature = "debug")]
++            scx,
++        }, rx)
++    }
++
++    #[inline]
++    pub fn is_closed(&self) -> bool {
++        self.tx.lock().expect("session sender lock").is_closed()
++    }
++
++    #[inline]
++    pub fn try_send(
++        &self,
++        msg: Message,
++    ) -> std::result::Result<(), futures::channel::mpsc::TrySendError<Message>> {
++        match self.tx.lock().expect("session sender lock").try_send(msg) {
+             Ok(()) => {
+                 #[cfg(feature = "debug")]
+                 self.scx.stats.debug_session_channels.inc();
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -72,7 +72,6 @@
+ #[allow(unused_imports)]
+ use bitflags::Flags;
+ use bytestring::ByteString;
+-use futures::channel::mpsc::unbounded;
+ use futures::StreamExt;
+ use serde::{Deserialize, Serialize};
+ use serde_json::json;
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -154,9 +154,8 @@
+         log::debug!("server_topic_aliases: {server_topic_aliases:?}");
+         log::debug!("client_topic_aliases: {client_topic_aliases:?}");
+ 
+-        let (tx, rx) = unbounded();
+-        let tx = SessionTx::new(
+-            tx,
++        let (tx, rx) = SessionTx::new(
++            1024,
+             #[cfg(feature = "debug")]
+             session.scx.clone(),
+         );
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -875,7 +875,7 @@
+ 
+     #[inline]
+     async fn will_delay_interval(&self) -> Option<Duration> {
+-        self.connect_info().await.ok()?.last_will().and_then(|lw| lw.will_delay_interval())
++        self.connect_info().await.ok()?.last_will().and_then(|lw| lw.will_delay_interval()).filter(|delay| !delay.is_zero())
+     }
+ 
+     #[inline]
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1705,7 +1705,7 @@
+                 }
+ 
+                 //rerelease
+-                self.tx.unbounded_send(Message::SendRerelease(iflt_msg))?;
++                self.tx.try_send(Message::SendRerelease(iflt_msg))?;
+             }
+         }
+         Ok(())
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1763,9 +1763,10 @@
+ 
+     #[inline]
+     pub(crate) async fn forward(&self, from: From, p: Publish) {
+-        let res = if let Err(e) = self.tx.unbounded_send(Message::Forward(from, p)) {
+-            if let Message::Forward(from, p) = e.into_inner() {
+-                Err((from, p, Reason::from("Send Publish message error, Tx is closed")))
++        let res = if let Err(e) = self.tx.try_send(Message::Forward(from, p)) {
++            let reason = if e.is_full() { Reason::MessageQueueFull } else { Reason::from_static("Tx is closed") };
++            if let Message::Forward(from, p) = e.into_inner() {
++                Err((from, p, reason))
+             } else {
+                 Ok(())
+             }
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1109,7 +1109,16 @@
+             None
+         };
+ 
+-        Self::forwards(&self.scx, from, publish, message_storage_available, message_expiry_interval).await?;
++        let qos = publish.qos;
++        if let Err(error) = Self::forwards(&self.scx, from, publish, message_storage_available, message_expiry_interval).await {
++            if matches!(error.downcast_ref::<MqttError>(), Some(MqttError::PublishAckReason(PublishAckReason::QuotaExceeded, _)))
++                && qos != QoS::AtMostOnce
++                && matches!(self.connect_info().await?.as_ref(), ConnectInfo::V5(..))
++            {
++                return Ok(PublishResult::reason_code(PublishAckReason::QuotaExceeded, Some("Retained storage quota exceeded".into()), false));
++            }
++            return Err(error);
++        }
+ 
+         Ok(PublishResult::success())
+     }
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -445,6 +445,12 @@
+ 
+     #[inline]
+     async fn set(&mut self, s: Session, tx: Tx) -> Result<()> {
++        let _admission = self.shared.admission.lock().expect("session admission lock");
++        if !self.shared.peers.contains_key(&self.id.client_id)
++            && self.shared.peers.len() >= self.shared.max_sessions
++        {
++            return Err(anyhow!("broker session capacity exceeded"));
++        }
+         self.shared.peers.insert(self.id.client_id.clone(), EntryItem { s, tx });
+         Ok(())
+     }
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -482,8 +482,11 @@
+ 
+         if let Some(peer_tx) = self.tx().filter(|tx| !tx.is_closed()) {
+             let (tx, rx) = oneshot::channel();
+-            if let Ok(()) = peer_tx.unbounded_send(Message::Kick(tx, self.id.clone(), clean_start, is_admin))
+-            {
++            let sent = peer_tx.try_send(Message::Kick(tx, self.id.clone(), clean_start, is_admin));
++            if sent.as_ref().is_err_and(|error| error.is_full()) {
++                return Err(anyhow!("session mailbox full; kick not enqueued"));
++            }
++            if sent.is_ok() {
+                 match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                     Ok(Ok(())) => {
+                         log::debug!("{:?} kicked, from {:?}", self.id, self.session().map(|s| s.id.clone()));
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -607,10 +607,10 @@
+             log::warn!("{:?} forward, from:{:?}, error: Tx is None", self.id, from);
+             return Err((from, p, Reason::from_static("Tx is None")));
+         };
+-        if let Err(e) = tx.unbounded_send(Message::Forward(from, p)) {
+-            log::warn!("{:?} forward, error: {:?}", self.id, e);
+-            if let Message::Forward(from, p) = e.into_inner() {
+-                return Err((from, p, Reason::from_static("Tx is closed")));
++        if let Err(e) = tx.try_send(Message::Forward(from, p)) {
++            let reason = if e.is_full() { Reason::MessageQueueFull } else { Reason::from_static("Tx is closed") };
++            if let Message::Forward(from, p) = e.into_inner() {
++                return Err((from, p, reason));
+             }
+         }
+         Ok(())
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -657,6 +657,8 @@
+     scx: Option<ServerContext>,
+     lockers: Arc<DashMap<ClientId, Arc<Mutex<()>>>>,
+     peers: Arc<DashMap<ClientId, EntryItem>>,
++    admission: Arc<std::sync::Mutex<()>>,
++    max_sessions: usize,
+ }
+ 
+ impl DefaultShared {
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -665,7 +665,16 @@
+     /// Create a new `DefaultShared` instance.
+     #[inline]
+     pub fn new(scx: Option<ServerContext>) -> DefaultShared {
+-        Self { scx, lockers: Arc::new(DashMap::default()), peers: Arc::new(DashMap::default()) }
++        Self {
++            scx, lockers: Arc::new(DashMap::default()), peers: Arc::new(DashMap::default()),
++            admission: Arc::new(std::sync::Mutex::new(())), max_sessions: usize::MAX,
++        }
++    }
++
++    /// Bound both online and offline peers using the existing session map.
++    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
++        self.max_sessions = max_sessions;
++        self
+     }
+ 
+     #[inline]
+--- a/rmqtt-0.24.0/src/shared.rs
++++ b/vendor/rmqtt/src/shared.rs
+@@ -953,17 +953,10 @@
+                 continue;
+             };
+ 
+-            if let Err(e) = tx.unbounded_send(Message::Forward(from.clone(), p)) {
+-                log::warn!(
+-                    "forwards_to failed, from:{:?}, to:{:?}, topic_filter:{:?}, topic:{:?}, reason:{:?}",
+-                    from,
+-                    client_id,
+-                    topic_filter,
+-                    publish.topic,
+-                    e
+-                );
+-                if let Message::Forward(from, p) = e.into_inner() {
+-                    errs.push((to, from, p, Reason::from_static("Connection Tx is closed")));
++            if let Err(e) = tx.try_send(Message::Forward(from.clone(), p)) {
++                let reason = if e.is_full() { Reason::MessageQueueFull } else { Reason::from_static("Connection Tx is closed") };
++                if let Message::Forward(from, p) = e.into_inner() {
++                    errs.push((to, from, p, reason));
+                 }
+             } else {
+                 // Collect successful session info with shared group expansion
+--- a/rmqtt-0.24.0/src/v3.rs
++++ b/vendor/rmqtt/src/v3.rs
+@@ -350,7 +350,7 @@
+ 
+     //transfer session state
+     if let Some(o) = offline_info {
+-        if let Err(e) = state.tx().unbounded_send(Message::SessionStateTransfer(o, clean_session)) {
++        if let Err(e) = state.tx().try_send(Message::SessionStateTransfer(o, clean_session)) {
+             return Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e.into()));
+         }
+     }
+--- a/rmqtt-0.24.0/src/v3.rs
++++ b/vendor/rmqtt/src/v3.rs
+@@ -363,7 +363,7 @@
+             match auto_subscription.subscribes(state.id()).await {
+                 Err(e) => return Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e)),
+                 Ok(subs) => {
+-                    if let Err(e) = state.tx().unbounded_send(Message::Subscribes(subs, None)) {
++                    if let Err(e) = state.tx().try_send(Message::Subscribes(subs, None)) {
+                         return Err((ConnectAckReason::V3(ConnectAckReasonV3::ServiceUnavailable), e.into()));
+                     }
+                 }
+--- a/rmqtt-0.24.0/src/v5.rs
++++ b/vendor/rmqtt/src/v5.rs
+@@ -392,7 +392,7 @@
+ 
+     //transfer session state
+     if let Some(o) = offline_info {
+-        if let Err(e) = state.tx().unbounded_send(Message::SessionStateTransfer(o, clean_session)) {
++        if let Err(e) = state.tx().try_send(Message::SessionStateTransfer(o, clean_session)) {
+             return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
+         }
+     }
+--- a/rmqtt-0.24.0/src/v5.rs
++++ b/vendor/rmqtt/src/v5.rs
+@@ -405,7 +405,7 @@
+             match auto_subscription.subscribes(state.id()).await {
+                 Err(e) => return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e)),
+                 Ok(subs) => {
+-                    if let Err(e) = state.tx().unbounded_send(Message::Subscribes(subs, None)) {
++                    if let Err(e) = state.tx().try_send(Message::Subscribes(subs, None)) {
+                         return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
+                     }
+                 }

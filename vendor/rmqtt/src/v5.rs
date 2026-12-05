@@ -392,7 +392,7 @@ async fn _handshake(
 
     //transfer session state
     if let Some(o) = offline_info {
-        if let Err(e) = state.tx().unbounded_send(Message::SessionStateTransfer(o, clean_session)) {
+        if let Err(e) = state.tx().try_send(Message::SessionStateTransfer(o, clean_session)) {
             return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
         }
     }
@@ -405,7 +405,7 @@ async fn _handshake(
             match auto_subscription.subscribes(state.id()).await {
                 Err(e) => return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e)),
                 Ok(subs) => {
-                    if let Err(e) = state.tx().unbounded_send(Message::Subscribes(subs, None)) {
+                    if let Err(e) = state.tx().try_send(Message::Subscribes(subs, None)) {
                         return Err((ConnectAckReason::V5(ConnectAckReasonV5::ServerUnavailable), e.into()));
                     }
                 }

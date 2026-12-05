@@ -44,3 +44,5 @@ Add focused unit tests and actual network integration tests for changed contract
 - Introduce new traits, boxed trait objects or dependencies only for a
   demonstrated boundary (for example the already-existing Target sink
   and HTTP poster test doubles); do not add abstractions speculatively.
+
+Keep RMQTT's shared map capped at 4096 total sessions (including offline) and the bounded single-sender mailbox. Use RMQTT's five-minute maximum session expiry, no implicit message expiry, immediate observer Wills, and typed retained quota rejection. Do not layer a second session or delivery queue over RMQTT.
