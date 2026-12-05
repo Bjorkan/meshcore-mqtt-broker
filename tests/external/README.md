@@ -1,5 +1,7 @@
 # External integration checks
 
+[Project home](../../README.md) · [Development and verification](../../docs/development.md)
+
 The locked Rust suite remains the deterministic CI baseline. These checks add
 real client, container and certificate boundaries without requiring production
 credentials or services.
@@ -12,11 +14,11 @@ credentials or services.
 | Deployment WSS | Exact deployed image, isolated broker, actual Traefik TLS endpoint, synthetic Paho/observer traffic | `bash tests/external/run-deployment-wss.sh IMAGE HOSTNAME NETWORK` |
 | MeshCore.io image | Exact image, MQTT advert ingress, signature-verifying HTTP server, terminal/retry/timeout/recovery/shutdown | `python3 tests/external/run-meshcore-http.py IMAGE PAHO_BINARY` |
 
-Both shell checks create temporary synthetic credentials/configuration and
+The local Paho and Target TLS shell checks create temporary synthetic credentials/configuration and
 clean up their process, image and container resources. The TLS check requires
 Docker host networking (Linux), Go and OpenSSL. The Paho check requires Go and
 `curl`. Public `wss://` reverse-proxy validation can use the Paho program
-directly as described in `beacon-paho/README.md`.
+directly as described in the [Paho client guide](beacon-paho/README.md). See the [Target TLS guide](target-tls/README.md) for reusing an existing image or server.
 
 These tests do not claim access to a production Beacon deployment, physical
 observer hardware or the public MeshCore.io service. Hardware/service-specific

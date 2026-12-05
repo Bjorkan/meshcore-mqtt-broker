@@ -34,7 +34,7 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 
 ## Established ownership
 
-`ObserverRegistry` uses Arc<Mutex<`HashMap`<String, `Id`>>>. `Id` represents an exact connection generation, not merely client ID. `activate` atomically replaces/returns the displaced owner; `release` compares the full generation before removing. Routing, authorization and `observer_count` all derive from the same registry. Displaced sessions are kicked only after releasing locks, with exact-generation targeting.
+`ObserverRegistry` uses `Arc<Mutex<HashMap<String, Id>>>`. `Id` represents an exact connection generation, not merely client ID. `activate` atomically replaces/returns the displaced owner; `release` compares the full generation before removing. Routing, authorization and `observer_count` all derive from the same registry. Displaced sessions are kicked only after releasing locks, with exact-generation targeting.
 
 The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks `id_same` and updates the registry inside its scope. It skips activation on contention. That is a known potential availability edge case, not evidence that every interleaving is safe; see [architecture limitations](../../../docs/architecture.md#limitations). Do not add a second ownership map or hold a synchronous lock across await.
 
@@ -42,9 +42,9 @@ The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks 
 
 `RoleRouter` delegates relation management to `DefaultRouter` and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so `RetainAuthorize` is a separate early check.
 
-`MemoryRetainStorage` has `Arc<Inner>` with a Tokio Mutex<State>. State uses a `BTreeMap` of topic to original Retain plus optional `Instant` deadline, and a `BTreeSet` of expiry keys. Expired entries are purged during storage operations. `get` scans matching entries; storage is not capped and never applies recipient redaction. `maximum_entries` tracks a high-water mark, not a capacity limit.
+`MemoryRetainStorage` has `Arc<Inner>` with a Tokio `Mutex<State>`. State uses a `BTreeMap` of topic to original Retain plus optional `Instant` deadline, and a `BTreeSet` of expiry keys. Expired entries are purged during storage operations. `get` scans matching entries; storage is not capped and never applies recipient redaction. `maximum_entries` tracks a high-water mark, not a capacity limit.
 
-`BeforeDelivery` calls `delivery_decision` with the destination `Id` and publication source. Unknown principal or disallowed concrete topic => Drop. Authorized observer => Unchanged. `Subscriber` projection error => Drop; unmatched rule => Unchanged; matched rule => Replace (possibly unchanged payload bytes, but User Properties, Response Topic and Correlation Data stripped). The vendored engine applies this gate before packet ID/inflight handling, including retransmissions. Original retained/queued input is preserved.
+`BeforeDelivery` calls `delivery_decision` with the destination `Id` and publication source. The result is a `DeliveryDecision`: `Drop` for an unknown principal, denied topic or projection error; `Unchanged` for an authorized observer or unmatched redaction rule; `Replace` for a matched rule (possibly unchanged payload bytes, but User Properties, Response Topic and Correlation Data stripped). The vendored engine applies this gate before packet ID/inflight handling, including retransmissions. Original retained/queued input is preserved.
 
 ## Other runtime state
 

@@ -1,6 +1,8 @@
 # Target MQTT TLS scratch-image check
 
-`run-target-tls.sh` builds the production `scratch` image and starts this
+[External integration checks](../README.md) · [Target MQTT implementation](../../../src/target_mqtt/README.md)
+
+[run-target-tls.sh](../run-target-tls.sh) builds the production `scratch` image and starts this
 minimal synthetic MQTT 3.1.1 broker behind Go TLS. It verifies:
 
 1. a mounted synthetic CA and `localhost` SAN connect successfully;

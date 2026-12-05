@@ -10,6 +10,8 @@ and records upstream commit `0bcef5df967441e6fe7ab587fdc2ceb5e788e5df`.
 The upstream repository's MIT license accompanies the vendored source.
 [Upstream license](vendor/rmqtt/LICENSE) · [Local changes against the registry archive](vendor/rmqtt.patch)
 
+## Local RMQTT patch
+
 The patch adds a recipient-aware delivery decision before packet-ID allocation,
 preserves original inflight content for reauthorization, pins router and retained
 senders to the matched session, and isolates client-ID takeover by exact
@@ -21,9 +23,9 @@ held filter does not consume capacity, deep unsubscribes are ignored, and
 persistent-session restoration applies the same limits), and it adds a
 recipient-aware retained pre-enqueue check so unauthorized retained topics never
 consume delivery-queue capacity; the final delivery gate still applies at send
-time. It also drops the redundant explicit username from one authentication
-debug log line (the connection identity is already logged); no passwords, JWTs
-or authentication secrets were or are logged. It adds a `PostAuthenticate`
+time. It also removes redundant explicit username logging from one authentication
+debug statement. Connection identities may still include usernames; never
+include passwords, JWTs or signing secrets in logs. It adds a `PostAuthenticate`
 hook that fires after credential verification but before the entry lock is
 taken, the previous session is kicked, or any session state is stored, so a
 pending handshake can be observed without disturbing the established owner;

@@ -2,7 +2,7 @@
 
 [MQTT implementation](../README.md) · [Client protocol](../../../docs/protocol.md)
 
-Authentication answers who is connecting, not whether that connection currently owns an observer key. The broker adapter owns the latter decision through ObserverRegistry.
+Authentication answers who is connecting, not whether that connection currently owns an observer key. The broker adapter owns the latter decision through `ObserverRegistry`.
 
 ## Files and types
 
@@ -12,7 +12,7 @@ Authentication answers who is connecting, not whether that connection currently 
 | [jwt.rs](jwt.rs) | Header/Claims parsing and Ed25519 signature verification |
 | [subscribers.rs](subscribers.rs) | `SubscriberConnections` and atomic connection admission/release |
 
-`Principal::Subscriber` contains the exact configured username and Arc<`AccessPolicy`>. `Principal::Publisher` contains a normalized uppercase public key. `AuthService` holds `Arc<Config>` and SubscriberConnections.
+`Principal::Subscriber` contains the exact configured username and `Arc<AccessPolicy>`. `Principal::Publisher` contains a normalized uppercase public key. `AuthService` holds `Arc<Config>` and `SubscriberConnections`.
 
 `principal_from_username` reconstructs the principal from a known session username; it does not verify a password or reserve a connection. Use it only with an identity already authenticated by the broker. It is not a public authentication API.
 

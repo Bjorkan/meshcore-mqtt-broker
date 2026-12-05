@@ -1,4 +1,6 @@
-# Security Policy
+# Security policy
+
+[Project home](README.md) · [Deployment guide](docs/deployment.md) · [Subscriber policies](docs/policies.md)
 
 ## Reporting a vulnerability
 
@@ -8,7 +10,9 @@ JWTs, signing keys, target-MQTT passwords or sensitive configuration.
 
 ## Subscriber access
 
-Subscriber wildcard policies include public observer extension topics. Scope private grants to the intended IATA, observer key and fourth-level root. Redaction removes configured fields and three publisher-controlled MQTT 5 properties on the recipient copy. Other fields, including raw radio packets, remain visible. Review each integration's access independently. A retained serial command can replay after reconnect and requires an authorized retained clear. Keep subscriber credentials and control-plane grants restricted to their intended operators.
+Give each account only the access it needs. Public wildcard grants include public observer extension topics; use explicit, narrow grants for private serial, internal and error topics. Redaction removes configured JSON fields and three publisher-controlled MQTT 5 properties from the recipient copy. It does not remove all sensitive information, including data embedded in raw radio packets. Review [outbound integrations](docs/integrations.md) separately, because they consume original accepted observer data.
+
+Restrict command grants to intended operators. A retained serial command may execute again after reconnect; send a non-retained command unless replay is intended. An authorized empty retained publish clears that topic.
 
 The broker verifies the destination session on every outbound PUBLISH. Session takeover under another authenticated username discards subscriptions and all queued and inflight state. Clients still need distinct client IDs to avoid disconnecting each other.
 
@@ -33,8 +37,8 @@ The broker verifies the destination session on every outbound PUBLISH. Session t
 - A separate Target MQTT broker can retain forwarded messages persistently
   after this broker restarts. Review its credentials, retention policy and
   topic access independently.
-- Outgoing `mqtts://` Target connections should validate both certificate
-  chains and hostnames by default. The minimal `scratch` runtime ships
+- Outgoing `mqtts://` Target connections validate both certificate
+  chains and hostnames. The minimal `scratch` runtime ships
   Debian's CA bundle at `/etc/ssl/certs/ca-certificates.crt` and points
   OpenSSL at it via `SSL_CERT_FILE`; verify CA certificate discovery with a
   real `mqtts://` target before production, and mount a private CA explicitly
