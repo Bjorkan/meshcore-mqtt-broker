@@ -35,15 +35,6 @@ pub(super) enum JobStatus {
 pub(super) struct JobRow {
     pub(super) job: UploadJob,
     pub(super) status: JobStatus,
-    pub(super) next_attempt_at: u64,
+    pub(super) next_attempt_at: tokio::time::Instant,
     pub(super) attempt_count: u32,
-}
-
-pub(super) struct NodeState {
-    pub(super) accepted_timestamp: u32,
-    pub(super) accepted_expires_at: u64,
-}
-
-pub(super) fn node_state_live(state: &NodeState, now: u64) -> bool {
-    state.accepted_expires_at > now
 }

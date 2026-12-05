@@ -1,5 +1,4 @@
 use super::advert::AdvertError;
-use super::types::RadioParams;
 use serde_json::Value;
 
 pub(super) const MAX_MQTT_PAYLOAD_BYTES: usize = 16 * 1_024;
@@ -9,7 +8,6 @@ pub(super) struct IngressEntry {
     pub(super) topic: String,
     pub(super) payload: Vec<u8>,
     pub(super) radio_scope: [u8; 32],
-    pub(super) received_at: u64,
     pub(super) attempts: u8,
     pub(super) retry_at: tokio::time::Instant,
 }
@@ -30,12 +28,6 @@ impl IngressError {
     pub(super) fn retryable(&self) -> bool {
         matches!(self, Self::InvalidRadioParameters)
     }
-}
-
-#[derive(Clone)]
-pub(super) struct ObserverState {
-    pub(super) params: RadioParams,
-    pub(super) expires_at: u64,
 }
 
 pub(super) fn relevant_topic(topic: &str) -> bool {

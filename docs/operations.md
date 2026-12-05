@@ -60,7 +60,7 @@ Example response (illustrative, integrations disabled):
 | meshcoreIo.enabled | upload integration enabled |
 | ingressPending | queued and active ingress work (maximum 1024) |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |
-| observerEntries, nodeEntries | radio and accepted-advert cache sizes, not global mesh totals |
+| observerEntries, nodeEntries | radio and terminal-advert cache sizes, not global mesh totals |
 | completedUploads | finished jobs, including terminal HTTP rejections and dry-run |
 | acceptedUploads, rejectedUploads, dryRunUploads | separate completion outcomes |
 | ingressDropped | aggregate ingress losses: oversize, full queue, invalid advert or exhausted missing-radio retry; bounded logs include the reason |
