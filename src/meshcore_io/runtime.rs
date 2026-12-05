@@ -121,7 +121,11 @@ impl MeshcoreIoRuntime {
             return;
         }
         if payload.len() > MAX_MQTT_PAYLOAD_BYTES {
-            self.inner.state.lock().unwrap().drop_ingress("payload too large");
+            self.inner
+                .state
+                .lock()
+                .unwrap()
+                .drop_ingress("payload too large");
             return;
         }
         let now = now_ms();
@@ -176,7 +180,9 @@ impl MeshcoreIoRuntime {
                 .values()
                 .filter(|row| node_state_live(row, now))
                 .count(),
-            completed_uploads: state.accepted_uploads + state.rejected_uploads + state.dry_run_uploads,
+            completed_uploads: state.accepted_uploads
+                + state.rejected_uploads
+                + state.dry_run_uploads,
             accepted_uploads: state.accepted_uploads,
             rejected_uploads: state.rejected_uploads,
             dry_run_uploads: state.dry_run_uploads,
@@ -210,10 +216,7 @@ impl MeshcoreIoRuntime {
                     sweep_state(&mut state, now);
                     next_sweep = instant + STATE_SWEEP_INTERVAL;
                 }
-                let index = state
-                    .ingress
-                    .iter()
-                    .position(|row| row.retry_at <= instant);
+                let index = state.ingress.iter().position(|row| row.retry_at <= instant);
                 let entry = index.and_then(|index| state.ingress.remove(index));
                 state.ingress_in_flight = entry.is_some();
                 entry
@@ -614,14 +617,27 @@ mod tests {
         let payload = format!(r#"{{"raw":"{}"}}"#, hex::encode(packet));
         let old_scope = radio_scope(&status_topic, "old");
         runtime.remember_status(old_scope, br#"{"radio":"869.525,125,11,5"}"#, now_ms());
-        for scope in [radio_scope(&status_topic, "new"), radio_scope(&other_iata, "old")] {
+        for scope in [
+            radio_scope(&status_topic, "new"),
+            radio_scope(&other_iata, "old"),
+        ] {
             assert!(matches!(
-                runtime.process_ingress_with_scope(&packet_topic, payload.as_bytes(), now_ms(), scope),
+                runtime.process_ingress_with_scope(
+                    &packet_topic,
+                    payload.as_bytes(),
+                    now_ms(),
+                    scope
+                ),
                 Err(IngressError::InvalidRadioParameters)
             ));
         }
-        runtime.process_ingress_with_scope(&packet_topic, payload.as_bytes(), now_ms(), old_scope).unwrap();
-        assert_eq!(runtime.claim_job().unwrap().job.radio_params.freq, Some(869.525));
+        runtime
+            .process_ingress_with_scope(&packet_topic, payload.as_bytes(), now_ms(), old_scope)
+            .unwrap();
+        assert_eq!(
+            runtime.claim_job().unwrap().job.radio_params.freq,
+            Some(869.525)
+        );
     }
 
     #[test]
@@ -724,21 +740,26 @@ mod tests {
             true,
         );
         tokio::task::yield_now().await;
-        runtime
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .observer_radio
-            .insert([42; 32], ObserverState {
+        runtime.inner.state.lock().unwrap().observer_radio.insert(
+            [42; 32],
+            ObserverState {
                 params: RadioParams::default(),
                 expires_at: 0,
-            });
+            },
+        );
 
         tokio::time::advance(STATE_SWEEP_INTERVAL).await;
         tokio::task::yield_now().await;
 
-        assert!(runtime.inner.state.lock().unwrap().observer_radio.is_empty());
+        assert!(
+            runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .observer_radio
+                .is_empty()
+        );
         runtime.stop().await;
     }
 
@@ -763,13 +784,26 @@ mod tests {
         let entries = std::mem::take(&mut state.ingress);
         drop(state);
         for entry in entries {
-            runtime.process_ingress_with_scope(
-                &entry.topic, &entry.payload, entry.received_at, entry.radio_scope
-            ).unwrap();
+            runtime
+                .process_ingress_with_scope(
+                    &entry.topic,
+                    &entry.payload,
+                    entry.received_at,
+                    entry.radio_scope,
+                )
+                .unwrap();
         }
         assert_eq!(
-            runtime.inner.state.lock().unwrap().observer_radio
-                .get(&radio_scope(&topic, "test-generation")).unwrap().params.freq,
+            runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .observer_radio
+                .get(&radio_scope(&topic, "test-generation"))
+                .unwrap()
+                .params
+                .freq,
             Some(869.525)
         );
     }
