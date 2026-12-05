@@ -6,7 +6,7 @@ use meshcore_mqtt_broker::frontend::{
 use meshcore_mqtt_broker::meshcore_io::MeshcoreIoRuntime;
 use meshcore_mqtt_broker::mqtt::broker::ObserverRegistry;
 use meshcore_mqtt_broker::mqtt::broker::{
-    HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, RoleRouter,
+    HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, PolicyRouter,
 };
 use meshcore_mqtt_broker::target_mqtt::TargetBridge;
 use rmqtt::context::ServerContext;
@@ -53,7 +53,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
     let scx = ServerContext::new().build().await;
     let observers = ObserverRegistry::default();
-    *scx.extends.router_mut().await = Box::new(RoleRouter::new(
+    *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
         config.clone(),
         observers.clone(),

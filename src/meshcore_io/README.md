@@ -27,13 +27,15 @@ accepted MQTT → offer_publish → bounded ingress / dedup
 
 `MeshcoreIoRuntime::start` returns None if disabled. Otherwise it constructs an `HttpMeshcorePoster` and shared `Arc<RuntimeInner>`; `RuntimeState` is behind a synchronous Mutex, `Notify` wakes workers and owned task handles coordinate shutdown. `MeshcorePoster` is the network interface used by tests to inject outcomes.
 
-`offer_publish` performs bounded admission/deduplication. The ingress loop claims work under the lock and processes outside it. Status updates observer radio cache; `packet_candidate` extracts a bounded hex packet and observer identity. ADVERT verification must happen before job admission. Packet-candidate parsing enforces a 16 KiB MQTT payload limit and 1024-character raw packet hex limit. Ingress admission is bounded by the greater of 10000 entries and twenty times max_queued_uploads. Missing radio state or upload queue capacity can retry ingress; malformed input is terminal.
+`offer_publish` performs bounded admission/deduplication. The ingress loop claims work under the lock and processes outside it. Status updates observer radio cache; `packet_candidate` requires a JSON object with a string `origin_id` matching the topic's observer key, and extracts hex bytes from the first supported string field (`raw`, `packet`, `payload`, `data`). Standalone strings, raw text and missing-identity fallback are outside the authorized broker contract. ADVERT verification, supported type checks and coordinate-length validation must happen before job admission. The original verified packet is uploaded, not separately decoded name or coordinate fields. Packet-candidate parsing enforces a 16 KiB MQTT payload limit and 1024-character raw packet hex limit. Ingress admission is bounded by the greater of 10000 entries and twenty times max_queued_uploads. Missing radio state or upload queue capacity can retry ingress; malformed input is terminal.
 
 ## Queue and worker state
 
 `RuntimeState` contains a `VecDeque` of ingress entries, `IndexMap` caches for deduplication and observer radio state, job rows and node state. Cleanup is periodic and bounds caches (50000 dedup entries, 10000 observer entries, 50000 node entries). Ingress and observer state have 24-hour retention; seen-advert history 72 hours. These are transient cache lifetimes, not MQTT retained expiry.
 
 `admit_job` checks duplicate/cooldown and configured capacity; `JobAdmission` distinguishes Enqueued, Duplicate, Cooldown and CapacityRejected. `claim_job` atomically marks eligible work Processing; workers call the poster outside the state lock, then update the exact row. Retry scheduling respects attempt limits and delay. Node state tracks cooldown and accepted timestamps. `QueueStats` is the operational snapshot; completed jobs include terminal rejection, not just remote acceptance.
+
+`UploadJob` carries only retry allowance, advert timestamp, node public key, raw packet hex and radio parameters. The queue allocates its own numeric row ID. No extra UUID, decoded advert metadata or observer name is stored; the signed payload does not use them.
 
 ## Signing and HTTP
 

@@ -2,10 +2,6 @@ use super::topics::is_protected_root;
 use crate::config::{Config, MAX_TOPIC_LEVELS};
 use crate::mqtt::auth::Principal;
 
-pub fn route_allows(principal: &Principal, topic: &str) -> bool {
-    delivery_allows(principal, topic, true)
-}
-
 /// Early routing can check the recipient and topic. The final session gate
 /// also has the publication source and the broker's primary-IATA settings.
 pub fn delivery_allows(principal: &Principal, topic: &str, is_owner: bool) -> bool {

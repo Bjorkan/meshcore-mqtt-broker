@@ -1,7 +1,6 @@
 use super::advert::{is_advert_packet, parse_verified_advert};
 use super::ingress::{
-    IngressEntry, IngressError, ObserverState, is_public_key, packet_candidate, relevant_topic,
-    sanitize,
+    IngressEntry, IngressError, ObserverState, observer_identity, packet_candidate, relevant_topic,
 };
 use super::poster::{HttpMeshcorePoster, format_error};
 use super::queue::{JobAdmission, JobRow, JobStatus, NodeState, QueueStats, node_state_live};
@@ -27,8 +26,7 @@ const MAX_INGRESS_DEDUP_ENTRIES: usize = 50_000;
 const MAX_OBSERVER_ENTRIES: usize = 10_000;
 const MAX_NODE_ENTRIES: usize = 50_000;
 const MAX_INGRESS_ATTEMPTS: u8 = 5;
-/// Mirrors the legacy ingress loop: failed attempts wait ~1 s before the
-/// next try instead of hammering the processor on every poll.
+/// Delay ingress retries so later status messages can supply missing radio state.
 const INGRESS_RETRY_DELAY_MS: u64 = 1_000;
 const STATE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -267,9 +265,8 @@ impl MeshcoreIoRuntime {
                             "MeshCore.io ingress entry dropped after {MAX_INGRESS_ATTEMPTS} attempts"
                         );
                     } else {
-                        // Back off ~1 s between attempts, like the legacy
-                        // ingress loop, so a status message arriving shortly
-                        // after its packet has time to be processed first.
+                        // Back off so a status message arriving shortly after
+                        // its packet has time to be processed first.
                         row.retry_at = tokio::time::Instant::now()
                             + Duration::from_millis(INGRESS_RETRY_DELAY_MS);
                     }
@@ -340,7 +337,7 @@ impl MeshcoreIoRuntime {
             return Ok(());
         }
         let advert = parse_verified_advert(&candidate.raw_packet)?;
-        if !matches!(advert.advert_type.as_str(), "REPEATER" | "ROOM" | "SENSOR") {
+        if !advert.uploadable_type {
             return Ok(());
         }
         let state = self.inner.state.lock().unwrap();
@@ -359,22 +356,11 @@ impl MeshcoreIoRuntime {
             return Err(IngressError::InvalidRadioParameters);
         }
         let job = UploadJob {
-            request_id: uuid::Uuid::new_v4().to_string(),
             retries_allowed: self.inner.config.attempts,
-            advert_key: format!("{}:{}", advert.public_key, advert.timestamp),
             advert_timestamp: advert.timestamp,
-            advert_type: advert.advert_type,
-            node_name: advert
-                .name
-                .unwrap_or_else(|| advert.public_key[..8].to_owned()),
             node_public_key: advert.public_key,
             raw_packet_hex: hex::encode(candidate.raw_packet),
-            observer_id: candidate.observer_id,
-            observer_name: observer.and_then(|row| row.name),
-            latitude: advert.latitude,
-            longitude: advert.longitude,
             radio_params: params,
-            enqueued_at: now_ms(),
         };
         match self.admit_job(job) {
             JobAdmission::CapacityRejected => Err(IngressError::UploadQueueAtCapacity),
@@ -389,28 +375,13 @@ impl MeshcoreIoRuntime {
         let Some(object) = value.as_object() else {
             return;
         };
-        let observer_id = object
-            .get("origin_id")
-            .and_then(Value::as_str)
-            .filter(|value| is_public_key(value))
-            .map(|value| value.to_ascii_lowercase())
-            .or_else(|| {
-                topic
-                    .split('/')
-                    .find(|part| is_public_key(part))
-                    .map(str::to_ascii_lowercase)
-            });
-        let Some(observer_id) = observer_id else {
+        let Some(observer_id) = observer_identity(topic, object) else {
             return;
         };
         let params = parse_radio_params(object);
         if !params.valid() {
             return;
         }
-        let name = object
-            .get("origin")
-            .and_then(Value::as_str)
-            .and_then(|value| sanitize(value, 200));
         let mut state = self.inner.state.lock().unwrap();
         if state
             .observer_radio
@@ -422,7 +393,6 @@ impl MeshcoreIoRuntime {
         state.observer_radio.insert(
             observer_id,
             ObserverState {
-                name,
                 params,
                 updated_at: received_at,
                 expires_at: received_at + OBSERVER_TTL_MS,
@@ -664,25 +634,16 @@ mod tests {
     fn job(suffix: char) -> UploadJob {
         let node_public_key = format!("{}{}", "a".repeat(63), suffix);
         UploadJob {
-            request_id: format!("request-{suffix}"),
             retries_allowed: 2,
-            advert_key: format!("{node_public_key}:100"),
             advert_timestamp: 100,
-            advert_type: "REPEATER".into(),
-            node_name: format!("Node {suffix}"),
             node_public_key,
             raw_packet_hex: "00".into(),
-            observer_id: "b".repeat(64),
-            observer_name: None,
-            latitude: None,
-            longitude: None,
             radio_params: RadioParams {
                 freq: Some(869.525),
                 cr: Some(5.0),
                 sf: Some(11.0),
                 bw: Some(125.0),
             },
-            enqueued_at: now_ms(),
         }
     }
 
@@ -892,7 +853,37 @@ mod tests {
         assert_eq!(runtime.stats().ingress_pending, 4_000);
     }
 
-    /// Build a verifiable REPEATER advert packet plus its signer public key.
+    #[test]
+    fn status_identity_must_match_and_retained_clear_cannot_create_radio_state() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let key = "a".repeat(64);
+        let topic = format!("meshcore/STO/{}/status", key.to_ascii_uppercase());
+        for payload in [
+            serde_json::json!({"freq":869525000,"bw":125000,"sf":11,"cr":5}),
+            serde_json::json!({"origin_id":"b".repeat(64),"freq":869525000,"bw":125000,"sf":11,"cr":5}),
+        ] {
+            runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
+        }
+        runtime.remember_status(&topic, b"", now_ms());
+        assert_eq!(runtime.stats().observer_entries, 0);
+        let payload =
+            serde_json::json!({"origin_id":key,"freq":869525000,"bw":125000,"sf":11,"cr":5});
+        runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
+        assert_eq!(runtime.stats().observer_entries, 1);
+        let packets = topic.replace("/status", "/packets");
+        assert!(matches!(
+            runtime.process_ingress(&packets, b"", now_ms()),
+            Err(IngressError::UnparseablePacket)
+        ));
+        assert_eq!(runtime.stats().jobs_pending, 0);
+    }
 
     #[test]
     fn unknown_ingress_subtopic_is_a_terminal_error() {

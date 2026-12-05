@@ -39,7 +39,7 @@ meshcore_io:
   max_queued_uploads: 250
 ```
 
-The integration extracts ADVERT candidates from accepted packet messages, verifies their signatures, combines them with radio information from status messages and signs an HTTP upload request. Test ingress is not forwarded.
+The integration extracts ADVERT candidates from accepted JSON packet messages with matching observer identity, verifies their signatures, combines them with radio information from status messages and signs an HTTP upload request. Test ingress is not forwarded.
 
 An empty signing key generates a new identity on startup. If you need a stable upload identity, configure a protected key: a 32-byte Ed25519 seed or valid 64-byte expanded MeshCore key, encoded as hexadecimal. The default API URL points to the public map uploader; use HTTPS for live uploads.
 

@@ -98,8 +98,8 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `AUTH_INVALID_PASSWORD` | check subscriber credentials |
 | `AUTH_WRONG_AUDIENCE` | align expected audience and token aud |
 | `AUTH_STALE_TOKEN` | check exp, iat, age policy and clocks |
-| `AUTH_SHUTTING_DOWN` | retry when available |
-| `AUTH_INTERNAL_ERROR` | inspect logs, report reproducible failure |
+| `AUTH_SHUTTING_DOWN` | reserved compatibility code; not currently emitted |
+| `AUTH_INTERNAL_ERROR` | reserved compatibility code; not currently emitted |
 | `SUBSCRIBER_CONNECTION_LIMIT` | close unused sessions or review limit |
 | `PUBLISH_NOT_MESHCORE_TOPIC` | use meshcore namespace |
 | `PUBLISH_BAD_TOPIC_SHAPE` | check canonical topic structure, depth and command path |
@@ -117,8 +117,8 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `PUBLISH_INVALID_JSON` | send valid JSON object |
 | `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except retained clear |
 | `PUBLISH_ORIGIN_MISMATCH` | origin_id must match authenticated key |
-| `PUBLISH_UNKNOWN_CLIENT` | authenticate first |
-| `PUBLISH_INTERNAL_ERROR` | inspect logs, report reproducible failure |
+| `PUBLISH_UNKNOWN_CLIENT` | reserved compatibility code; not currently emitted |
+| `PUBLISH_INTERNAL_ERROR` | reserved compatibility code; not currently emitted |
 
 Some enum variants are reserved or used only in particular paths. Listing a code does not guarantee emission by every protocol version. MQTT acknowledgements and disconnects differ from observer JSON notifications. A denial may trigger a delayed close; QoS 0 cannot guarantee notification arrival.
 

@@ -4,14 +4,14 @@ use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use meshcore_mqtt_broker::config::{
-    Config, MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS, MeshcoreIoConfig, TargetMqttConfig,
+    Config, MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS, MeshcoreIoConfig,
 };
 use meshcore_mqtt_broker::meshcore_io::{
     MeshcoreIoRuntime, MeshcorePoster, PosterResult, UploadJob,
 };
 use meshcore_mqtt_broker::mqtt::broker::{
     BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler,
-    ObserverRegistry, RoleRouter,
+    ObserverRegistry, PolicyRouter,
 };
 use meshcore_mqtt_broker::target_mqtt::{TargetBridge, TargetError, TargetSink};
 use rmqtt::context::ServerContext;
@@ -125,7 +125,7 @@ async fn start_broker_inner(
     });
     let scx = ServerContext::new().build().await;
     let observers = ObserverRegistry::default();
-    *scx.extends.router_mut().await = Box::new(RoleRouter::new(
+    *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
         config.clone(),
         observers.clone(),
@@ -712,15 +712,7 @@ async fn last_wills_follow_acl_takeover_and_neighbor_retention_contracts() {
 async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     let sink = Arc::new(RecordingTarget::default());
     sink.connected.store(true, Ordering::Release);
-    let target = TargetBridge::with_sink(
-        TargetMqttConfig {
-            enabled: true,
-            url: "mqtt://target.invalid:1883".into(),
-            ..Default::default()
-        },
-        "will-stale-target".into(),
-        sink.clone(),
-    );
+    let target = TargetBridge::with_sink(sink.clone());
     let meshcore = MeshcoreIoRuntime::with_poster(
         MeshcoreIoConfig {
             enabled: true,
@@ -1091,7 +1083,7 @@ fn legacy_wire_matrix_is_versioned_complete_and_explicit_about_differences() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_neighbors_are_filtered_per_role_without_mutating_stored_payload() {
+async fn retained_neighbors_are_filtered_per_policy_without_mutating_stored_payload() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
     let mut observer = connect(
