@@ -156,11 +156,7 @@ impl TargetSink for RumqttTarget {
 
     fn on_publish_timeout(&self) {
         let mut state = self.state.lock().unwrap();
-        if state
-            .pending
-            .as_ref()
-            .is_some_and(oneshot::Sender::is_closed)
-        {
+        if state.pending.is_some() {
             // Never reuse a slot while its old event loop can emit callbacks.
             state.disconnect(TargetError::Timeout);
             self.reconnect_requested.notify_one();
@@ -202,6 +198,29 @@ mod tests {
         assert_eq!(completed.await.unwrap(), Err(TargetError::NotReady));
         assert!(state.pending.is_none());
         assert!(state.client.is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_timeout_invalidates_connection_before_reusing_slot() {
+        let (client, _eventloop) = AsyncClient::new(
+            MqttOptions::new("timeout-test", "127.0.0.1", 1883), 1
+        );
+        let (complete, abandoned) = oneshot::channel();
+        drop(abandoned);
+        let target = RumqttTarget {
+            state: Arc::new(StdMutex::new(ConnectionState {
+                client: Some(client),
+                pending: Some(complete),
+            })),
+            task: Mutex::new(None),
+            reconnect_requested: Arc::new(Notify::new()),
+        };
+        target.on_publish_timeout();
+        assert!(!target.connected());
+        assert!(target.state.lock().unwrap().pending.is_none());
+        tokio::time::timeout(
+            Duration::from_secs(1), target.reconnect_requested.notified()
+        ).await.unwrap();
     }
 
     #[test]

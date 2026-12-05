@@ -17,6 +17,13 @@ Example response (illustrative, integrations disabled):
   "instanceId": "Broker-example",
   "uptimeMs": 3600000,
   "observers": 12,
+  "retained": {
+    "entries": 0,
+    "accountedBytes": 0,
+    "maxEntries": 65536,
+    "maxAccountedBytes": 67108864,
+    "capacityRejections": 0
+  },
   "target": {"enabled": false},
   "meshcoreIo": {
     "enabled": false,
@@ -28,6 +35,17 @@ Example response (illustrative, integrations disabled):
     "observerEntries": 0,
     "nodeEntries": 0,
     "completedUploads": 0,
+    "acceptedUploads": 0,
+    "rejectedUploads": 0,
+    "dryRunUploads": 0,
+    "httpRetries": 0,
+    "ingressOversized": 0,
+    "ingressFull": 0,
+    "ingressFailed": 0,
+    "ingressRetryExhausted": 0,
+    "ingressExpired": 0,
+    "ingressInvalidRadio": 0,
+    "ingressUnusableRaw": 0,
     "droppedUploads": 0,
     "capacityRejectedUploads": 0
   }
@@ -40,6 +58,9 @@ Example response (illustrative, integrations disabled):
 | instanceId | generated per startup; change indicates restart |
 | uptimeMs | elapsed milliseconds since status state initialization |
 | observers | number of keys registered as established owners, not all MQTT clients |
+| retained.entries, retained.accountedBytes | current retained usage, after expiry purge; accounted bytes are not process RSS |
+| retained.maxEntries, retained.maxAccountedBytes | global storage budgets |
+| retained.capacityRejections | retained writes rejected at global or observer quota |
 | `target.enabled` | outbound bridge enabled |
 | `target.connected` | target connection state (when enabled) |
 | `target.successfulMessages` | successful outgoing QoS 0 write callbacks, not durable remote receipt |

@@ -1,5 +1,5 @@
 use crate::meshcore_io::{MeshcoreIoRuntime, QueueStats};
-use crate::mqtt::broker::MeshcoreHandler;
+use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};
 use crate::target_mqtt::TargetBridge;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -9,6 +9,7 @@ pub struct StatusState {
     started_at: Instant,
     instance_id: String,
     handler: MeshcoreHandler,
+    retained: MemoryRetainStorage,
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
     meshcore_io_enabled: bool,
@@ -18,6 +19,7 @@ impl StatusState {
     pub fn new(
         instance_id: String,
         handler: MeshcoreHandler,
+        retained: MemoryRetainStorage,
         target: Option<TargetBridge>,
         meshcore_io: Option<MeshcoreIoRuntime>,
         meshcore_io_enabled: bool,
@@ -26,13 +28,15 @@ impl StatusState {
             started_at: Instant::now(),
             instance_id,
             handler,
+            retained,
             target,
             meshcore_io,
             meshcore_io_enabled,
         }
     }
 
-    pub fn body(&self) -> Value {
+    pub async fn body(&self) -> Value {
+        let retained = self.retained.stats().await;
         let target = self.target.as_ref().map_or_else(
             || json!({ "enabled": false }),
             |target| {
@@ -57,6 +61,13 @@ impl StatusState {
             "instanceId": self.instance_id,
             "uptimeMs": self.started_at.elapsed().as_millis() as u64,
             "observers": self.handler.observer_count(),
+            "retained": {
+                "entries": retained.entries,
+                "accountedBytes": retained.accounted_bytes,
+                "maxEntries": retained.max_entries,
+                "maxAccountedBytes": retained.max_accounted_bytes,
+                "capacityRejections": retained.capacity_rejections,
+            },
             "target": target,
             "meshcoreIo": meshcore_stats(self.meshcore_io_enabled, stats),
         })

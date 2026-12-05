@@ -16,3 +16,5 @@ This directory owns the shared plaintext listener in front of RMQTT. Follow
 - Changes require focused HTTP/proxy/frame tests, MQTT-over-WebSocket wire
   tests and the container/Compose smoke checks. Keep request parsing bounded
   and do not add a second public listener.
+
+The status response includes aggregate retained usage and rejection counts, derived from the same authoritative retained store. Acquire its async snapshot without holding other locks; never expose retained topic names, keys or contents.

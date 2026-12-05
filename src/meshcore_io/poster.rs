@@ -174,6 +174,10 @@ mod tests {
             PosterResult::Accepted
         );
         assert!(matches!(
+            classify_response(reqwest::StatusCode::BAD_GATEWAY, r#"{"code":"NODES_INSERTED"}"#),
+            PosterResult::Retry(_)
+        ));
+        assert!(matches!(
             classify_response(reqwest::StatusCode::BAD_REQUEST, "{}"),
             PosterResult::PermanentlyRejected(_)
         ));
@@ -188,6 +192,14 @@ mod tests {
                 PosterResult::Retry(_)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn dry_run_is_distinct_from_rejection_and_remote_acceptance() {
+        let mut config = config();
+        config.dry_run = true;
+        let poster = HttpMeshcorePoster::new(config).unwrap();
+        assert_eq!(poster.post(&job()).await, PosterResult::DryRun);
     }
 
     #[tokio::test]

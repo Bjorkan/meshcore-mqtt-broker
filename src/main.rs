@@ -59,7 +59,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         observers.clone(),
     ));
 
-    MemoryRetainStorage::new(scx.clone()).install().await;
+    let retained = MemoryRetainStorage::new(scx.clone());
+    retained.install().await;
     let target = TargetBridge::start(config.target_mqtt.clone(), instance_id.clone())
         .map_err(std::io::Error::other)?;
     let meshcore_io = match MeshcoreIoRuntime::start(config.meshcore_io.clone()) {
@@ -78,6 +79,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let status = StatusState::new(
         instance_id.clone(),
         handler.clone(),
+        retained,
         target.clone(),
         meshcore_io.clone(),
         config.meshcore_io.enabled,

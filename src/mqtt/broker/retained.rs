@@ -42,6 +42,15 @@ struct Entry {
     charge: usize,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RetainedStats {
+    pub entries: usize,
+    pub accounted_bytes: usize,
+    pub max_entries: usize,
+    pub max_accounted_bytes: usize,
+    pub capacity_rejections: u64,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Usage {
     entries: usize,
@@ -164,6 +173,18 @@ impl MemoryRetainStorage {
                 state: Mutex::new(State::default()),
                 limits,
             }),
+        }
+    }
+
+    pub async fn stats(&self) -> RetainedStats {
+        let mut state = self.inner.state.lock().await;
+        state.purge_expired(Instant::now());
+        RetainedStats {
+            entries: state.entries.len(),
+            accounted_bytes: state.used_bytes,
+            max_entries: self.inner.limits.entries,
+            max_accounted_bytes: self.inner.limits.bytes,
+            capacity_rejections: state.capacity_rejections,
         }
     }
 

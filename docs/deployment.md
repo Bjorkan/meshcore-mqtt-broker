@@ -122,3 +122,19 @@ Save previous private config and exact image reference. Review release security 
 Every restart clears local sessions, retained messages, ownership, status history and integration queues/counters. Clients reconnect/resubscribe and observers republish state. Remote target retention is independent; rollback does not clear remote retained data. Avoid retained commands unless replay is intended.
 
 Monitor memory, CPU, proxy connections, restarts and integration drops. Retained storage rejects over-quota writes without eviction and has no implicit TTL; monitor quota rejection warnings and process RSS. Do not advertise HA or durable delivery as supported. Example uses 30-second stop grace period and bounded JSON-file logs. See [operations](operations.md) and [security](../SECURITY.md).
+
+## Production release gate
+
+Use an isolated staging instance, synthetic observer credentials and a private Target broker/HTTP test endpoint. Never send test adverts to the live public map. Do not treat successful CI or /status alone as proof of production readiness.
+
+Before promotion:
+
+- Pin the candidate image digest and save the previous digest/configuration. Validate the candidate with the actual redacted deployment settings, including queue limits, target export scope and any plaintext opt-in. Prefer TLS; keep the plaintext frontend private.
+- Exercise real WSS sessions from supported firmware, Packet Capture and OffbandMesh, MQTT 3.1.1 and MQTT 5, plus Beacon and remote serial clients. Verify offline Wills, generation takeover, original payloads and recipient projection. Confirm reconnecting observers send current radio status.
+- Check external Target ACLs and retained state. Verify no private roots are exported, exact retained clears arrive, and extension forwarding is enabled only where intended. Exercise TLS failure, slow/unavailable target and recovery without replay.
+- For MeshCore.io, start with dry-run. Use a private test HTTP endpoint for transport failures, 429/5xx, permanent rejection and accepted responses. Check accepted/rejected/dry-run and ingress counters. Treat alias/invalid-radio losses as a compatibility investigation, not silent success.
+- Run a representative load test against the intended hardware and a 24-hour soak. Ramp toward the 4096 frontend slots and expected observer publish rate; record peak/steady RSS, CPU, ingress and target queue depths, retained usage, disconnects, latency and drop deltas. Increase only to the actual operating envelope. Require memory to stabilize and define acceptable latency/loss from local SLOs before rollout.
+- Exercise global/per-observer retained quota, replacement, clear and expiry; over-quota writes must not erase prior state. Test reconnect storms, unavailable integrations and SIGTERM with queued traffic. Require the candidate to exit within the Compose grace period.
+- Run the documented locked Rust suite, dependency policy and image scans/smoke tests for the final commit. Record results. Validate rollback by restoring the prior image and compatible private configuration. Remote retained values are independent and are not removed by rollback.
+
+Promote only after all applicable checks have evidence. Roll back on ACL violations, unexpected data export, memory growth, repeated process crashes or unaccepted data loss. For a public service, restrict unauthenticated status access to trusted monitoring clients at the proxy.

@@ -109,6 +109,9 @@ impl TargetBridge {
             return;
         }
         let sender = self.inner.tx.lock().unwrap();
+        if self.inner.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let Some(tx) = sender.as_ref() else {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
             return;

@@ -52,3 +52,5 @@ Status payload timestamps are opaque. An authenticated observer can legitimately
 `HeartbeatPublisher` uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
 
 Read [broker invariants](AGENTS.md), [wire tests](../../../tests/broker_core.rs) and [vendor verification](../../../docs/development.md#vendor-maintenance-and-release) before changing hooks or session semantics.
+
+The same retained store is shared with the status endpoint. The asynchronous snapshot purges explicit expiry before reporting aggregate usage and capacity rejections.

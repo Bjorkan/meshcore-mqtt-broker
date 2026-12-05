@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::{Config, HealthcheckConfig};
-use crate::mqtt::broker::MeshcoreHandler;
+use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};
 use crate::mqtt::broker::ObserverRegistry;
 use rmqtt::context::ServerContext;
 use serde_json::Value;
@@ -32,8 +32,9 @@ async fn status_state() -> StatusState {
         },
     });
     let scx = ServerContext::new().build().await;
+    let retained = MemoryRetainStorage::new(scx.clone());
     let handler = MeshcoreHandler::new(config, scx, ObserverRegistry::default());
-    StatusState::new("test-instance".into(), handler, None, None, false)
+    StatusState::new("test-instance".into(), handler, retained, None, None, false)
 }
 
 #[test]
@@ -111,6 +112,10 @@ async fn status_endpoint_uses_the_documented_stateless_contract() {
     assert_eq!(body["storage"], "stateless");
     assert_eq!(body["instanceId"], "test-instance");
     assert_eq!(body["observers"], 0);
+    assert_eq!(body["retained"]["entries"], 0);
+    assert_eq!(body["retained"]["accountedBytes"], 0);
+    assert_eq!(body["retained"]["maxEntries"], 65_536);
+    assert_eq!(body["retained"]["capacityRejections"], 0);
     assert_eq!(body["target"]["enabled"], false);
     assert_eq!(body["meshcoreIo"]["completedUploads"], 0);
     assert_eq!(body["meshcoreIo"]["acceptedUploads"], 0);
