@@ -1,4 +1,4 @@
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AdvertError {
@@ -69,7 +69,7 @@ pub(super) fn parse_verified_advert(packet: &[u8]) -> Result<ParsedAdvert, Adver
     signed.extend_from_slice(&public_key_bytes);
     signed.extend_from_slice(&timestamp.to_le_bytes());
     signed.extend_from_slice(app_data);
-    key.verify(&signed, &Signature::from_bytes(&signature))
+    key.verify_strict(&signed, &Signature::from_bytes(&signature))
         .map_err(|_| AdvertError::UnverifiedAdvert)?;
 
     let flags = app_data[0];
@@ -126,6 +126,16 @@ mod tests {
             parse_verified_advert(&invalid),
             Err(AdvertError::UnverifiedAdvert)
         ));
+    }
+
+    #[test]
+    fn weak_ed25519_key_cannot_sign_an_advert() {
+        let (mut packet, _) = signed_test_packet(100);
+        packet[6..38].fill(0);
+        packet[6] = 1;
+        packet[42..106].fill(0);
+        packet[42] = 1;
+        assert!(matches!(parse_verified_advert(&packet), Err(AdvertError::UnverifiedAdvert)));
     }
 
     #[test]

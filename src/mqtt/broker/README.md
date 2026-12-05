@@ -56,3 +56,5 @@ Read [broker invariants](AGENTS.md), [wire tests](../../../tests/broker_core.rs)
 The same retained store is shared with the status endpoint. The asynchronous snapshot purges explicit expiry before reporting aggregate usage and capacity rejections.
 
 The same RMQTT shared map limits online plus offline sessions to 4096; each session mailbox is bounded independently of the delivery queue. Direct `Id` equality is used for ownership. Observer Will Delay greater than zero is rejected at authentication and zero is immediate. One denial-close task per exact generation is sufficient. The listener disables implicit message expiry, while explicit MQTT 5 expiry remains supported. Retained quota failures produce negative MQTT 5 QoS 1/2 ACKs, or close the connection where negative ACKs are unavailable; integration offers remain independent.
+
+Retained replay admission is synchronous with the session's subscription handling, with no detached per-SUBSCRIBE tasks or reset of message expiry.

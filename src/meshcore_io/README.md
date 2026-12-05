@@ -50,3 +50,5 @@ Operational status separates accepted, rejected and dry-run completions, plus on
 Radio cache keys incorporate canonical IATA, observer public key and exact RMQTT connection generation. A reconnect needs its own status sample; other IATAs and displaced generations cannot supply it. Missing same-generation status may arrive late during the bounded retry window. Upload capacity pressure drops the entry rather than retrying. Each upload carries its own radio parameters. See the [reference map uploader](https://github.com/recrof/map.meshcore.io-uploader/blob/dc88b71f45e0b900ba35d3e14b270bc4c4a8d536/index.mjs) for the original verified ADVERT / per-node timestamp / signed request flow.
 
 The two bounded stages deliberately remain separate: slow HTTP cannot block processing later observer radio/status messages or verifying incoming ADVERTs. No new scheduler or cleanup worker is required.
+
+ADVERT signature verification uses strict Ed25519 verification and rejects weak keys.

@@ -25,3 +25,5 @@ Run the locked unit suite and real `tests/broker_core.rs` tests. Preserve MQTT 3
 Pass the authenticated exact connection generation to MeshCore.io on both ordinary PUBLISH and accepted Last Wills; the integration must not reuse radio settings across connections or IATAs.
 
 Compare exact `Id` values directly for observer ownership; schedule at most one denial-close task per generation. Keep the listener's implicit expiry disabled and preserve explicit MQTT 5 expiry, bounded RMQTT sessions/mailbox, and typed retained quota rejection. Nonzero observer Will Delay is rejected at CONNECT; zero is immediate. Do not retain historical ownership for delayed Wills.
+
+Retained replay admission runs in the owning session task and preserves original creation time. No detached per-SUBSCRIBE replay tasks.

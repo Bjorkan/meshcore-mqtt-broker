@@ -1444,25 +1444,23 @@ impl SessionState {
         if let Some(qos) = sub_ret.success() {
             #[cfg(any(feature = "retain", feature = "msgstore"))]
             {
-                //send retain messages + sent storaged messages (fire-and-forget)
+                // Run replay admission in the session task. Repeated SUBSCRIBE
+                // cannot create detached tasks or concurrent retained snapshots.
                 let scx = self.scx.clone();
                 let id = self.id.clone();
                 let sub_topic_filter = sub.topic_filter.clone();
                 let sub_shared_group = sub.opts.shared_group().cloned();
                 let retain_handling = sub.opts.retain_handling();
                 let prev_opts_is_none = sub_ret.prev_opts.is_none();
-                tokio::spawn(async move {
-                    _send_subscribe_messages(
-                        scx,
-                        id,
-                        sub_topic_filter,
-                        sub_shared_group,
-                        retain_handling,
-                        prev_opts_is_none,
-                        qos,
-                    )
-                    .await;
-                });
+                _send_subscribe_messages(
+                    scx,
+                    id,
+                    sub_topic_filter,
+                    sub_shared_group,
+                    retain_handling,
+                    prev_opts_is_none,
+                    qos,
+                ).await;
             }
             //hook, session_subscribed
             self.hook.session_subscribed(sub).await;
@@ -2121,7 +2119,7 @@ async fn _send_retain_messages(
         retain.publish.qos = retain.publish.qos.less_value(qos);
         retain.publish.topic = topic;
         retain.publish.packet_id = None;
-        retain.publish.create_time = Some(timestamp_millis());
+        // Preserve the original timestamp so replay cannot restart MQTT 5 expiry.
 
         log::debug!("{:?} retain.publish: {:?}", id, retain.publish);
 
@@ -2203,7 +2201,7 @@ impl RetainLoadCallback for SendRetainMessagesHandler {
 
 /// Fire-and-forget handler for sending retain + storaged messages on subscribe.
 ///
-/// Runs inside a `tokio::spawn` so the subscribe response is not blocked.
+/// Runs in the owning session task before SUBACK, with bounded enqueue.
 /// Logs errors internally — no error propagation to the caller.
 #[inline]
 #[allow(unused_variables)]
