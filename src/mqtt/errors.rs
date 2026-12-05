@@ -26,6 +26,7 @@ pub enum ObserverErrorCode {
     PublishUnknownIata,
     PublishKeyMismatch,
     PublishStaleConnection,
+    // Reserved for clients that recognize the old code; no longer emitted.
     PublishStaleStatus,
     PublishReservedSubtopic,
     PublishSerialResponseInvalid,
