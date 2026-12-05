@@ -82,9 +82,7 @@ impl Config {
             ));
         }
         let entries = doc.allowed_iata.or(doc.allowed_regions).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "{entries_name} must be a non-empty list or object"
-            ))
+            ConfigError::Invalid(format!("{entries_name} must be a non-empty list or object"))
         })?;
         if entries.is_empty() {
             return Err(ConfigError::Invalid(format!(

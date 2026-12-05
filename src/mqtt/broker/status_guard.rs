@@ -129,11 +129,8 @@ fn device_timestamp(payload: &[u8]) -> Option<i64> {
 }
 
 fn parse_timestamp(text: &str) -> Option<i64> {
-    let parsed = time::OffsetDateTime::parse(
-        text,
-        &time::format_description::well_known::Rfc3339,
-    )
-    .ok()?;
+    let parsed =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
     i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
 }
 

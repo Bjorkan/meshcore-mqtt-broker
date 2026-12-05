@@ -1,7 +1,7 @@
 use super::advert::{is_advert_packet, parse_verified_advert};
 use super::ingress::{
-    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, ObserverState, observer_identity, packet_candidate,
-    relevant_topic,
+    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, ObserverState, observer_identity,
+    packet_candidate, relevant_topic,
 };
 use super::poster::{HttpMeshcorePoster, format_error};
 use super::queue::{JobAdmission, JobRow, JobStatus, NodeState, QueueStats, node_state_live};
@@ -218,9 +218,10 @@ impl MeshcoreIoRuntime {
                     sweep_state(&mut state, now);
                     next_sweep = instant + STATE_SWEEP_INTERVAL;
                 }
-                let index = state.ingress.iter().position(|row| {
-                    row.expires_at > now && row.retry_at <= instant
-                });
+                let index = state
+                    .ingress
+                    .iter()
+                    .position(|row| row.expires_at > now && row.retry_at <= instant);
                 let entry = index.and_then(|index| state.ingress.remove(index));
                 state.ingress_in_flight = entry.is_some();
                 entry
@@ -345,14 +346,18 @@ impl MeshcoreIoRuntime {
     pub fn admit_job(&self, job: UploadJob) -> JobAdmission {
         let now = now_ms();
         let mut state = self.inner.state.lock().unwrap();
-        if state.node_state.get(&job.node_public_key).is_some_and(|node| {
-            node.accepted_expires_at > now
-                && (node.accepted_timestamp >= job.advert_timestamp
-                    || job.advert_timestamp
-                        < node.accepted_timestamp.saturating_add(
-                            self.inner.config.min_reupload_seconds as u32,
-                        ))
-        }) {
+        if state
+            .node_state
+            .get(&job.node_public_key)
+            .is_some_and(|node| {
+                node.accepted_expires_at > now
+                    && (node.accepted_timestamp >= job.advert_timestamp
+                        || job.advert_timestamp
+                            < node
+                                .accepted_timestamp
+                                .saturating_add(self.inner.config.min_reupload_seconds as u32))
+            })
+        {
             return JobAdmission::Duplicate;
         }
         if state
@@ -417,9 +422,7 @@ impl MeshcoreIoRuntime {
         let result = self.inner.poster.post(&row.job).await;
         match result {
             PosterResult::Accepted => self.finish_completed(&row.job, true),
-            PosterResult::PermanentlyRejected(_reason) => {
-                self.finish_completed(&row.job, false)
-            }
+            PosterResult::PermanentlyRejected(_reason) => self.finish_completed(&row.job, false),
             PosterResult::Retry(_error) if row.attempt_count < row.job.retries_allowed.max(1) => {
                 self.schedule_retry(&row.job.node_public_key)
             }
@@ -454,7 +457,9 @@ impl MeshcoreIoRuntime {
     fn finish_completed(&self, job: &UploadJob, accepted: bool) {
         let now = now_ms();
         let mut state = self.inner.state.lock().unwrap();
-        state.jobs.retain(|row| row.job.node_public_key != job.node_public_key);
+        state
+            .jobs
+            .retain(|row| row.job.node_public_key != job.node_public_key);
         state.completed_uploads += 1;
         if accepted {
             state.node_state.shift_remove(&job.node_public_key);
@@ -486,9 +491,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 fn sweep_state(state: &mut RuntimeState, now: u64) {
-    state
-        .ingress
-        .retain(|row| row.expires_at > now);
+    state.ingress.retain(|row| row.expires_at > now);
     state.dedup.retain(|_, expires| *expires > now);
     state.observer_radio.retain(|_, row| row.expires_at > now);
     state.node_state.retain(|_, row| node_state_live(row, now));
