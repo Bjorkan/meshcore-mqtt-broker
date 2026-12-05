@@ -347,7 +347,8 @@ mod tests {
             .into_iter()
             .map(|topic: &str| charge(topic, &client_retain(topic, b"value")).unwrap())
             .max()
-            .unwrap() + 16;
+            .unwrap()
+            + 16;
         let store = MemoryRetainStorage::with_limits(
             scx,
             Limits {
