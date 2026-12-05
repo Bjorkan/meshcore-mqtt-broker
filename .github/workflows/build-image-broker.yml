@@ -9,6 +9,8 @@ on:
       - src/**
       - vendor/rmqtt/**
       - tests/**
+      - '!src/**/*.md'
+      - '!tests/**/*.md'
       - Cargo.toml
       - Cargo.lock
       - deny.toml
@@ -39,7 +41,10 @@ on:
       - .github/AGENTS.md
       - .opencode/**
       - README.md
-      - RUST.md
+      - docs/**
+      - THIRD_PARTY_NOTICES.md
+      - .github/workflows/documentation.yml
+      - .github/scripts/check-doc-links.py
       - SECURITY.md
       - renovate.json
       - .prettierignore

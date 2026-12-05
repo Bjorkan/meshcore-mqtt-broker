@@ -14,8 +14,7 @@ shutdown. Follow `src/AGENTS.md` as well. The broker supplies accepted original 
   forms covered by tests.
 - `queue.rs` and `runtime.rs` own process-local dedup, cooldown, capacity,
   retry/backoff, counters and worker lifecycle. Keep ingress and job capacities, cache eviction/expiry, per-node cooldown, and atomic job claiming. Process network work outside the state mutex. Queue admission is not upload completion; `completedUploads` includes terminal HTTP rejections, not just accepted uploads. Shutdown stops admission, cancels in-flight HTTP and joins owned tasks.
-- HTTP 408/429/5xx and transport failures retry; permanent client/API
-  rejections complete without retry. Ingress retries for missing radio state or upload capacity are distinct from HTTP upload attempts. Parse and classify a response once in
+- HTTP 408/429/5xx and transport failures can retry, subject to API-code precedence and attempt limits. `NODES_INSERTED` is accepted; `ERR_ADVERT_*`, `ERR_COORDS_*`, other 2xx and other 4xx responses are terminal rejections. Dry-run signs locally without HTTP and completes without remote acceptance. Ingress retries for missing radio state or upload capacity are distinct from HTTP upload attempts. Parse and classify a response once in
   `poster.rs`; queue code must not infer outcomes from response text.
 - Changes require focused parser/signing/queue tests plus the full
   `meshcore_io` unit suite. Do not add persistence, unbounded queues, detached

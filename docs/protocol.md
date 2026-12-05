@@ -65,7 +65,7 @@ Concrete telemetry names are `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`. The name
 
 | Subtopic / topic | Publisher | Payload |
 | --- | --- | --- |
-| status | owning observer | JSON object with origin_id matching key |
+| status | owning observer | JSON object with string `origin_id` matching key (ASCII case-insensitive) |
 | packets | owning observer | JSON object with origin_id; radio bytes may be embedded |
 | neighbors | owning observer | JSON object with origin_id; larger payload floor |
 | other public extension subtopics | owning observer | same JSON origin validation |
@@ -77,7 +77,7 @@ Concrete telemetry names are `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`. The name
 | `heartbeat/` | broker | UTF-8 "Hjärtat slår", QoS 0, non-retained, immediately at start then every 30 seconds |
 | `$SYS and $SYS/...` | broker/system | only permitted subscribers; no client publication |
 
-The default JSON payload limit is 8192 bytes (mqtt.json_publish_max_bytes); neighbors messages allow at least 10240 bytes. The separate complete WebSocket message and MQTT packet limit defaults to 65536 bytes. An authorized empty retained payload clears stored data without needing origin_id. The status freshness guard rejects device timestamps older than latest accepted for that key; equal passes, missing/unparseable skips. Its 48-hour history expiry is not retained-message expiry.
+The default JSON payload limit is 8192 bytes (mqtt.json_publish_max_bytes); neighbors messages allow at least 10240 bytes. The separate complete WebSocket message and MQTT packet limit defaults to 65536 bytes. An authorized empty retained payload clears stored data without needing origin_id. The status freshness guard rejects device timestamps older than latest accepted for that key; equal passes, missing/unparseable skips. The `timestamp` field accepts positive epoch milliseconds (JSON number) or supported date strings; numeric strings are not epoch milliseconds. The 48-hour receipt-age history is swept on subsequent valid status processing, not a retained-message expiry.
 
 Observers may subscribe to own error and serial/commands routes; serial requires permitted IATA and ownership. Delivery is restricted to exact authorized error and commands subtopics even where broader observer subscription filters were admitted. A stale observer can receive its own error notification, but not serial commands. See [subscriber policies](policies.md) for other clients.
 

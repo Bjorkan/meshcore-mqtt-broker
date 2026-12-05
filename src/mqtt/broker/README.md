@@ -48,7 +48,7 @@ The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks 
 
 ## Other runtime state
 
-`StatusGuard` tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL and periodic cleanup; this is unrelated to retained message lifetime.
+`StatusGuard` tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL with an amortized sweep during valid status processing; this is unrelated to retained message lifetime.
 
 `HeartbeatPublisher` uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
 

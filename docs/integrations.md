@@ -22,7 +22,7 @@ An empty URL disables forwarding. Use mqtts:// (default port 8883) for TLS or mq
 
 Use TLS for remote destinations. Certificate and hostname verification cannot be disabled: reject_unauthorized: false prevents startup. For a private certificate authority (CA), mount the appropriate CA bundle and set SSL_CERT_FILE.
 
-The bridge forwards only accepted observer-owned status, packets and neighbors messages on their exact topics, preserving the original RETAIN flag. It sends QoS 0 messages in queue order. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
+The bridge forwards only accepted observer-owned status, packets and neighbors messages on their exact topics, preserving the original RETAIN flag. It sends QoS 0 messages in queue order; a successful write is not a remote acknowledgement. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
 
 After restarting with the integration enabled, check target.connected and the droppedMessages/successfulMessages counters in [status](operations.md#health-and-status).
 
@@ -43,6 +43,6 @@ The integration extracts ADVERT candidates from accepted packet messages, verifi
 
 An empty signing key generates a new identity on startup. If you need a stable upload identity, configure a protected key: a 32-byte Ed25519 seed or valid 64-byte expanded MeshCore key, encoded as hexadecimal. The default API URL points to the public map uploader; use HTTPS for live uploads.
 
-The integration limits queue size, avoids duplicate adverts and applies a per-node cooldown. Transport errors and HTTP 408, 429 or 5xx can be retried. Invalid adverts, invalid signatures and permanent API failures are not retried. Missing radio information may cause an ingress retry while waiting for status data. Restart clears the queues, caches and counters. A successful dry-run does not establish that the remote service received anything.
+The integration limits queue size, avoids duplicate adverts and applies a per-node cooldown. Transport errors and HTTP 408, 429 or 5xx can be retried unless the response carries a terminal API code. The API response code `NODES_INSERTED` indicates acceptance; `ERR_ADVERT_*` and `ERR_COORDS_*` indicate permanent rejection. Other successful HTTP responses and other 4xx responses are terminal, not proof of acceptance. Invalid local adverts and signatures are not retried. Missing radio information may cause an ingress retry while waiting for status data. Restart clears the queues, caches and counters. Dry-run signs the request locally but skips the HTTP call; it is counted as a completed job, not an accepted remote upload.
 
 Inspect /status and sanitized logs before disabling dry_run. Verify intended public data exposure. See [configuration](configuration.md), [operations](operations.md), [Target MQTT implementation](../src/target_mqtt/README.md), [MeshCore.io implementation](../src/meshcore_io/README.md) and [external tests](../tests/external/README.md).

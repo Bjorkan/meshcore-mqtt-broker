@@ -42,7 +42,7 @@ Unit tests cover config, policy filters/projection, JWT verification and integra
 
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) records official crate version/checksum, patch and attribution. Cargo uses local patched RMQTT. For any vendor edit verify pristine archive checksum, regenerate vendor/rmqtt.patch from intentional differences, run verification script. It compares patched upstream tree and documented license exception. Do not broaden exclusions or change checksum to fit a download.
 
-[CI workflow](../.github/workflows/ci.yml) runs locked compiler checks, tests, vendor verification, release build, Compose and host smoke. [Image workflow](../.github/workflows/build-image-broker.yml) depends on it and dependency checks; PR images build/scan/smoke without registry secrets. Trusted main releases stage AMD64/ARM64 images, scan exact digests and promote only verified manifests.
+[CI workflow](../.github/workflows/ci.yml) runs locked compiler checks, tests, vendor verification, release build, Compose and host smoke. [Image workflow](../.github/workflows/build-image-broker.yml) depends on it and dependency checks; PR images build/scan/smoke without registry secrets. Trusted main releases stage AMD64/ARM64 images, scan exact digests and promote only verified manifests. Markdown-only edits under src/ and tests/ are excluded from main image triggers; edits to the image workflow itself still trigger its normal release checks. Documentation changes still run the dedicated link workflow.
 
 ## Documentation ownership
 

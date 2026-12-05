@@ -23,7 +23,7 @@ If you downloaded the ZIP instead, open a terminal in the extracted project fold
 
 Open **`config.yaml`** in a text editor. The repository includes a starting configuration, including a list of allowed Swedish IATA area codes.
 
-For a first test, add a read-only subscriber account by replacing the existing `subscribers:` section with:
+For a first test on a fresh installation, replace the example `subscribers:` section with the following read-only account. If you already have accounts or custom policies, add this user to your existing configuration instead of replacing the section:
 
 ```yaml
 subscribers:
@@ -63,6 +63,8 @@ docker compose up -d
 
 Docker Compose uses the published `bjorkan/meshcore-mqtt-broker:latest` image specified in the example file. If you prefer to build from the source you downloaded, change the service's `image:` line to a local image name and add `build: .`, then run `docker compose up -d --build`.
 
+The image runs as a nonroot user (`65532:65532`). If startup reports permission denied, check that this user can read the mounted configuration; do not make a secret-bearing file world-readable just to fix permissions.
+
 Check that the container is running:
 
 ```bash
@@ -96,7 +98,7 @@ A reverse proxy accepts encrypted traffic from clients and forwards it to the br
 3. For a containerized proxy, attach proxy and broker to a private Docker network; route to container port 8883 and omit host port publication if unnecessary.
 4. Configure HTTPS/WSS termination, certificate renewal and WebSocket forwarding for /mqtt and / as needed. For Traefik use a TLS HTTP router and HTTP service pointing to plaintext port 8883, not a TCP MQTT router. Restrict /status to private clients if desired.
 5. Apply edge access/rate limits (Traefik/CrowdSec or equivalent). Set mqtt.trusted_proxies only to actual trusted proxy addresses or controlled CIDRs. X-Forwarded-For is walked right to left until an untrusted hop; untrusted headers are ignored.
-6. Mount config.yaml read-only and restrict host permissions. Use strong unique passwords, exact observer audience and least privilege. Keep secrets out of git, logs and support tickets.
+6. Mount `config.yaml` read-only and restrict host permissions. The image runs as UID/GID `65532:65532`; ensure that the container can read the mounted file (accounting for user-namespace mapping, if used), without making it broadly readable. Use strong unique passwords, an exact observer audience and least privilege. Keep secrets out of git, logs and support tickets.
 
 Internet WSS:443 → TLS proxy → private HTTP/WS:8883 → broker.
 

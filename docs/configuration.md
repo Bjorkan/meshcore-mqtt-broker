@@ -83,10 +83,10 @@ allowed_iata:
 
 | YAML path | Type/default | Validation / meaning | Env |
 | --- | --- | --- | --- |
-| `iata.allowlist_enabled` | boolean, inferred if omitted | must be true; false fails startup | Yes |
+| `iata.allowlist_enabled` | boolean, inferred if omitted (canonical allowlist enables it; legacy fallback may require its flag) | must be true; false fails startup | Yes |
 | `iata.allow_test_ingress` | boolean, false | permits special lowercase test ingress | Yes |
 | allowed_iata | nonempty list or mapping | required primary IATA codes; canonical source | No |
-| `allowed_iata.CODE.friendly_name` | optional string | descriptive label validated by loader | No |
+| `allowed_iata.CODE.friendly_name` | optional string | trimmed nonempty label, at most 120 characters, no control characters | No |
 | `allowed_iata.CODE.secondary_iata` | list or CSV, [] | secondary codes mapped to primary; not accepted as primary ingress | No |
 | allowed_regions | legacy list or mapping | fallback if allowed_iata absent | No |
 | IATA_whitelist | legacy boolean | fallback flag for legacy shape | No |
@@ -133,7 +133,7 @@ All rows support environment overrides.
 | YAML path | Type/default | Validation / meaning |
 | --- | --- | --- |
 | `healthcheck.http_timeout_ms` | integer, 8000 | 1000–10000 |
-| `healthcheck.http_port` | optional integer | defaults to mqtt.ws_port for derived URL |
+| `healthcheck.http_port` | optional integer, 0–65535 | defaults to mqtt.ws_port for derived URL; does not open another listener |
 | `healthcheck.http_url` | string, "" | default http://127.0.0.1:PORT/status; HTTP(S), host, exact /status, no query/fragment |
 
 ## When configuration fails
