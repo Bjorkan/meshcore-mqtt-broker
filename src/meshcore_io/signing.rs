@@ -142,25 +142,16 @@ mod tests {
 
     fn job() -> UploadJob {
         UploadJob {
-            request_id: "request".into(),
             retries_allowed: 2,
-            advert_key: "advert".into(),
             advert_timestamp: 100,
-            advert_type: "REPEATER".into(),
-            node_name: "Node".into(),
             node_public_key: "a".repeat(64),
             raw_packet_hex: "00".into(),
-            observer_id: "b".repeat(64),
-            observer_name: None,
-            latitude: None,
-            longitude: None,
             radio_params: RadioParams {
                 freq: Some(869.525),
                 cr: Some(5.0),
                 sf: Some(11.0),
                 bw: Some(125.0),
             },
-            enqueued_at: 0,
         }
     }
 
