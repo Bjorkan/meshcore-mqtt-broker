@@ -225,7 +225,8 @@ impl RetainStorage for MemoryRetainStorage {
         // Check before replacing so rejected writes cannot erase an old
         // value or its expiry index.
         state.remove(topic_str);
-        let expires_at = expiry_interval.map(|period| Instant::now() + period);
+        // RMQTT's zero default denotes no implicit expiry.
+        let expires_at = expiry_interval.filter(|period| !period.is_zero()).map(|period| Instant::now() + period);
         if let Some(deadline) = expires_at {
             state.expirations.insert((deadline, topic_str.to_owned()));
         }

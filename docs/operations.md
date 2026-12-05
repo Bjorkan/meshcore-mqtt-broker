@@ -142,3 +142,5 @@ Some enum variants are reserved or used only in particular paths. Listing a code
 Save sanitized logs, exact image/commit, status snapshot and reproducible client steps before restart. Follow [rollback](deployment.md#upgrades-and-rollback). Rotate compromised credentials by editing configuration and restarting; revoke access in external services independently. Report security issues privately per [SECURITY.md](../SECURITY.md). RAM-only messages cannot be recovered.
 
 Retained capacity is bounded by the limits in [the MQTT protocol guide](protocol.md#retention-and-delivery). Watch the `retained storage quota exceeded` warnings (aggregated at powers of two). A rejected replacement preserves the previous retained value. Explicit retained clears and MQTT 5 expiry release quota; restart resets all state. Optional integration exports remain independent of local retention.
+
+Session state is retained for at most five minutes after disconnect. Delayed observer Wills are not supported; configure immediate Wills. The broker deduplicates scheduled denial closes per connection generation.

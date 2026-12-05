@@ -458,12 +458,7 @@ impl MeshcoreIoRuntime {
         let backoff = base
             .saturating_mul(2_u64.saturating_pow(row.attempt_count.saturating_sub(1)))
             .min(300_000);
-        let jitter_max = 1_000.min(backoff / 4 + 1);
-        let jitter = if jitter_max == 0 {
-            0
-        } else {
-            rand::rng().random_range(0..jitter_max)
-        };
+        let jitter = rand::rng().random_range(0..1_000.min(backoff / 4 + 1));
         row.status = JobStatus::Retry;
         row.next_attempt_at = now + backoff + jitter;
     }

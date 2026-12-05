@@ -234,7 +234,7 @@ fn should_forward_to_target(public_key: &str, topic: &str, extensions: bool) -> 
     {
         return false;
     }
-    extensions || matches!(subtopic, "status" | "packets" | "neighbors")
+    extensions || ["status", "packets", "neighbors"].iter().any(|leaf| subtopic.eq_ignore_ascii_case(leaf))
 }
 
 #[cfg(test)]
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn default_export_excludes_extensions() {
-        for leaf in ["status", "packets", "neighbors"] {
+        for leaf in ["status", "STATUS", "packets", "neighbors"] {
             assert!(should_forward_to_target(
                 KEY,
                 &format!("meshcore/STO/{KEY}/{leaf}"),

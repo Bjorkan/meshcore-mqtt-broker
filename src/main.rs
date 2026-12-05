@@ -96,6 +96,9 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         .max_packet_size(config.ws_max_payload_bytes)
         .max_topic_levels(MAX_TOPIC_LEVELS)
         .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
+        .message_expiry_interval(Duration::ZERO)
+        .session_expiry_interval(Duration::from_secs(300))
+        .max_session_expiry_interval(Duration::from_secs(300))
         .bind()?
         .ws()?;
     // Both sockets use SO_REUSEPORT, so RMQTT binds while the reservation is

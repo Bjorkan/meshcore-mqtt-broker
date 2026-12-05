@@ -151,7 +151,7 @@ impl MeshcoreHandler {
         };
         let owns = match &principal {
             Principal::Publisher { public_key } => {
-                self.observers.is_owner(public_key, &id.to_string())
+                self.observers.is_owner(public_key, id)
             }
             _ => true,
         };
@@ -175,7 +175,7 @@ impl MeshcoreHandler {
         };
         let owns = match &principal {
             Principal::Publisher { public_key } => {
-                self.observers.is_owner(public_key, &id.to_string())
+                self.observers.is_owner(public_key, id)
             }
             _ => true,
         };
@@ -243,6 +243,11 @@ impl Handler for MeshcoreHandler {
                     .auth
                     .authenticate(&info.id().to_string(), username, password, now)
                 {
+                    Ok(Principal::Publisher { .. }) if info.last_will().and_then(|will| will.will_delay_interval()).is_some_and(|delay| !delay.is_zero()) => {
+                        // Delayed observer Wills cannot safely outlive ownership.
+                        tracing::warn!(client = %info.id(), "observer Will Delay is unsupported");
+                        (false, Some(HookResult::AuthResult(AuthResult::NotAuthorized)))
+                    }
                     Ok(_) => {
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
@@ -275,7 +280,7 @@ impl Handler for MeshcoreHandler {
                 };
                 let owns = match &principal {
                     Principal::Publisher { public_key } => {
-                        self.observers.is_owner(public_key, &session.id.to_string())
+                        self.observers.is_owner(public_key, &session.id)
                     }
                     _ => true,
                 };
@@ -320,7 +325,7 @@ impl Handler for MeshcoreHandler {
                 };
                 let owns = match &principal {
                     Principal::Publisher { public_key } => {
-                        self.observers.is_owner(public_key, &session.id.to_string())
+                        self.observers.is_owner(public_key, &session.id)
                     }
                     _ => true,
                 };
@@ -369,7 +374,7 @@ impl Handler for MeshcoreHandler {
                 };
                 let owns = match &principal {
                     Principal::Publisher { public_key } => {
-                        self.observers.is_owner(public_key, &from.id.to_string())
+                        self.observers.is_owner(public_key, &from.id)
                     }
                     _ => true,
                 };
@@ -502,9 +507,10 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn shutdown_aborts_a_scheduled_denial_close() {
         let handler = test_handler().await;
-        handler
-            .notifications
-            .close_after_flush(rmqtt::types::Id::from(0, "client".into()));
+        let id = rmqtt::types::Id::from(0, "client".into());
+        for _ in 0..10 {
+            handler.notifications.close_after_flush(id.clone());
+        }
         assert_eq!(handler.notifications.delayed_close_count(), 1);
         handler.stop_delayed_closes().await;
         assert_eq!(handler.notifications.delayed_close_count(), 0);

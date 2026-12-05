@@ -4,6 +4,7 @@ use bytes::Bytes;
 use rmqtt::codec::types::QoS;
 use rmqtt::context::ServerContext;
 use rmqtt::types::{CodecPublish, From, Publish};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -13,14 +14,14 @@ const ERROR_NOTIFY_FLUSH: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 pub(super) struct DenialNotifier {
     scx: ServerContext,
-    delayed_closes: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    delayed_closes: Arc<Mutex<HashMap<rmqtt::types::Id, JoinHandle<()>>>>,
 }
 
 impl DenialNotifier {
     pub(super) fn new(scx: ServerContext) -> Self {
         Self {
             scx,
-            delayed_closes: Arc::new(Mutex::new(Vec::new())),
+            delayed_closes: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -62,23 +63,27 @@ impl DenialNotifier {
     }
 
     pub(super) fn close_after_flush(&self, id: rmqtt::types::Id) {
+        let mut tasks = self.delayed_closes.lock().expect("delayed close task lock");
+        tasks.retain(|_, task| !task.is_finished());
+        if tasks.contains_key(&id) {
+            return;
+        }
         let scx = self.scx.clone();
+        let target = id.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(ERROR_NOTIFY_FLUSH).await;
-            super::kick_session(&scx, id).await;
+            super::kick_session(&scx, target).await;
         });
-        let mut tasks = self.delayed_closes.lock().expect("delayed close task lock");
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(task);
+        tasks.insert(id, task);
     }
 
     pub(super) async fn stop(&self) {
         let tasks =
             std::mem::take(&mut *self.delayed_closes.lock().expect("delayed close task lock"));
-        for task in &tasks {
+        for task in tasks.values() {
             task.abort();
         }
-        for task in tasks {
+        for task in tasks.into_values() {
             let _ = task.await;
         }
     }

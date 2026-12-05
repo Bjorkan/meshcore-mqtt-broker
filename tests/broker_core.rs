@@ -142,7 +142,10 @@ async fn start_broker_inner(
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
         .max_topic_levels(MAX_TOPIC_LEVELS)
-        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION);
+        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
+        .message_expiry_interval(Duration::ZERO)
+        .session_expiry_interval(Duration::from_secs(300))
+        .max_session_expiry_interval(Duration::from_secs(300));
     if let Some(mqueue_len) = mqueue_len {
         builder = builder.max_mqueue_len(mqueue_len);
     }
@@ -1460,12 +1463,15 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     let mut observer = connect(broker.port, "ram-owner", &format!("v1_{key}"), &token).await;
     let payload = format!(r#"{{"origin_id":"{key}","neighbors":[]}}"#);
     publish_with_retain(&mut observer, &topic, payload.as_bytes(), true).await;
-    sleep(Duration::from_millis(250)).await;
+    // Inspect the actual stored wire publication, not an isolated store call.
     let mut late = connect(broker.port, "ram-late", "full", broker.password.as_str()).await;
     assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
     let replay = read_packet(&mut late).await;
     assert_eq!(replay[0] & 1, 1);
     assert_eq!(decode_publish(&replay).1, payload.as_bytes());
+    let (entries, _) = broker.scx.extends.retain().await.get_all_paginated(0, 10).await.unwrap();
+    let stored = entries.iter().find(|row| row.0.as_ref() == topic.as_str()).unwrap();
+    assert!(stored.2.is_none(), "wire PUBLISH without expiry must not get a deadline");
 
     // No durable database: a new broker process has an empty retained store.
     drop(broker);
