@@ -142,3 +142,13 @@ The broker validates the configuration before opening its listener. Read the sta
 RUST_LOG controls logging verbosity (default info); it is not a YAML field. For implementation details, see [configuration internals](../src/config/README.md).
 
 Sources: [document](../src/config/document.rs), [loader](../src/config/mod.rs), [environment](../src/config/environment.rs), [validation](../src/config/validation.rs), [example](../config.yaml).
+
+### Integration security opt-ins
+
+| YAML path | Default | Meaning |
+| --- | --- | --- |
+| `target_mqtt.forward_public_extensions` | false | opt in to all public extension topics; reserved roots remain excluded |
+| `target_mqtt.allow_insecure_transport` | false | permit remote mqtt:// instead of mqtts:// |
+| `meshcore_io.allow_insecure_transport` | false | permit remote http:// instead of https:// |
+
+All three support environment overrides. Literal loopback IP addresses and localhost are exempt from the plaintext restriction. Existing remote plaintext deployments must migrate to TLS or explicitly opt in before upgrade.

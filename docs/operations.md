@@ -43,7 +43,8 @@ Example response (illustrative, integrations disabled):
 | `target.enabled` | outbound bridge enabled |
 | `target.connected` | target connection state (when enabled) |
 | `target.successfulMessages` | successful outgoing QoS 0 write callbacks, not durable remote receipt |
-| `target.droppedMessages` | offline, full queue, timeout or failed publish drops |
+| `target.droppedMessages` | offline, full queue, timeout, failed publish or shutdown-abandoned drops |
+| `target.pendingMessages` | queued and active bridge messages |
 | meshcoreIo.enabled | upload integration enabled |
 | ingressPending | queued and active ingress work (maximum 1024) |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |

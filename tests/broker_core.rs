@@ -1278,7 +1278,7 @@ async fn observer_status_is_forwarded_without_interpreting_device_timestamps() {
 async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchanged() {
     let sink = Arc::new(RecordingTarget::default());
     sink.connected.store(true, Ordering::Release);
-    let target = TargetBridge::with_sink(sink.clone());
+    let target = TargetBridge::with_sink_and_public_extensions(sink.clone(), true);
     let broker = start_broker_with_integrations(None, Some(target.clone()), None).await;
     let (key, token) = observer_identity();
     let mut observer = connect(

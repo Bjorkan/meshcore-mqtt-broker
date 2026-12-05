@@ -194,7 +194,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         timed_shutdown("MeshCore.io", runtime.stop()).await;
     }
     if let Some(bridge) = &target {
-        timed_shutdown("target MQTT", bridge.stop()).await;
+        // The bridge owns its drain deadline and must finish abort/join cleanup.
+        bridge.stop().await;
     }
     tracing::info!("shutdown: broker stopped");
 

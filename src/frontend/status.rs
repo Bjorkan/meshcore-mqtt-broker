@@ -42,6 +42,7 @@ impl StatusState {
                     "connected": status.connected,
                     "droppedMessages": status.dropped_messages,
                     "successfulMessages": status.successful_messages,
+                    "pendingMessages": target.pending_count(),
                 })
             },
         );

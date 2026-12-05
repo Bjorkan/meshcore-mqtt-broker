@@ -66,6 +66,8 @@ impl Default for HealthcheckDocument {
 #[derive(Deserialize)]
 #[serde(default)]
 pub(super) struct TargetMqttDocument {
+    pub(super) forward_public_extensions: bool,
+    pub(super) allow_insecure_transport: bool,
     pub(super) url: String,
     pub(super) username: String,
     pub(super) password: String,
@@ -84,6 +86,8 @@ impl Default for TargetMqttDocument {
             reconnect_period_ms: 5_000,
             connect_timeout_ms: 30_000,
             reject_unauthorized: true,
+            forward_public_extensions: false,
+            allow_insecure_transport: false,
         }
     }
 }
@@ -91,6 +95,7 @@ impl Default for TargetMqttDocument {
 #[derive(Deserialize)]
 #[serde(default)]
 pub(super) struct MeshcoreIoDocument {
+    pub(super) allow_insecure_transport: bool,
     pub(super) enabled: bool,
     pub(super) api_url: String,
     pub(super) dry_run: bool,
@@ -109,6 +114,7 @@ impl Default for MeshcoreIoDocument {
         Self {
             enabled: false,
             api_url: "https://map.meshcore.io/api/v1/uploader/node".into(),
+            allow_insecure_transport: false,
             dry_run: false,
             private_key: String::new(),
             min_reupload_seconds: 3_600,

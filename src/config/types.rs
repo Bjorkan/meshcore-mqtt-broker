@@ -158,6 +158,7 @@ pub struct HealthcheckConfig {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct TargetMqttConfig {
+    pub forward_public_extensions: bool,
     pub enabled: bool,
     pub url: String,
     pub username: String,
@@ -169,6 +170,7 @@ pub struct TargetMqttConfig {
 impl Default for TargetMqttConfig {
     fn default() -> Self {
         Self {
+            forward_public_extensions: false,
             enabled: false,
             url: String::new(),
             username: String::new(),

@@ -572,6 +572,24 @@ mod tests {
     }
 
     #[test]
+    fn remote_plaintext_integrations_require_explicit_opt_in() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("  expected_audience: aud\n");
+        for section in [
+            "target_mqtt:\n  url: mqtt://example.invalid:1883\n",
+            "meshcore_io:\n  enabled: true\n  api_url: http://example.invalid/nodes\n",
+        ] {
+            let document = format!("{base}{section}");
+            let dir = write_config(&document);
+            assert!(Config::load(dir.path().join("config.yaml")).is_err());
+            let dir = write_config(&format!("{document}  allow_insecure_transport: true\n"));
+            assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+        }
+        let dir = write_config(&format!("{base}target_mqtt:\n  url: mqtt://127.0.0.1:1883\n"));
+        assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+    }
+
+    #[test]
     fn target_tls_verification_cannot_be_disabled() {
         let _lock = ENV_LOCK.lock().unwrap();
         let document = format!(
@@ -730,7 +748,7 @@ mod tests {
             std::env::set_var(NAMES[5], "9");
             std::env::set_var(NAMES[6], "4000");
             std::env::set_var(NAMES[7], "true");
-            std::env::set_var(NAMES[8], "mqtt://env.example.com:1883");
+            std::env::set_var(NAMES[8], "mqtts://env.example.com:8883");
             std::env::set_var(NAMES[9], "'envuser'");
             std::env::set_var(NAMES[10], "5000");
         }

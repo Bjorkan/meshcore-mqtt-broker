@@ -7,7 +7,7 @@ use rumqttc::{
 };
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
 type WriteCompletion = oneshot::Sender<Result<(), TargetError>>;
@@ -32,6 +32,7 @@ impl ConnectionState {
 pub(super) struct RumqttTarget {
     state: Arc<StdMutex<ConnectionState>>,
     task: Mutex<Option<JoinHandle<()>>>,
+    reconnect_requested: Arc<Notify>,
 }
 
 impl RumqttTarget {
@@ -70,6 +71,8 @@ impl RumqttTarget {
         }
         let state = Arc::new(StdMutex::new(ConnectionState::default()));
         let task_state = state.clone();
+        let reconnect_requested = Arc::new(Notify::new());
+        let reconnect_signal = reconnect_requested.clone();
         let reconnect = Duration::from_millis(config.reconnect_period_ms);
         let connect_timeout = config.connect_timeout_ms.div_ceil(1_000);
         let task = tokio::spawn(async move {
@@ -81,7 +84,15 @@ impl RumqttTarget {
                     .network_options
                     .set_connection_timeout(connect_timeout);
                 loop {
-                    match eventloop.poll().await {
+                    let event = tokio::select! {
+                        biased;
+                        _ = reconnect_signal.notified() => {
+                            task_state.lock().unwrap().disconnect(TargetError::Timeout);
+                            break;
+                        }
+                        event = eventloop.poll() => event,
+                    };
+                    match event {
                         Ok(Event::Incoming(Incoming::ConnAck(_))) => {
                             task_state.lock().unwrap().client = Some(client.clone());
                             tracing::info!("connected to target MQTT broker");
@@ -111,6 +122,7 @@ impl RumqttTarget {
         Ok(Arc::new(Self {
             state,
             task: Mutex::new(Some(task)),
+            reconnect_requested,
         }))
     }
 }
@@ -140,6 +152,15 @@ impl TargetSink for RumqttTarget {
         // If this future times out, later calls are rejected until the old
         // event consumes the slot or the entire connection is discarded.
         completed.await.map_err(|_| TargetError::CallbackStopped)?
+    }
+
+    fn on_publish_timeout(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.pending.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            // Never reuse a slot while its old event loop can emit callbacks.
+            state.disconnect(TargetError::Timeout);
+            self.reconnect_requested.notify_one();
+        }
     }
 
     async fn stop(&self) {

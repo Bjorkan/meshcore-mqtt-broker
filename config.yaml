@@ -17,6 +17,9 @@ broker:
   name: Broker
 
 target_mqtt:
+  # Explicitly opt in to forwarding all public extensions (original payloads).
+  forward_public_extensions: false
+  allow_insecure_transport: false
   url: ""
   username: ""
   password: ""
@@ -24,6 +27,7 @@ target_mqtt:
   connect_timeout_ms: 30000
 
 meshcore_io:
+  allow_insecure_transport: false
   # Opt-in: set to true after verifying that this broker should publish
   # verified repeater/room/sensor adverts to the public Meshcore.io map.
   enabled: false

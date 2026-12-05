@@ -64,17 +64,33 @@ pub(super) fn validate_healthcheck(
     Ok(HealthcheckConfig { url, timeout_ms })
 }
 
+fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 pub(super) fn validate_target_mqtt(
     raw: TargetMqttDocument,
 ) -> Result<TargetMqttConfig, ConfigError> {
     let url = env_string(&["target_mqtt", "url"]).unwrap_or_else(|| raw.url.trim().to_owned());
     let enabled = !url.is_empty();
+    let allow_insecure = env_bool(&["target_mqtt", "allow_insecure_transport"])?
+        .unwrap_or(raw.allow_insecure_transport);
     if enabled {
         let parsed = url::Url::parse(&url)
             .map_err(|_| ConfigError::Invalid("target_mqtt.url must be a valid URL".into()))?;
         if !matches!(parsed.scheme(), "mqtt" | "mqtts") || parsed.host_str().is_none() {
             return Err(ConfigError::Invalid(
                 "target_mqtt.url must use mqtt:// or mqtts:// with a host".into(),
+            ));
+        }
+        if parsed.scheme() == "mqtt" && !is_loopback_url(&parsed) && !allow_insecure {
+            return Err(ConfigError::Invalid(
+                "target_mqtt requires mqtts:// for remote destinations; plaintext requires allow_insecure_transport: true".into(),
             ));
         }
     }
@@ -117,6 +133,8 @@ pub(super) fn validate_target_mqtt(
         5_000
     };
     Ok(TargetMqttConfig {
+        forward_public_extensions: env_bool(&["target_mqtt", "forward_public_extensions"])?
+            .unwrap_or(raw.forward_public_extensions),
         enabled,
         url,
         username: env_quoted_string(&["target_mqtt", "username"])
@@ -136,6 +154,8 @@ pub(super) fn validate_meshcore_io(
     raw: MeshcoreIoDocument,
 ) -> Result<MeshcoreIoConfig, ConfigError> {
     let enabled = env_bool(&["meshcore_io", "enabled"])?.unwrap_or(raw.enabled);
+    let allow_insecure = env_bool(&["meshcore_io", "allow_insecure_transport"])?
+        .unwrap_or(raw.allow_insecure_transport);
     let api_url =
         env_string(&["meshcore_io", "api_url"]).unwrap_or_else(|| raw.api_url.trim().to_owned());
     if enabled || !api_url.is_empty() {
@@ -148,6 +168,11 @@ pub(super) fn validate_meshcore_io(
         {
             return Err(ConfigError::Invalid(
                 "meshcore_io.api_url must be an http(s) URL without credentials".into(),
+            ));
+        }
+        if enabled && parsed.scheme() == "http" && !is_loopback_url(&parsed) && !allow_insecure {
+            return Err(ConfigError::Invalid(
+                "meshcore_io requires https:// for remote destinations; plaintext requires allow_insecure_transport: true".into(),
             ));
         }
     }
