@@ -770,11 +770,19 @@ mod tests {
         runtime.process_ingress(&topic, b"", now_ms()).unwrap();
         assert_eq!(runtime.stats().observer_entries, 0);
         let payload = serde_json::json!({"origin_id":key,"radio":"869.525000,125.0,11,5"});
-        runtime.process_ingress(&topic, payload.to_string().as_bytes(), now_ms()).unwrap();
+        runtime
+            .process_ingress(&topic, payload.to_string().as_bytes(), now_ms())
+            .unwrap();
         assert_eq!(runtime.stats().observer_entries, 1);
         let packets = topic.replace("/status", "/packets");
-        for payload in [b"".as_slice(), br#"{"len":"0","raw":""}"#, br#"{"raw":"invalid"}"#] {
-            runtime.process_ingress(&packets, payload, now_ms()).unwrap();
+        for payload in [
+            b"".as_slice(),
+            br#"{"len":"0","raw":""}"#,
+            br#"{"raw":"invalid"}"#,
+        ] {
+            runtime
+                .process_ingress(&packets, payload, now_ms())
+                .unwrap();
         }
         assert_eq!(runtime.stats().jobs_pending, 0);
     }

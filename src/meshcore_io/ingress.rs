@@ -87,7 +87,10 @@ mod tests {
                 serde_json::json!({"origin_id": key, "raw": raw}),
                 serde_json::json!({"origin":"observer","type":"PACKET","direction":"rx","raw":raw,"SNR":"9.0","RSSI":"-90"}),
             ] {
-                assert_eq!(packet_candidate(payload.to_string().as_bytes()).unwrap(), [0xab, 0]);
+                assert_eq!(
+                    packet_candidate(payload.to_string().as_bytes()).unwrap(),
+                    [0xab, 0]
+                );
             }
         }
         for payload in [
