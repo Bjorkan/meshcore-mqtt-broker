@@ -189,17 +189,27 @@ impl TargetBridge {
 }
 
 fn should_forward_to_target(public_key: &str, topic: &str) -> bool {
-    let parts = topic.split('/').collect::<Vec<_>>();
-    if parts.len() != 4 || parts[0] != "meshcore" {
+    // The broker already authorized this observer's publication. Forward
+    // public telemetry, but never export reserved control-plane roots.
+    let mut parts = topic.splitn(4, '/');
+    let (Some("meshcore"), Some(iata), Some(key), Some(subtopic)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !(iata == "test" || iata.len() == 3 && iata.bytes().all(|c| c.is_ascii_uppercase()))
+        || key.len() != 64
+        || !key.bytes().all(|c| c.is_ascii_hexdigit())
+        || !key.eq_ignore_ascii_case(public_key)
+        || subtopic.contains(['+', '#', '\0'])
+        || subtopic.split('/').any(|part| part.trim().is_empty())
+    {
         return false;
     }
-    if !parts[2].eq_ignore_ascii_case(public_key) {
-        return false;
-    }
-    matches!(
-        parts[3].to_ascii_lowercase().as_str(),
-        "status" | "packets" | "neighbors"
-    )
+    let root = subtopic.split('/').next().unwrap_or_default();
+    !["serial", "internal", "error", "raw"]
+        .iter()
+        .any(|reserved| root.eq_ignore_ascii_case(reserved))
 }
 
 #[cfg(test)]
@@ -258,8 +268,8 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_policy_is_exact() {
-        for subtopic in ["status", "STATUS", "packets", "neighbors"] {
+    fn forwarding_policy_allows_public_extensions_and_excludes_private_roots() {
+        for subtopic in ["status", "STATUS", "packets", "neighbors", "polling", "telemetry", "battery", "pollkey", "vendor/status", "status/extra"] {
             assert!(should_forward_to_target(
                 KEY,
                 &format!("meshcore/STO/{KEY}/{subtopic}")
@@ -269,8 +279,15 @@ mod tests {
             "serial/commands",
             "internal",
             "error",
-            "vendor/status",
-            "status/extra",
+            "serial/responses",
+            "SeRiAl/private",
+            "Internal/foo",
+            "error/detail",
+            "raw",
+            "raw/packet",
+            "vendor/+",
+            "status/",
+            "",
         ] {
             assert!(!should_forward_to_target(
                 KEY,

@@ -62,15 +62,23 @@ fn is_public_key(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// The broker has already authorized an object with a matching origin_id.
+/// The authorized topic supplies the observer identity; packet origin_id is optional.
 pub(super) fn observer_identity(
     topic: &str,
     object: &serde_json::Map<String, Value>,
 ) -> Option<String> {
-    let origin = object.get("origin_id")?.as_str()?;
     let topic_key = topic.split('/').nth(2)?;
-    (is_public_key(origin) && origin.eq_ignore_ascii_case(topic_key))
-        .then(|| origin.to_ascii_lowercase())
+    if !is_public_key(topic_key) {
+        return None;
+    }
+    match object.get("origin_id") {
+        Some(origin) if !origin.as_str().is_some_and(|id| id.eq_ignore_ascii_case(topic_key)) => {
+            return None;
+        }
+        None if !topic.ends_with("/packets") => return None,
+        _ => {}
+    }
+    Some(topic_key.to_ascii_lowercase())
 }
 
 pub(super) fn packet_candidate(topic: &str, payload: &[u8]) -> Option<PacketCandidate> {
@@ -80,22 +88,9 @@ pub(super) fn packet_candidate(topic: &str, payload: &[u8]) -> Option<PacketCand
     let value = serde_json::from_slice::<Value>(payload).ok()?;
     let object = value.as_object()?;
     let observer_id = observer_identity(topic, object)?;
-    let raw = ["raw", "packet", "payload", "data"]
-        .iter()
-        .find_map(|key| object.get(*key)?.as_str())?;
-    let normalized = raw
-        .trim()
-        .strip_prefix("0x")
-        .or_else(|| raw.trim().strip_prefix("0X"))
-        .unwrap_or(raw.trim())
-        .split_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if normalized.is_empty()
-        || normalized.len() > MAX_PACKET_HEX_CHARS
-        || normalized.len() % 2 != 0
-        || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    let raw = object.get("raw")?.as_str()?;
+    let normalized = raw.replace(' ', "");
+    if normalized.is_empty() || normalized.len() > MAX_PACKET_HEX_CHARS {
         return None;
     }
     Some(PacketCandidate {
@@ -119,35 +114,34 @@ mod tests {
     }
 
     #[test]
-    fn authorized_json_packet_aliases_and_hex_encodings_are_accepted() {
+    fn actual_packet_envelopes_use_raw_and_topic_identity() {
         let key = "a".repeat(64);
         let topic = format!("meshcore/STO/{}/packets", key.to_ascii_uppercase());
-        for field in ["raw", "packet", "payload", "data"] {
-            for raw in ["0200", "0x0200", "0X0200", "02 00"] {
-                let payload = serde_json::json!({"origin_id": key, (field): raw});
+        for raw in ["AB00", "ab00", "AB 00"] {
+            for payload in [
+                serde_json::json!({"origin_id": key, "raw": raw}),
+                serde_json::json!({"origin":"observer","type":"PACKET","direction":"rx","raw":raw,"SNR":"9.0","RSSI":"-90"}),
+            ] {
                 let candidate = packet_candidate(&topic, payload.to_string().as_bytes()).unwrap();
-                assert_eq!(candidate.raw_packet, [2, 0]);
+                assert_eq!(candidate.raw_packet, [0xab, 0]);
                 assert_eq!(candidate.observer_id, key);
             }
         }
-    }
-
-    #[test]
-    fn packet_ingress_rejects_non_objects_missing_or_mismatched_identity() {
-        let key = "a".repeat(64);
-        let topic = format!("meshcore/STO/{key}/packets");
         for payload in [
             b"0200".as_slice(),
             br#""0200""#,
-            br#"{"raw":"0200"}"#,
             br#"{"origin_id":null,"raw":"0200"}"#,
+            br#"{"raw":"0X0200"}"#,
+            br#"{"raw":"xyz"}"#,
+            br#"{"raw":""}"#,
+            br#"{"packet":"0200"}"#,
+            br#"{"payload":"0200"}"#,
+            br#"{"data":"0200"}"#,
             b"",
         ] {
             assert!(packet_candidate(&topic, payload).is_none());
         }
         let wrong = serde_json::json!({"origin_id": "b".repeat(64), "raw": "0200"});
         assert!(packet_candidate(&topic, wrong.to_string().as_bytes()).is_none());
-        let invalid = serde_json::json!({"origin_id": key, "raw": "xyz"});
-        assert!(packet_candidate(&topic, invalid.to_string().as_bytes()).is_none());
     }
 }

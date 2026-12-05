@@ -665,7 +665,7 @@ mod tests {
             false,
         );
         let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
-        let payload = br#"{"origin_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","freq":869525000,"bw":125000,"sf":11,"cr":5}"#;
+        let payload = br#"{"origin_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","radio":"869.525000,125.0,11,5"}"#;
         runtime.offer_publish(&topic, payload);
         runtime.offer_publish(&topic, payload);
         assert_eq!(runtime.stats().ingress_pending, 1);
@@ -758,15 +758,15 @@ mod tests {
         let key = "a".repeat(64);
         let topic = format!("meshcore/STO/{}/status", key.to_ascii_uppercase());
         for payload in [
-            serde_json::json!({"freq":869525000,"bw":125000,"sf":11,"cr":5}),
-            serde_json::json!({"origin_id":"b".repeat(64),"freq":869525000,"bw":125000,"sf":11,"cr":5}),
+            serde_json::json!({"radio":"869.525000,125.0,11,5"}),
+            serde_json::json!({"origin_id":"b".repeat(64),"radio":"869.525000,125.0,11,5"}),
         ] {
             runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
         }
         runtime.remember_status(&topic, b"", now_ms());
         assert_eq!(runtime.stats().observer_entries, 0);
         let payload =
-            serde_json::json!({"origin_id":key,"freq":869525000,"bw":125000,"sf":11,"cr":5});
+            serde_json::json!({"origin_id":key,"radio":"869.525000,125.0,11,5"});
         runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
         assert_eq!(runtime.stats().observer_entries, 1);
         let packets = topic.replace("/status", "/packets");
@@ -804,15 +804,15 @@ mod tests {
         let (packet, key) = signed_test_packet(100);
         let status_topic = format!("meshcore/STO/{key}/status");
         let status =
-            format!(r#"{{"origin_id":"{key}","freq":869525000,"bw":125000,"sf":11,"cr":5}}"#);
+            format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
         runtime
             .process_ingress(&status_topic, status.as_bytes(), now_ms())
             .unwrap();
 
         let packet_topic = format!("meshcore/STO/{key}/packets");
         let payload = format!(
-            r#"{{"origin_id":"{key}","raw":"0X{}"}}"#,
-            hex::encode(&packet)
+            r#"{{"type":"PACKET","direction":"rx","raw":"{}"}}"#,
+            hex::encode_upper(&packet)
         );
         runtime
             .process_ingress(&packet_topic, payload.as_bytes(), now_ms())
@@ -892,7 +892,7 @@ mod tests {
         // The status (radio parameters) arrives right after the packet.
         let status_topic = format!("meshcore/STO/{key}/status");
         let status_payload =
-            format!(r#"{{"origin_id":"{key}","freq":869525000,"bw":125000,"sf":11,"cr":5}}"#);
+            format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
         runtime.offer_publish(&status_topic, status_payload.as_bytes());
 
         // Before the ~1 s backoff elapses the packet must not have been
