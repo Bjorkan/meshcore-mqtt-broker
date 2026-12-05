@@ -45,7 +45,7 @@ Example response (illustrative, integrations disabled):
 | `target.successfulMessages` | successful outgoing QoS 0 write callbacks, not durable remote receipt |
 | `target.droppedMessages` | offline, full queue, timeout or failed publish drops |
 | meshcoreIo.enabled | upload integration enabled |
-| ingressPending | pending ingress work |
+| ingressPending | queued and active ingress work (maximum 1024) |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |
 | dedupEntries, observerEntries, nodeEntries | transient cache sizes, not global mesh totals |
 | completedUploads | finished jobs, including terminal HTTP rejections; dry-run is not a real upload |
@@ -117,7 +117,7 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `PUBLISH_INVALID_JSON` | send valid JSON object |
 | `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except retained clear |
 | `PUBLISH_ORIGIN_MISMATCH` | origin_id must match authenticated key |
-| `PUBLISH_UNKNOWN_CLIENT` | reserved compatibility code; not currently emitted |
+| `PUBLISH_UNKNOWN_CLIENT` | authenticate first (ACL rejection reason for unknown identity) |
 | `PUBLISH_INTERNAL_ERROR` | reserved compatibility code; not currently emitted |
 
 Some enum variants are reserved or used only in particular paths. Listing a code does not guarantee emission by every protocol version. MQTT acknowledgements and disconnects differ from observer JSON notifications. A denial may trigger a delayed close; QoS 0 cannot guarantee notification arrival.

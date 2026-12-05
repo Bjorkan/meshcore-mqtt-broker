@@ -13,16 +13,15 @@ target_mqtt:
   url: "mqtts://mqtt.example.org:8883"
   username: "<target-user>"
   password: "<target-secret>"
-  reject_unauthorized: true
   reconnect_period_ms: 5000
   connect_timeout_ms: 30000
 ```
 
 An empty URL disables forwarding. Use mqtts:// (default port 8883) for TLS or mqtt:// (default port 1883) for plaintext. This outbound connection uses ordinary MQTT over TCP, unlike the inbound WebSocket listener. Separate nonempty username and password settings override the corresponding URL credentials. URL credentials use percent decoding.
 
-Use TLS for remote destinations. Certificate and hostname verification cannot be disabled: reject_unauthorized: false prevents startup. For a private certificate authority (CA), mount the appropriate CA bundle and set SSL_CERT_FILE.
+Use TLS for remote destinations. Certificate and hostname verification cannot be disabled. Omit the deprecated reject_unauthorized setting; false still prevents startup. For a private certificate authority (CA), mount the appropriate CA bundle and set SSL_CERT_FILE.
 
-The bridge forwards only accepted observer-owned status, packets and neighbors messages on their exact topics, preserving the original RETAIN flag. It sends QoS 0 messages in queue order; a successful write is not a remote acknowledgement. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
+The bridge forwards only accepted observer-owned status, packets and neighbors messages on their exact topics, preserving the original RETAIN flag. It sends QoS 0 messages in queue order; a successful write is not a remote acknowledgement. A timed-out write cannot be mistaken for a later successful write: later submissions may be dropped until the original callback or disconnect. A reconnect uses a fresh connection without replaying old requests. If the destination is offline, the queue is full or a write fails or times out, the message is dropped rather than saved for later retry. The remote broker can keep retained data after this broker restarts.
 
 After restarting with the integration enabled, check target.connected and the droppedMessages/successfulMessages counters in [status](operations.md#health-and-status).
 
@@ -43,6 +42,6 @@ The integration extracts ADVERT candidates from accepted JSON packet messages wi
 
 An empty signing key generates a new identity on startup. If you need a stable upload identity, configure a protected key: a 32-byte Ed25519 seed or valid 64-byte expanded MeshCore key, encoded as hexadecimal. The default API URL points to the public map uploader; use HTTPS for live uploads.
 
-The integration limits queue size, avoids duplicate adverts and applies a per-node cooldown. Transport errors and HTTP 408, 429 or 5xx can be retried unless the response carries a terminal API code. The API response code `NODES_INSERTED` indicates acceptance; `ERR_ADVERT_*` and `ERR_COORDS_*` indicate permanent rejection. Other successful HTTP responses and other 4xx responses are terminal, not proof of acceptance. Invalid local adverts and signatures are not retried. Missing radio information may cause an ingress retry while waiting for status data. Restart clears the queues, caches and counters. Dry-run signs the request locally but skips the HTTP call; it is counted as a completed job, not an accepted remote upload.
+The integration accepts only exact non-test status and packets topics. It buffers at most 1024 ingress messages of at most 16 KiB each, limits the upload queue to the configured capacity (maximum 4096), and allows only one outstanding upload per node. Accepted timestamp history avoids duplicate or premature reuploads. Under sustained overload, optional integration work is dropped without delaying MQTT delivery. Transport errors and HTTP 408, 429 or 5xx can be retried unless the response carries a terminal API code. The API response code `NODES_INSERTED` indicates acceptance; `ERR_ADVERT_*` and `ERR_COORDS_*` indicate permanent rejection. Other successful HTTP responses and other 4xx responses are terminal, not proof of acceptance. Invalid local adverts and signatures are not retried. Missing radio information or temporary upload capacity pressure can cause a bounded ingress retry while waiting for status data or capacity. Restart clears the queues, caches and counters. Dry-run signs the request locally but skips the HTTP call; it is counted as a completed job, not an accepted remote upload.
 
 Inspect /status and sanitized logs before disabling dry_run. Verify intended public data exposure. See [configuration](configuration.md), [operations](operations.md), [Target MQTT implementation](../src/target_mqtt/README.md), [MeshCore.io implementation](../src/meshcore_io/README.md) and [external tests](../tests/external/README.md).

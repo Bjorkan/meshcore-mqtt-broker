@@ -34,7 +34,9 @@ This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT. Extern
   independent copy is needed; clones and `Arc` are justified for genuinely
   shared asynchronous state and task ownership.
 - Prefer straightforward structs/functions over speculative traits, generic
-  wrappers or additional crates. Check APIs against the versions in
+  wrappers or additional crates. Do not model a persistent/distributed job
+  system in RAM: use real bounded queues, one authoritative owner per piece of
+  state, and the simplest lifecycle that satisfies the current client contract. Check APIs against the versions in
   `Cargo.lock` and compile; do not invent crate methods.
 - Handle recoverable errors using `Result`, `?` and contextual errors.
   Do not silently discard errors, hide them behind arbitrary defaults or
@@ -47,7 +49,7 @@ This is `Bjorkan/meshcore-mqtt-broker`: one Rust process embedding RMQTT. Extern
   and stops workers during shutdown. See `src/AGENTS.md` for broker-specific
   exception handling.
 - Never delete, weaken or selectively skip a failing test to make CI green.
-  Prefer negative/edge/concurrent tests that prove the invariant in addition
+  Prefer reachable negative/edge/concurrent tests that prove the invariant in addition
   to happy-path tests (`tests/AGENTS.md`).
 
 **OpenCode:** the checked-in `AGENTS.md` files are already OpenCode project

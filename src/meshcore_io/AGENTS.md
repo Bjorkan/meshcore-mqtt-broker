@@ -13,8 +13,8 @@ shutdown. Follow `src/AGENTS.md` as well. The broker supplies accepted original 
 - `ingress.rs`, `advert.rs` and `radio.rs` must be reviewed together when a
   firmware format changes. Keep legacy comma-separated and labelled radio
   forms covered by tests.
-- `queue.rs` and `runtime.rs` own process-local dedup, cooldown, capacity,
-  retry/backoff, counters and worker lifecycle. Keep ingress and job capacities, cache eviction/expiry, per-node cooldown, and atomic job claiming. Process network work outside the state mutex. Queue admission is not upload completion; `completedUploads` includes terminal HTTP rejections, not just accepted uploads. Shutdown stops admission, cancels in-flight HTTP and joins owned tasks.
+- `queue.rs` and `runtime.rs` own process-local dedup, capacity,
+  retry/backoff, counters and worker lifecycle. Keep fixed 1024-entry/16 KiB ingress admission, exact non-test status/packets topics, configured upload capacity (at most 4096), cache eviction/expiry, one outstanding job per node and atomic job claiming. The single ingress worker owns the removed entry until completion/retry, and sweeps caches while idle. Do not reintroduce synthetic row IDs, per-entry processing flags, a redundant cooldown or a separate cleanup task. Process network work outside the state mutex. Queue admission is not upload completion; `completedUploads` includes terminal HTTP rejections, not just accepted uploads. Shutdown stops admission, aborts and joins owned tasks, cancelling in-flight HTTP.
 - HTTP 408/429/5xx and transport failures can retry, subject to API-code precedence and attempt limits. `NODES_INSERTED` is accepted; `ERR_ADVERT_*`, `ERR_COORDS_*`, other 2xx and other 4xx responses are terminal rejections. Dry-run signs locally without HTTP and completes without remote acceptance. Ingress retries for missing radio state or upload capacity are distinct from HTTP upload attempts. Parse and classify a response once in
   `poster.rs`; queue code must not infer outcomes from response text.
 - Changes require focused parser/signing/queue tests plus the full

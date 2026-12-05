@@ -24,13 +24,13 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | `ClientEstablished` | After CONNACK send, check session generation and `activate` observer registry |
 | `HandshakeFailed` | Release exact generation, no restoration of older ownership |
 | `ClientSubscribeCheckAcl` | Check subscription admission |
-| `MessagePublishCheckAcl` | Check ingress authorization (including denied paths) |
-| `MessagePublish` | Canonicalize, validate freshness, offer accepted original input to integrations; handle Wills |
+| `MessagePublishCheckAcl` | Authorize ordinary ingress once, validate freshness, then offer accepted originals to integrations |
+| `MessagePublish` | Pure canonicalization for ordinary publishes; authorize/validate/forward Last Wills separately |
 | `RetainAuthorize` | Check exact retained destination before enqueue; never project storage |
 | `BeforeDelivery` | Mandatory final authorization and recipient projection/drop |
 | `ClientDisconnected` / `SessionTerminated` | Idempotent exact-generation `release` |
 
-`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. `transform_and_forward` returns the canonical publication with its original `RETAIN` bit; only observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
+`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. RMQTT calls `MessagePublish` before ACL. Normal publishes only canonicalize at that hook; `MessagePublishCheckAcl` checks ownership, payload and freshness before calling `forward_accepted`. Last Wills bypass ordinary ACL, so `transform_and_forward` performs equivalent validation and returns their canonical publication with its original `RETAIN` bit. Only accepted observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
 
 ## Established ownership
 
@@ -48,7 +48,7 @@ The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks 
 
 ## Other runtime state
 
-`StatusGuard` tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL with an amortized sweep during valid status processing; this is unrelated to retained message lifetime.
+`StatusGuard` tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. Supported timestamps are positive epoch milliseconds or RFC 3339 strings with an explicit offset. History is bounded to 50000 keys with a 48-hour receipt-age TTL with an amortized sweep during valid status processing; this is unrelated to retained message lifetime.
 
 `HeartbeatPublisher` uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
 
