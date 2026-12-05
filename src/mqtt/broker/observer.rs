@@ -73,7 +73,6 @@ impl ObserverRegistry {
     pub(crate) fn len(&self) -> usize {
         self.owners.lock().expect("observer registry lock").len()
     }
-
 }
 
 #[cfg(test)]

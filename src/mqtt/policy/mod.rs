@@ -284,7 +284,8 @@ mod tests {
         ];
         for (topic, code) in cases {
             let error =
-                authorize_publish_with_retain(&config(), &publisher(), true, &topic, &body(), false).unwrap_err();
+                authorize_publish_with_retain(&config(), &publisher(), true, &topic, &body(), false)
+                    .unwrap_err();
             assert_eq!(error.code, code, "{topic}");
         }
         let stale = authorize_publish_with_retain(

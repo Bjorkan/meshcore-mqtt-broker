@@ -289,7 +289,15 @@ mod tests {
             Bytes::from_static(b"{}"),
             false,
         );
-        assert_eq!(bridge.status().dropped_messages, 1);
+        assert_eq!(
+            bridge.status(),
+            TargetStatus {
+                enabled: true,
+                connected: false,
+                dropped_messages: 1,
+                successful_messages: 0,
+            }
+        );
         sink.connected.store(true, Ordering::Release);
         bridge.offer_publish_with_retain(
             KEY,
@@ -298,8 +306,15 @@ mod tests {
             false,
         );
         settle(&bridge).await;
-        assert_eq!(bridge.status().successful_messages, 1);
-        assert_eq!(bridge.status().dropped_messages, 1);
+        assert_eq!(
+            bridge.status(),
+            TargetStatus {
+                enabled: true,
+                connected: true,
+                dropped_messages: 1,
+                successful_messages: 1,
+            }
+        );
         bridge.stop().await;
     }
 
@@ -331,11 +346,7 @@ mod tests {
     async fn target_does_not_generate_implicit_expiry_or_capacity_clears() {
         let sink = Arc::new(FakeSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(
-            sink.clone(),
-            Duration::from_secs(1),
-            100,
-        );
+        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 100);
         for iata in ["STO", "MMX", "GOT"] {
             bridge.offer_publish_with_retain(
                 KEY,
@@ -384,8 +395,7 @@ mod tests {
     async fn publish_timeout_drops_the_message_and_the_worker_continues() {
         let sink = Arc::new(BlockingSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge =
-            TargetBridge::with_limits(sink, Duration::from_millis(50), 10);
+        let bridge = TargetBridge::with_limits(sink, Duration::from_millis(50), 10);
         bridge.offer_publish_with_retain(
             KEY,
             &format!("meshcore/STO/{KEY}/status"),
@@ -438,11 +448,7 @@ mod tests {
     async fn retained_publish_order_matches_offer_order_under_delay() {
         let sink = Arc::new(GatedSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(
-            sink.clone(),
-            Duration::from_secs(1),
-            10,
-        );
+        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 10);
         let first = format!("meshcore/STO/{KEY}/neighbors");
         let second = format!("meshcore/MMX/{KEY}/neighbors");
         bridge.offer_publish_with_retain(KEY, &first, Bytes::from_static(b"older"), true);

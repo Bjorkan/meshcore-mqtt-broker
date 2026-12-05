@@ -854,6 +854,37 @@ mod tests {
     }
 
     #[test]
+    fn status_identity_must_match_and_retained_clear_cannot_create_radio_state() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let key = "a".repeat(64);
+        let topic = format!("meshcore/STO/{}/status", key.to_ascii_uppercase());
+        for payload in [
+            serde_json::json!({"freq":869525000,"bw":125000,"sf":11,"cr":5}),
+            serde_json::json!({"origin_id":"b".repeat(64),"freq":869525000,"bw":125000,"sf":11,"cr":5}),
+        ] {
+            runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
+        }
+        runtime.remember_status(&topic, b"", now_ms());
+        assert_eq!(runtime.stats().observer_entries, 0);
+        let payload = serde_json::json!({"origin_id":key,"freq":869525000,"bw":125000,"sf":11,"cr":5});
+        runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
+        assert_eq!(runtime.stats().observer_entries, 1);
+        let packets = topic.replace("/status", "/packets");
+        assert!(matches!(
+            runtime.process_ingress(&packets, b"", now_ms()),
+            Err(IngressError::UnparseablePacket)
+        ));
+        assert_eq!(runtime.stats().jobs_pending, 0);
+    }
+
+    #[test]
     fn unknown_ingress_subtopic_is_a_terminal_error() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
