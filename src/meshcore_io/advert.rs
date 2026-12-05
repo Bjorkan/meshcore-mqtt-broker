@@ -135,7 +135,10 @@ mod tests {
         packet[6] = 1;
         packet[42..106].fill(0);
         packet[42] = 1;
-        assert!(matches!(parse_verified_advert(&packet), Err(AdvertError::UnverifiedAdvert)));
+        assert!(matches!(
+            parse_verified_advert(&packet),
+            Err(AdvertError::UnverifiedAdvert)
+        ));
     }
 
     #[test]

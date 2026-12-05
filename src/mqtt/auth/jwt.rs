@@ -101,8 +101,10 @@ mod tests {
         let mut weak = [0u8; 32];
         weak[0] = 1;
         let key = hex::encode(weak);
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
-        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::json!({"publicKey": key, "iat": 100}).to_string());
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"publicKey": key, "iat": 100}).to_string());
         let mut signature = [0u8; 64];
         signature[0] = 1;
         let token = format!("{header}.{claims}.{}", hex::encode(signature));
