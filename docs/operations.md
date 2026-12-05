@@ -1,5 +1,11 @@
 # Operations and troubleshooting
 
+[Home](../README.md) · [All documentation](README.md)
+
+Use this guide after installing the broker. For connectivity setup, see [deployment](deployment.md) and [connecting clients](protocol.md#connect-a-client).
+
+## Health and status
+
 GET /status is unauthenticated on the same listener as MQTT; restrict external access if needed. Example (illustrative, integrations disabled):
 
 ```json
@@ -63,7 +69,17 @@ Use docker compose ps, docker compose logs --tail=100, docker compose logs -f, a
 | Retained data disappeared | authorized clear, expiry or restart; remote retention independent |
 | Memory growth | retained topic count, payload limits, concurrent sessions and ingress pressure |
 
-RUST_LOG defaults to info; enable debug temporarily, protect log access, sanitize before sharing. Usernames/client IDs and topics may be operationally sensitive.
+Useful maintenance commands (see [upgrade and rollback](deployment.md#upgrades-and-rollback) before changing an image):
+
+```sh
+docker compose logs -f
+docker compose restart
+docker compose pull
+docker compose up -d
+docker compose down
+```
+
+Restarting or stopping the broker loses local runtime state. RUST_LOG defaults to info; enable debug temporarily, protect log access, sanitize before sharing. Usernames/client IDs and topics may be operationally sensitive.
 
 ## Error reference
 

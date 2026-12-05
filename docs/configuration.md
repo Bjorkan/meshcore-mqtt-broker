@@ -1,5 +1,9 @@
 # Configuration reference
 
+[Home](../README.md) · [All documentation](README.md)
+
+Use this reference after the [local quick start](deployment.md#quick-start-with-docker-compose). For account access, see [subscriber policies](policies.md); for outbound services, see [integrations](integrations.md).
+
 YAML is read once at startup and never modified. No live reload: restart to apply changes, losing all local RAM state. Use a private read-only file.
 
 ## Discovery and environment

@@ -1,8 +1,93 @@
-# Production deployment
+# Deploy the broker
 
-First complete the [local quick start](../README.md#quick-start-with-docker-compose). Production uses one stateless broker behind a trusted TLS proxy; no database, clustering or durable broker volume.
+[Home](../README.md) · [All documentation](README.md)
 
-## Docker and proxy
+Use the local quick start to verify your installation. When you are ready to expose the broker publicly, follow the production section below.
+
+## Quick start with Docker Compose
+
+This is the easiest way to try the broker locally. You will need **Docker with Docker Compose** and a copy of this repository.
+
+### 1. Download the project
+
+Either download and extract the [repository ZIP](https://github.com/Bjorkan/meshcore-mqtt-broker/archive/refs/heads/main.zip), or use Git:
+
+```bash
+git clone https://github.com/Bjorkan/meshcore-mqtt-broker.git
+cd meshcore-mqtt-broker
+```
+
+If you downloaded the ZIP instead, open a terminal in the extracted project folder.
+
+### 2. Set up your configuration
+
+Open **`config.yaml`** in a text editor. The repository includes a starting configuration, including a list of allowed Swedish IATA area codes.
+
+For a first test, add a read-only subscriber account by replacing the existing `subscribers:` section with:
+
+```yaml
+subscribers:
+  default_max_connections: 2
+  users:
+    - username: viewer
+      password: "replace-this-with-a-long-unique-password"
+      policy: 3
+```
+
+Change the sample password before starting the broker. The built-in policies are explained in the [subscriber policy guide](policies.md).
+
+If you are connecting an actual MeshCore observer, also set `auth.expected_audience` to the audience expected by that observer's authentication token. The included `mqtt.yourdomain.com` value is only a placeholder. The `auth.expected_audience` setting must be present.
+
+### 3. Prepare Docker Compose
+
+Make a local copy of the supplied example:
+
+```bash
+cp compose.yaml.example compose.yaml
+```
+
+The example publishes the broker on **`127.0.0.1:443`**, but the broker itself does **not** provide HTTPS or TLS. For a clearer and safer local test, change the `ports:` section in `compose.yaml` to:
+
+```yaml
+ports:
+  - "127.0.0.1:8883:8883"
+```
+
+This makes the service accessible **from the Docker host only**, using plain HTTP/WebSocket. Do not expose this unencrypted endpoint directly to the internet.
+
+### 4. Start the broker
+
+```bash
+docker compose up -d
+```
+
+Docker Compose uses the published `bjorkan/meshcore-mqtt-broker:latest` image specified in the example file. If you prefer to build from the source you downloaded, change the service's `image:` line to a local image name and add `build: .`, then run `docker compose up -d --build`.
+
+Check that the container is running:
+
+```bash
+docker compose ps
+docker compose logs --tail=50
+```
+
+Then open <http://127.0.0.1:8883/status> or run:
+
+```bash
+curl http://127.0.0.1:8883/status
+```
+
+You should receive JSON containing `"status": "ok"` and `"storage": "stateless"`.
+
+> [!NOTE]
+> A healthy broker means the service is running. It does **not** mean a MeshCore observer has connected or started sending data yet.
+
+**Next:** [Connect a client](protocol.md#connect-a-client) to receive a heartbeat. For other settings, see [configuration](configuration.md).
+
+## Production deployment
+
+Production uses one stateless broker behind a trusted TLS proxy; no database, clustering or durable broker volume. Do not expose its plaintext listener directly.
+
+### Docker and proxy
 
 1. Copy [compose.yaml.example](../compose.yaml.example) to compose.yaml. Pin a reviewed release tag or digest for controlled upgrades.
 2. Keep the listener bound to an appropriate container interface (template 0.0.0.0:8883) and published host port loopback-only for a host-local reverse proxy. The supplied 127.0.0.1:443:8883 mapping is plaintext, not TLS; change the host port if proxy uses 443.
@@ -13,7 +98,7 @@ First complete the [local quick start](../README.md#quick-start-with-docker-comp
 
 Internet WSS:443 → TLS proxy → private HTTP/WS:8883 → broker.
 
-## Preflight
+### Preflight
 
 ```sh
 docker compose config --quiet

@@ -1,5 +1,9 @@
 # Current architecture
 
+[Home](../README.md) · [All documentation](README.md)
+
+This guide is for developers and reviewers. For user-facing behavior, read [protocol](protocol.md) and [subscriber policies](policies.md); for source navigation, see [module map](../src/README.md).
+
 One process embeds RMQTT 0.24.0, with a plaintext external HTTP/WebSocket frontend and loopback MQTT listener. The frontend bounds concurrent connections and complete message size, validates trusted proxy chains and serves /status. The engine manages sockets, subscriptions, QoS state and sessions. No database or distributed coordination.
 
 ```mermaid

@@ -1,6 +1,8 @@
 # Outbound integrations
 
-Optional, independently authorized, process-local. They consume accepted original observer input, not a subscriber's redacted view. Review their data exposure independently. No durable delivery.
+[Home](../README.md) · [All documentation](README.md)
+
+These features are optional. If you have not installed the broker yet, start with [deployment](deployment.md#quick-start-with-docker-compose). Both integrations are independently authorized and process-local. They consume accepted original observer input, not a subscriber's redacted view. Review their data exposure independently. No durable delivery.
 
 ## Target MQTT
 

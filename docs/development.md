@@ -1,5 +1,9 @@
 # Development and verification
 
+[Home](../README.md) · [All documentation](README.md)
+
+Start with [architecture](architecture.md) and the [source module map](../src/README.md) to understand the implementation.
+
 Follow [AGENTS.md](../AGENTS.md) and nearest scoped instructions. Use the exact compiler in [rust-toolchain.toml](../rust-toolchain.toml), locked Cargo resolution and focused PRs.
 
 ```sh
@@ -31,4 +35,4 @@ Unit tests cover config, policy filters/projection, JWT verification and integra
 
 ## Documentation ownership
 
-Root README is quick start; [docs index](README.md) links authoritative references. Module READMEs explain responsibilities, AGENTS.md files prescribe invariants. Update affected references with behavior changes. The lightweight link check verifies local inline Markdown links/images outside fenced code and vendor; it does not validate anchors, external sites or semantic correctness.
+Root README is the overview and starting point; [docs index](README.md) links authoritative references. Module READMEs explain responsibilities, AGENTS.md files prescribe invariants. Update affected references with behavior changes. The lightweight link check verifies local inline Markdown links/images outside fenced code and vendor; it does not validate anchors, external sites or semantic correctness.

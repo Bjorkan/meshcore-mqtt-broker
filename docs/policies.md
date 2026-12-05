@@ -1,5 +1,9 @@
 # Subscriber policies
 
+[Home](../README.md) · [All documentation](README.md)
+
+Use this guide to decide what an MQTT account can see or publish. For a first connection, see [connecting clients](protocol.md#connect-a-client). To configure account passwords and connection limits, see [configuration](configuration.md#authentication-and-subscribers).
+
 Each subscriber uses exactly one policy, compiled at startup. No inheritance or per-account modification of policy contents. Observer JWT authorization is separate.
 
 | ID | Read | Publish | Redaction |
