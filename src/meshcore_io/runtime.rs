@@ -319,7 +319,6 @@ impl MeshcoreIoRuntime {
             return Err(IngressError::InvalidRadioParameters);
         }
         let job = UploadJob {
-            retries_allowed: self.inner.config.attempts,
             advert_timestamp: advert.timestamp,
             node_public_key: advert.public_key,
             raw_packet_hex: hex::encode(raw_packet),
@@ -429,10 +428,6 @@ impl MeshcoreIoRuntime {
     }
 
     async fn process_job(&self, row: JobRow) {
-        if row.attempt_count > row.job.retries_allowed.max(1) {
-            self.finish_dropped(&row.job.node_public_key, "attempt limit reached");
-            return;
-        }
         let result = self.inner.poster.post(&row.job).await;
         match result {
             result @ (PosterResult::Accepted
@@ -440,7 +435,7 @@ impl MeshcoreIoRuntime {
             | PosterResult::DryRun) => {
                 self.finish_completed(&row.job, result);
             }
-            PosterResult::Retry(_error) if row.attempt_count < row.job.retries_allowed.max(1) => {
+            PosterResult::Retry(_error) if row.attempt_count < self.inner.config.attempts.max(1) => {
                 self.schedule_retry(&row.job.node_public_key)
             }
             PosterResult::Retry(error) => self.finish_dropped(&row.job.node_public_key, &error),
@@ -479,7 +474,12 @@ impl MeshcoreIoRuntime {
             .retain(|row| row.job.node_public_key != job.node_public_key);
         match &result {
             PosterResult::Accepted => state.accepted_uploads += 1,
-            PosterResult::PermanentlyRejected(_) => state.rejected_uploads += 1,
+            PosterResult::PermanentlyRejected(reason) => {
+                state.rejected_uploads += 1;
+                if state.rejected_uploads.is_power_of_two() {
+                    tracing::warn!(rejections = state.rejected_uploads, reason = %format_error(reason), "MeshCore.io upload rejected");
+                }
+            }
             PosterResult::DryRun => state.dry_run_uploads += 1,
             PosterResult::Retry(_) => unreachable!("retry is not a completion"),
         }
@@ -558,7 +558,6 @@ mod tests {
     fn job(suffix: char) -> UploadJob {
         let node_public_key = format!("{}{}", "a".repeat(63), suffix);
         UploadJob {
-            retries_allowed: 2,
             advert_timestamp: 100,
             node_public_key,
             raw_packet_hex: "00".into(),
@@ -704,9 +703,7 @@ mod tests {
             dropping,
             false,
         );
-        let mut one_attempt = job('3');
-        one_attempt.retries_allowed = 1;
-        assert_eq!(runtime.admit_job(one_attempt), JobAdmission::Enqueued);
+        assert_eq!(runtime.admit_job(job('3')), JobAdmission::Enqueued);
         let row = runtime.claim_job().unwrap();
         runtime.process_job(row).await;
         assert_eq!(runtime.stats().dropped_uploads, 1);

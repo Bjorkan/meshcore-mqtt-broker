@@ -142,7 +142,6 @@ mod tests {
 
     fn job() -> UploadJob {
         UploadJob {
-            retries_allowed: 2,
             advert_timestamp: 100,
             node_public_key: "a".repeat(64),
             raw_packet_hex: "00".into(),
