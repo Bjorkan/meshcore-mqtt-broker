@@ -269,7 +269,18 @@ mod tests {
 
     #[test]
     fn forwarding_policy_allows_public_extensions_and_excludes_private_roots() {
-        for subtopic in ["status", "STATUS", "packets", "neighbors", "polling", "telemetry", "battery", "pollkey", "vendor/status", "status/extra"] {
+        for subtopic in [
+            "status",
+            "STATUS",
+            "packets",
+            "neighbors",
+            "polling",
+            "telemetry",
+            "battery",
+            "pollkey",
+            "vendor/status",
+            "status/extra",
+        ] {
             assert!(should_forward_to_target(
                 KEY,
                 &format!("meshcore/STO/{KEY}/{subtopic}")

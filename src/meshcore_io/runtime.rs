@@ -765,8 +765,7 @@ mod tests {
         }
         runtime.remember_status(&topic, b"", now_ms());
         assert_eq!(runtime.stats().observer_entries, 0);
-        let payload =
-            serde_json::json!({"origin_id":key,"radio":"869.525000,125.0,11,5"});
+        let payload = serde_json::json!({"origin_id":key,"radio":"869.525000,125.0,11,5"});
         runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
         assert_eq!(runtime.stats().observer_entries, 1);
         let packets = topic.replace("/status", "/packets");
@@ -803,8 +802,7 @@ mod tests {
         let runtime = MeshcoreIoRuntime::with_poster(config(), poster.clone(), false);
         let (packet, key) = signed_test_packet(100);
         let status_topic = format!("meshcore/STO/{key}/status");
-        let status =
-            format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
+        let status = format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
         runtime
             .process_ingress(&status_topic, status.as_bytes(), now_ms())
             .unwrap();
@@ -891,8 +889,7 @@ mod tests {
         runtime.offer_publish(&packets_topic, packet_payload.as_bytes());
         // The status (radio parameters) arrives right after the packet.
         let status_topic = format!("meshcore/STO/{key}/status");
-        let status_payload =
-            format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
+        let status_payload = format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
         runtime.offer_publish(&status_topic, status_payload.as_bytes());
 
         // Before the ~1 s backoff elapses the packet must not have been

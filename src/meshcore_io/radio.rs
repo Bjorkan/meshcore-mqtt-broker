@@ -7,10 +7,16 @@ pub(super) fn parse_radio_params(object: &Map<String, Value>) -> RadioParams {
     let Some(radio) = object.get("radio").and_then(Value::as_str) else {
         return RadioParams::default();
     };
-    let mut fields = radio.split(',').map(|value| value.trim().parse::<f64>().ok());
-    let (Some(Some(mut freq)), Some(Some(mut bw)), Some(Some(sf)), Some(Some(cr)), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-    else {
+    let mut fields = radio
+        .split(',')
+        .map(|value| value.trim().parse::<f64>().ok());
+    let (Some(Some(mut freq)), Some(Some(mut bw)), Some(Some(sf)), Some(Some(cr)), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
         return RadioParams::default();
     };
     if freq > 10_000_000.0 {
@@ -21,7 +27,12 @@ pub(super) fn parse_radio_params(object: &Map<String, Value>) -> RadioParams {
     if bw > 1_000.0 {
         bw /= 1_000.0;
     }
-    RadioParams { freq: Some(freq), bw: Some(bw), sf: Some(sf), cr: Some(cr) }
+    RadioParams {
+        freq: Some(freq),
+        bw: Some(bw),
+        sf: Some(sf),
+        cr: Some(cr),
+    }
 }
 
 #[cfg(test)]
@@ -40,10 +51,24 @@ mod tests {
         assert!(radio.valid());
         assert_eq!(params("869525000,62500,7,5"), radio);
         assert_eq!(params("869525,62.5,7,5"), radio);
-        for invalid in ["", "unknown", "0,0,0,0", "NaN,62.5,7,5", "869.525,62.5,7",
-                        "0,869.525,62.5,7,5", "869.525MHz BW62.5 SF7 CR5"] {
+        for invalid in [
+            "",
+            "unknown",
+            "0,0,0,0",
+            "NaN,62.5,7,5",
+            "869.525,62.5,7",
+            "0,869.525,62.5,7,5",
+            "869.525MHz BW62.5 SF7 CR5",
+        ] {
             assert!(!params(invalid).valid(), "{invalid}");
         }
-        assert!(!parse_radio_params(serde_json::json!({"freq":869.525,"bw":62.5,"sf":7,"cr":5}).as_object().unwrap()).valid());
+        assert!(
+            !parse_radio_params(
+                serde_json::json!({"freq":869.525,"bw":62.5,"sf":7,"cr":5})
+                    .as_object()
+                    .unwrap()
+            )
+            .valid()
+        );
     }
 }

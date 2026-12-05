@@ -72,7 +72,11 @@ pub(super) fn observer_identity(
         return None;
     }
     match object.get("origin_id") {
-        Some(origin) if !origin.as_str().is_some_and(|id| id.eq_ignore_ascii_case(topic_key)) => {
+        Some(origin)
+            if !origin
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(topic_key)) =>
+        {
             return None;
         }
         None if !topic.ends_with("/packets") => return None,
