@@ -1,0 +1,124 @@
+# Deploy the broker
+
+[Home](../README.md) · [All documentation](README.md)
+
+Use the local quick start to verify your installation. When you are ready to expose the broker publicly, follow the production section below.
+
+## Quick start with Docker Compose
+
+This is the easiest way to try the broker locally. You will need **Docker with Docker Compose** and a copy of this repository.
+
+### 1. Download the project
+
+Either download and extract the [repository ZIP](https://github.com/Bjorkan/meshcore-mqtt-broker/archive/refs/heads/main.zip), or use Git:
+
+```bash
+git clone https://github.com/Bjorkan/meshcore-mqtt-broker.git
+cd meshcore-mqtt-broker
+```
+
+If you downloaded the ZIP instead, open a terminal in the extracted project folder.
+
+### 2. Set up your configuration
+
+Open **`config.yaml`** in a text editor. The repository includes a starting configuration, including a list of allowed Swedish IATA area codes.
+
+For a first test on a fresh installation, replace the example `subscribers:` section with the following read-only account. If you already have accounts or custom policies, add this user to your existing configuration instead of replacing the section:
+
+```yaml
+subscribers:
+  default_max_connections: 2
+  users:
+    - username: viewer
+      password: "replace-this-with-a-long-unique-password"
+      policy: 3
+```
+
+Change the sample password before starting the broker. The built-in policies are explained in the [subscriber policy guide](policies.md).
+
+If you are connecting an actual MeshCore observer, also set `auth.expected_audience` to the audience expected by that observer's authentication token. The included `mqtt.yourdomain.com` value is only a placeholder. The `auth.expected_audience` setting must be present.
+
+### 3. Prepare Docker Compose
+
+Make a local copy of the supplied example:
+
+```bash
+cp compose.yaml.example compose.yaml
+```
+
+The example publishes the broker on **`127.0.0.1:443`**, but the broker itself does **not** provide HTTPS or TLS. For a clearer and safer local test, change the `ports:` section in `compose.yaml` to:
+
+```yaml
+ports:
+  - "127.0.0.1:8883:8883"
+```
+
+This makes the service accessible **from the Docker host only**, using plain HTTP/WebSocket. Do not expose this unencrypted endpoint directly to the internet.
+
+### 4. Start the broker
+
+```bash
+docker compose up -d
+```
+
+Docker Compose uses the published `bjorkan/meshcore-mqtt-broker:latest` image specified in the example file. If you prefer to build from the source you downloaded, change the service's `image:` line to a local image name and add `build: .`, then run `docker compose up -d --build`.
+
+The image runs as a nonroot user (`65532:65532`). If startup reports permission denied, check that this user can read the mounted configuration; do not make a secret-bearing file world-readable just to fix permissions.
+
+Check that the container is running:
+
+```bash
+docker compose ps
+docker compose logs --tail=50
+```
+
+Then open <http://127.0.0.1:8883/status> or run:
+
+```bash
+curl http://127.0.0.1:8883/status
+```
+
+You should receive JSON containing `"status": "ok"` and `"storage": "stateless"`.
+
+> [!NOTE]
+> A healthy broker means the service is running. It does **not** mean a MeshCore observer has connected or started sending data yet.
+
+**Next:** [Connect a client](protocol.md#connect-a-client) to receive a heartbeat. For other settings, see [configuration](configuration.md).
+
+## Production deployment
+
+Production uses one stateless broker behind a trusted TLS proxy; no database, clustering or durable broker volume. Do not expose its plaintext listener directly.
+
+### Docker and proxy
+
+A reverse proxy accepts encrypted traffic from clients and forwards it to the broker over a private connection. You can use Traefik or another proxy with WebSocket support. The following steps assume you manage your own proxy and domain; they are not a complete proxy configuration.
+
+1. Copy [compose.yaml.example](../compose.yaml.example) to compose.yaml. Pin a reviewed release tag or digest for controlled upgrades.
+2. Keep the listener bound to an appropriate container interface (template 0.0.0.0:8883) and published host port loopback-only for a host-local reverse proxy. The supplied 127.0.0.1:443:8883 mapping is plaintext, not TLS; change the host port if proxy uses 443.
+3. For a containerized proxy, attach proxy and broker to a private Docker network; route to container port 8883 and omit host port publication if unnecessary.
+4. Configure HTTPS/WSS termination, certificate renewal and WebSocket forwarding for /mqtt and / as needed. For Traefik use a TLS HTTP router and HTTP service pointing to plaintext port 8883, not a TCP MQTT router. Restrict /status to private clients if desired.
+5. Apply edge access/rate limits (Traefik/CrowdSec or equivalent). Set mqtt.trusted_proxies only to actual trusted proxy addresses or controlled CIDRs. X-Forwarded-For is walked right to left until an untrusted hop; untrusted headers are ignored.
+6. Mount `config.yaml` read-only and restrict host permissions. The image runs as UID/GID `65532:65532`; ensure that the container can read the mounted file (accounting for user-namespace mapping, if used), without making it broadly readable. Use strong unique passwords, an exact observer audience and least privilege. Keep secrets out of git, logs and support tickets.
+
+Internet WSS:443 → TLS proxy → private HTTP/WS:8883 → broker.
+
+### Preflight
+
+```sh
+docker compose config --quiet
+docker compose pull
+docker compose up -d
+docker compose ps
+docker compose logs --tail=100
+docker compose exec meshcore-mqtt-broker meshcore-mqtt-broker healthcheck
+```
+
+Verify real WSS CONNECT/SUBSCRIBE with read-only subscriber, heartbeat, permitted observer publication and an unauthorized-topic negative control. If enabled, test Target TLS/forwarding and MeshCore.io dry-run before public uploads. Healthy process does not guarantee data flow. The runtime image is nonroot scratch; do not assume shell or curl inside. For private outbound CA trust mount an appropriate bundle and set SSL_CERT_FILE; never disable certificate/hostname checks.
+
+## Upgrades and rollback
+
+Save previous private config and exact image reference. Review release security reports, [configuration requirements](configuration.md), [policy compatibility](policies.md) and [protocol behavior](protocol.md). Change image to desired verified tag/digest, pull and recreate, then repeat preflight. If verification fails restore previous compatible configuration and pinned image and recreate.
+
+Every restart clears local sessions, retained messages, ownership, status history and integration queues/counters. Clients reconnect/resubscribe and observers republish state. Remote target retention is independent; rollback does not clear remote retained data. Avoid retained commands unless replay is intended.
+
+Monitor memory, CPU, proxy connections, restarts and integration drops. Retained topics have no fixed cap or implicit TTL. Do not advertise HA or durable delivery as supported. Example uses 30-second stop grace period and bounded JSON-file logs. See [operations](operations.md) and [security](../SECURITY.md).

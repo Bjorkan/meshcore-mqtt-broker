@@ -26,7 +26,7 @@ these concrete failure modes:
    suppressions added to bypass checks, crate APIs invented without checking
    the locked dependency version.
 5. **Behavior:** observer JWT/ACL/takeover, error-topic JSON, subscriber
-   role redaction, MQTT QoS 0/1 and RAM-only RETAIN semantics, Target MQTT
+   policy redaction and final delivery authorization, MQTT QoS 0/1 and RAM-only RETAIN semantics, Target MQTT
    forwarding, MeshCore.io retries, and failures on edge inputs.
 6. **Tests:** missing negative/boundary/cancellation/concurrency coverage,
    deleted or weakened tests, and claims that skipped CI ran successfully.

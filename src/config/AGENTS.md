@@ -6,10 +6,9 @@ overrides and builds the validated runtime configuration. Follow
 
 - `document.rs` owns Serde shapes, defaults and deployed legacy aliases.
   Preserve `allowed_regions`, `IATA_whitelist`, `secondary_region`,
-  `maxConnections` and numeric-string compatibility unless migration is
-  explicitly approved.
-- Compile every subscriber policy before accepting connections. Reject normalized
-  ID collisions, unknown keys, null settings and mutations of numeric built-ins.
+  `maxConnections`, numeric-string compatibility and the `role` alias unless an incompatible change is explicitly approved. `policy` is canonical, both keys together fail, neither selects policy 3.
+- `builtin-policies.yaml` defines immutable IDs 1/2/3. `policies.rs` compiles each policy once into shared `Arc<AccessPolicy>`; all three fields (`subscribe`, `publish`, `redact`) are required. Reject normalized ID collisions, unknown subscriber/policy fields, nulls, unknown references and altered built-ins. Preserve case-sensitive policy IDs and exact username lookup with case-insensitive duplicate detection.
+- Preserve ordinary MQTT wildcard matching, protected-root literal checks and bounds: 128 combined filters, 256 selectors, 16 selector segments, 256 selector bytes, 65536 traversal units, 32 topic levels. Shared filters are forbidden. Keep `redaction.rs` duplicate-key rejection and two-pass shape validation in `policies.rs`. Matched malformed/incompatible JSON must fail closed; an authorized empty retained clear remains valid. Never project storage or integration input.
 - Environment values override YAML. Missing or whitespace-only variables do
   not override file values; malformed booleans and numbers must be explicit
   configuration errors.
@@ -17,10 +16,10 @@ overrides and builds the validated runtime configuration. Follow
   verification. Raw legacy options that are always denied belong in
   `document.rs`, not in validated runtime types.
 - `iata.rs` owns primary/secondary IATA normalization and friendly-name
-  validation. Do not reinterpret geographic IATA codes as MeshCore scopes.
+  validation. Do not reinterpret geographic IATA codes as MeshCore scopes. A nonempty enabled allowlist is mandatory; secondary codes are not primary ingress. Preserve explicit `test` opt-in.
 - `types.rs` owns runtime settings and redacted `Debug`. Never expose target
   credentials, subscriber passwords or MeshCore.io private keys in errors or
   logs.
 - Update config unit tests and `tests/fixtures/` together for schema changes.
-  Test YAML, environment precedence, invalid input and secret redaction. Do
+  Test YAML, environment precedence, invalid input, policy compile/projection bounds, built-in equivalence, legacy alias conflicts and secret redaction. Do
   not write back to the mounted configuration or add dynamic reload state.

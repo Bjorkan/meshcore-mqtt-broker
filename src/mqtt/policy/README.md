@@ -1,33 +1,31 @@
-# MQTT policy
+# Authorization policy internals
 
-This module contains pure authorization and delivery decisions. It parses
-MeshCore topics, validates publisher ownership and payload constraints, and
-decides what each principal may publish, subscribe to, route, or receive.
+[MQTT implementation](../README.md) · [Subscriber policies](../../../docs/policies.md) · [Wire contract](../../../docs/protocol.md)
 
-It does **not** own RMQTT sessions, network I/O, or background tasks.
-
-## Decision stages
-
-```text
-topic parsing
-  ├─ publish authorization → canonical topic + original RETAIN flag
-  ├─ subscribe authorization
-  └─ route/delivery filtering → recipient-specific payload view
-```
-
-## Files
+This module contains synchronous decisions. It receives `Config`, `Principal`, an ownership boolean and message data; it does not own RMQTT sessions, queues, network I/O or background tasks.
 
 | File | Responsibility |
 | --- | --- |
-| [`topics.rs`](topics.rs) | Parses and canonicalizes `meshcore/<IATA>/<KEY>/<subtopic>`. |
-| [`publish.rs`](publish.rs) | Enforces topic ownership, IATA, `origin_id`, payload, and reserved-route rules. |
-| [`subscribe.rs`](subscribe.rs) | Authorizes observer and subscriber topic filters. |
-| [`delivery.rs`](delivery.rs) | Checks concrete topics, protected roots, observer ownership and recipient policy. |
-| [`mod.rs`](mod.rs) | Public policy API and denial-context helpers. |
+| [topics.rs](topics.rs) | `MeshcoreTopic`, `parse_meshcore_topic`, `normalized_topic`, protected root classification |
+| [publish.rs](publish.rs) | `AllowedPublish`, `authorize_publish_with_retain`, observer and command checks |
+| [subscribe.rs](subscribe.rs) | `authorize_subscribe` |
+| [delivery.rs](delivery.rs) | `route_allows`, `delivery_allows` and `recipient_allows` |
+| [mod.rs](mod.rs) | Public API, denial helpers and policy tests |
 
-Subscribe permission and final delivery visibility are separate decisions.
-This distinction protects private routes and ensures LIMITED projection is
-identical for live traffic and retained replay.
+## Ingress
 
-See the parent [MQTT overview](../README.md) and
-[`AGENTS.md`](AGENTS.md) for policy invariants.
+`parse_meshcore_topic` accepts the lowercase meshcore namespace, nonempty levels and a 64-hex key. It normalizes IATA and key while preserving subtopic spelling. The caller must enforce additional protocol/resource limits.
+
+`authorize_publish_with_retain` first enforces topic depth, then dispatches by Principal. `Subscriber` commands require an allowed primary IATA, serial/commands shape, 4096-byte limit and matching policy grant against the canonical topic. Observer traffic checks IATA, key binding, current ownership, reserved roots, serial response shape or JSON origin_id. An authorized empty retained clear bypasses JSON/response-body validation, not authorization.
+
+`AllowedPublish` returns a normalized topic and the original `RETAIN` bit; denial returns `ObserverError` with stable code, optional context and close flag. Status freshness and integrations are adapter concerns, not part of this pure result.
+
+## Subscription versus concrete delivery
+
+`authorize_subscribe` permits ordinary valid filters for subscribers with a read grant. It restricts observers to own error/command filters and checks ownership. Successful SUBACK does not establish a data entitlement.
+
+`recipient_allows` applies full concrete-topic checks (canonical shape, configured IATA, broker source for errors, protected roots, actual principal and current observer ownership). Earlier route_allows/delivery_allows omit source/config information unavailable at that stage. Never use early routing as the final gate.
+
+Compiled `AccessPolicy` and `Projection` are owned by [config](../../config/README.md). Payload redaction is applied by the broker adapter only after recipient authorization. Errors drop the recipient copy rather than falling back to original bytes.
+
+See [policy invariants](AGENTS.md) and [broker tests](../../../tests/broker_core.rs) for malformed input, canonicalization, reserved topics, wildcards, retained delivery and isolation.

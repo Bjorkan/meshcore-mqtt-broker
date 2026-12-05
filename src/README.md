@@ -1,34 +1,33 @@
-# Broker source
+# Rust implementation
 
-The crate runs one stateless process that embeds RMQTT and composes five
-responsibility-focused modules. Runtime state—including sessions, retained
-messages, observer ownership, queues, and counters—exists only in memory.
+[Project home](../README.md) · [Architecture](../docs/architecture.md) · [Development](../docs/development.md)
+
+This directory implements one stateless broker process. The application owns the MeshCore-specific rules, integrations and external HTTP/WebSocket frontend; vendored RMQTT owns the MQTT protocol machinery. Read the module guide matching the behavior you want to understand.
 
 ## Module map
 
 | Module | Responsibility |
 | --- | --- |
-| [`config/`](config/) | Discovers, parses, overrides, and validates deployment configuration. |
-| [`mqtt/`](mqtt/) | Authenticates clients, enforces MQTT policy, and adapts those decisions to RMQTT. |
-| [`meshcore_io/`](meshcore_io/) | Verifies MeshCore ADVERT ingress and performs signed, retry-aware HTTP uploads. |
-| [`target_mqtt/`](target_mqtt/) | Forwards selected telemetry to the optional external MQTT broker. |
-| [`frontend/`](frontend/) | Serves `/status` and proxies MQTT-over-WebSocket to the embedded broker. |
+| [config](config/README.md) | YAML input, environment overrides, validation and compiled access policies |
+| [mqtt](mqtt/README.md) | Credentials, authorization, RMQTT adapter and observer ownership |
+| [frontend](frontend/README.md) | HTTP status, trusted proxy handling and WebSocket transport |
+| [target_mqtt](target_mqtt/README.md) | Optional ordered outbound MQTT forwarding |
+| [meshcore_io](meshcore_io/README.md) | Optional verified ADVERT processing and signed HTTP uploads |
 
-## Crate entry points
+## Entry points and startup
 
-- [`lib.rs`](lib.rs) exposes the modules used by the binary and integration
-  tests.
-- [`main.rs`](main.rs) composes configuration, RMQTT, integrations, the shared
-  listener, healthcheck mode, and bounded shutdown.
+[`lib.rs`](lib.rs) exports the modules for the binary and integration tests. [`main.rs`](main.rs) is the composition root: it constructs and connects those modules.
 
-```mermaid
-flowchart TD
-    Frontend[HTTP / WebSocket frontend] --> RMQTT[Embedded RMQTT]
-    Config[Validated configuration] --> Frontend
-    Config --> RMQTT
-    RMQTT --> MeshCore[MeshCore.io workers]
-    RMQTT --> Target[Target MQTT FIFO]
-```
+1. Tokio starts the async runtime; tracing reads `RUST_LOG` (default info). `Config::discover` validates all configuration and the result is shared as `Arc<Config>`. The healthcheck CLI path probes HTTP and exits without starting a broker.
+2. `run_broker` binds the external listener and reserves a loopback address for RMQTT. `SO_REUSEPORT` allows RMQTT to bind before the reservation is dropped, avoiding an ephemeral-port close/rebind race.
+3. One `ServerContext`, `ObserverRegistry`, `RoleRouter` and `MemoryRetainStorage` are created. Optional integrations start. `MeshcoreHandler` registers security hooks before the MQTT server runs.
+4. The RMQTT listener disables anonymous access, enables PROXY protocol, and applies packet, topic-level and subscription-count limits. A `JoinSet` owns external connection tasks; a `Semaphore` limits them to 4096.
+5. The main `tokio::select!` loop handles accepts, completed tasks, shutdown signals and unexpected MQTT server termination.
 
-See the [project README](../README.md) for deployment and operation, and
-[`AGENTS.md`](AGENTS.md) for source-wide maintenance rules.
+## Ownership and shutdown
+
+Arc clones share immutable configuration or shared runtime handles, not copies of broker state. Synchronous mutexes protect short registry operations; asynchronous I/O runs after releasing those locks. Integration workers own their task handles and queues.
+
+Shutdown stops admission, aborts/joins heartbeat and listener tasks, disconnects sessions, shuts down frontend tasks, stops delayed-close tasks, then stops integrations. Individual session/integration shutdown steps have five-second deadlines. No database or durable recovery exists.
+
+For exact wire behavior, see [protocol](../docs/protocol.md). Follow [source maintenance rules](AGENTS.md) when modifying the implementation.

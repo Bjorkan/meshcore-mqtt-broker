@@ -1,37 +1,22 @@
-# MQTT
+# MQTT implementation
 
-This directory contains the broker's MQTT security and runtime layers. The
-layers are intentionally separated so pure authentication and authorization
-rules can be tested without RMQTT session internals.
+[Source map](../README.md) · [MQTT protocol](../../docs/protocol.md) · [Subscriber policies](../../docs/policies.md)
 
-```mermaid
-flowchart LR
-    Client[MQTT client] --> Broker[broker adapter]
-    Broker --> Auth[authentication]
-    Broker --> Policy[topic and payload policy]
-    Broker --> RMQTT[RMQTT routing and retention]
-    Broker --> Target[Target MQTT]
-    Broker --> MeshCore[MeshCore.io]
-```
-
-## Submodules
+The MQTT code separates credential verification, pure policy decisions and the adapter that applies those decisions to RMQTT's asynchronous session lifecycle.
 
 | Module | Responsibility |
 | --- | --- |
-| [`auth/`](auth/) | Observer JWTs, subscriber credentials and limits, and observer takeover ownership. |
-| [`policy/`](policy/) | Pure topic parsing plus publish, subscribe, routing, and delivery decisions. |
-| [`broker/`](broker/) | RMQTT hooks, routing adapter, retained storage, heartbeat, and status freshness. |
-| [`errors.rs`](errors.rs) | Stable `AUTH_*` and `PUBLISH_*` errors and bounded observer notification JSON. |
+| [auth](auth/README.md) | `AuthService`, `Principal`, JWT verification and subscriber connection reservations |
+| [policy](policy/README.md) | Topic parsing, publish/subscribe authorization, concrete delivery checks |
+| [broker](broker/README.md) | `MeshcoreHandler` hooks, routing, established observer registry, retention, heartbeat and notifications |
+| [errors.rs](errors.rs) | `ObserverErrorCode`, `ObserverError` and bounded JSON notification |
 
-## External contract
+## How to trace a message
 
-- Observers authenticate as `v1_<64-hex-public-key>`.
-- Owned publishes use `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`.
-- MQTT `RETAIN` controls in-memory retained storage exactly as received.
-- ADMIN, FULL_ACCESS, and LIMITED subscribers receive different topic and
-  payload views.
-- Broker-owned `/error`, private serial/internal routes, and `$SYS` remain
-  protected.
+CONNECT reaches `AuthService`; it returns a `Principal` or ObserverError. A subscriber principal carries `Arc<AccessPolicy>`; a publisher principal carries the normalized observer key. Observer ownership is activated separately by the broker adapter after CONNACK.
 
-See the [project README](../../README.md) for the complete wire behavior and
-[`AGENTS.md`](AGENTS.md) for cross-layer maintenance rules.
+SUBSCRIBE is checked for admission, not treated as a grant for every matching topic. PUBLISH passes pure authorization, canonicalization and status checks before normal routing/retention and independent integration offers. The adapter uses the registry to resolve the current owner rather than treating a verified key as permanent ownership.
+
+Routing filters candidate destinations; retained replay has its own early check. The vendored RMQTT `BeforeDelivery` hook is the mandatory last decision before writing each actual recipient PUBLISH. It can drop, keep or replace the recipient copy. This separation is necessary for queued messages, QoS retransmissions and session reuse.
+
+When changing a contract, update the relevant [protocol guide](../../docs/protocol.md), [policy guide](../../docs/policies.md) and real [broker wire tests](../../tests/broker_core.rs). Follow [MQTT invariants](AGENTS.md).
