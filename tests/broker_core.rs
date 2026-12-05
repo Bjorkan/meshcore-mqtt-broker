@@ -785,7 +785,7 @@ async fn registered_offline_will_reaches_subscribers_and_integrations_after_onli
         .await;
     assert!(matches!(
         transformed,
-        Some(rmqtt::hook::HookResult::Publish(value)) if value.topic.as_ref() == topic.as_str()
+        Some(rmqtt::hook::HookResult::Publish(value)) if value.topic.as_bytes() == topic.as_bytes()
     ));
     assert_eq!(meshcore.stats().ingress_pending, 0);
     assert_eq!(target.status().successful_messages, 0);
@@ -1272,6 +1272,43 @@ async fn observer_status_is_forwarded_without_interpreting_device_timestamps() {
             (topic.clone(), payload.into_bytes())
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchanged() {
+    let sink = Arc::new(RecordingTarget::default());
+    sink.connected.store(true, Ordering::Release);
+    let target = TargetBridge::with_sink(sink.clone());
+    let broker = start_broker_with_integrations(None, Some(target.clone()), None).await;
+    let (key, token) = observer_identity();
+    let mut observer = connect(broker.port, "payload-observer", &format!("v1_{key}"), &token).await;
+    let mut full = connect(broker.port, "payload-beacon", "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
+    let base = format!("meshcore/STO/{key}");
+    // OffbandMesh uses topic identity, Agessaman's polling protocol embeds
+    // identity and application signatures. The broker leaves both intact.
+    let packet = br#"{"origin":"observer","timestamp":"2026-01-02T03:04:05Z","type":"PACKET","direction":"rx","raw":"0200","SNR":"9.0","RSSI":"-90"}"#.to_vec();
+    let mut expected = Vec::new();
+    for (leaf, payload) in [
+        ("packets", packet),
+        ("polling", serde_json::json!({"origin_id":key,"v":2,"nodes":[],"sig":"application-owned"}).to_string().into_bytes()),
+        ("telemetry", serde_json::json!({"origin_id":key,"v":2,"readings":[],"sig":"application-owned"}).to_string().into_bytes()),
+        ("battery", serde_json::json!({"origin_id":key,"v":1,"readings":[]}).to_string().into_bytes()),
+        ("pollkey", serde_json::json!({"origin_id":key,"v":1,"poll_key":"application-owned","sig":"application-owned"}).to_string().into_bytes()),
+    ] {
+        let topic = format!("{base}/{leaf}");
+        publish(&mut observer, &topic, &payload).await;
+        assert_eq!(decode_publish(&read_packet(&mut full).await), (topic.clone(), payload.clone()));
+        expected.push((topic, payload, false));
+    }
+    for _ in 0..100 {
+        if sink.writes.lock().unwrap().len() == expected.len() {
+            break;
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(*sink.writes.lock().unwrap(), expected);
+    target.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
