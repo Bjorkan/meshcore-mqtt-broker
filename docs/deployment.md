@@ -121,4 +121,4 @@ Save previous private config and exact image reference. Review release security 
 
 Every restart clears local sessions, retained messages, ownership, status history and integration queues/counters. Clients reconnect/resubscribe and observers republish state. Remote target retention is independent; rollback does not clear remote retained data. Avoid retained commands unless replay is intended.
 
-Monitor memory, CPU, proxy connections, restarts and integration drops. Retained topics have no fixed cap or implicit TTL. Do not advertise HA or durable delivery as supported. Example uses 30-second stop grace period and bounded JSON-file logs. See [operations](operations.md) and [security](../SECURITY.md).
+Monitor memory, CPU, proxy connections, restarts and integration drops. Retained storage rejects over-quota writes without eviction and has no implicit TTL; monitor quota rejection warnings and process RSS. Do not advertise HA or durable delivery as supported. Example uses 30-second stop grace period and bounded JSON-file logs. See [operations](operations.md) and [security](../SECURITY.md).
