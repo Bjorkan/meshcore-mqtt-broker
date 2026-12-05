@@ -213,7 +213,9 @@ impl TargetBridge {
             let _ = task.await;
         }
         let abandoned = self.inner.pending.swap(0, Ordering::AcqRel);
-        self.inner.dropped.fetch_add(abandoned as u64, Ordering::Relaxed);
+        self.inner
+            .dropped
+            .fetch_add(abandoned as u64, Ordering::Relaxed);
         self.inner.sink.stop().await;
     }
 }
@@ -346,10 +348,18 @@ mod tests {
     #[test]
     fn default_export_excludes_extensions() {
         for leaf in ["status", "packets", "neighbors"] {
-            assert!(should_forward_to_target(KEY, &format!("meshcore/STO/{KEY}/{leaf}"), false));
+            assert!(should_forward_to_target(
+                KEY,
+                &format!("meshcore/STO/{KEY}/{leaf}"),
+                false
+            ));
         }
         for leaf in ["polling", "pollkey", "status/extra", "vendor/private"] {
-            assert!(!should_forward_to_target(KEY, &format!("meshcore/STO/{KEY}/{leaf}"), false));
+            assert!(!should_forward_to_target(
+                KEY,
+                &format!("meshcore/STO/{KEY}/{leaf}"),
+                false
+            ));
         }
     }
 

@@ -156,7 +156,11 @@ impl TargetSink for RumqttTarget {
 
     fn on_publish_timeout(&self) {
         let mut state = self.state.lock().unwrap();
-        if state.pending.as_ref().is_some_and(oneshot::Sender::is_closed) {
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(oneshot::Sender::is_closed)
+        {
             // Never reuse a slot while its old event loop can emit callbacks.
             state.disconnect(TargetError::Timeout);
             self.reconnect_requested.notify_one();

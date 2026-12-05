@@ -585,7 +585,9 @@ mod tests {
             let dir = write_config(&format!("{document}  allow_insecure_transport: true\n"));
             assert!(Config::load(dir.path().join("config.yaml")).is_ok());
         }
-        let dir = write_config(&format!("{base}target_mqtt:\n  url: mqtt://127.0.0.1:1883\n"));
+        let dir = write_config(&format!(
+            "{base}target_mqtt:\n  url: mqtt://127.0.0.1:1883\n"
+        ));
         assert!(Config::load(dir.path().join("config.yaml")).is_ok());
     }
 
