@@ -96,7 +96,10 @@ impl Write for SizeWriter {
 fn charge(topic: &str, retain: &Retain) -> rmqtt::Result<usize> {
     let mut size = SizeWriter::default();
     serde_json::to_writer(&mut size, retain)?;
-    Ok(size.0.saturating_add(512).saturating_add(topic.len().saturating_mul(2)))
+    Ok(size
+        .0
+        .saturating_add(512)
+        .saturating_add(topic.len().saturating_mul(2)))
 }
 
 impl State {
@@ -192,7 +195,11 @@ impl RetainStorage for MemoryRetainStorage {
         }
         let topic_str = <TopicName as AsRef<str>>::as_ref(topic);
         let clear = retain.publish.payload.is_empty();
-        let size = if clear { 0 } else { charge(topic_str, &retain)? };
+        let size = if clear {
+            0
+        } else {
+            charge(topic_str, &retain)?
+        };
         let mut state = self.inner.state.lock().await;
         state.purge_expired(Instant::now());
         if clear {
@@ -342,21 +349,68 @@ mod tests {
         let same_owner = TopicName::from("meshcore/GOT/A/packets");
         let b = TopicName::from("meshcore/STO/B/status");
         let c = TopicName::from("meshcore/STO/C/status");
-        store.set(&a, client_retain(a.as_ref(), b"old"), None).await.unwrap();
-        assert!(store.set(&same_owner, client_retain(same_owner.as_ref(), b"other"), None).await.is_err());
-        store.set(&a, client_retain(a.as_ref(), b"new"), None).await.unwrap();
-        store.set(&b, client_retain(b.as_ref(), b"value"), Some(Duration::from_secs(2))).await.unwrap();
-        assert!(store.set(&c, client_retain(c.as_ref(), b"value"), None).await.is_err());
+        store
+            .set(&a, client_retain(a.as_ref(), b"old"), None)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set(
+                    &same_owner,
+                    client_retain(same_owner.as_ref(), b"other"),
+                    None
+                )
+                .await
+                .is_err()
+        );
+        store
+            .set(&a, client_retain(a.as_ref(), b"new"), None)
+            .await
+            .unwrap();
+        store
+            .set(
+                &b,
+                client_retain(b.as_ref(), b"value"),
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set(&c, client_retain(c.as_ref(), b"value"), None)
+                .await
+                .is_err()
+        );
         assert_eq!(store.count().await, 2);
         tokio::time::advance(Duration::from_secs(3)).await;
-        store.set(&c, client_retain(c.as_ref(), b"value"), None).await.unwrap();
-        store.set(&a, client_retain(a.as_ref(), b""), None).await.unwrap();
-        store.set(&same_owner, client_retain(same_owner.as_ref(), b"value"), None).await.unwrap();
+        store
+            .set(&c, client_retain(c.as_ref(), b"value"), None)
+            .await
+            .unwrap();
+        store
+            .set(&a, client_retain(a.as_ref(), b""), None)
+            .await
+            .unwrap();
+        store
+            .set(
+                &same_owner,
+                client_retain(same_owner.as_ref(), b"value"),
+                None,
+            )
+            .await
+            .unwrap();
         assert_eq!(store.count().await, 2);
         let state = store.inner.state.lock().await;
         assert_eq!(state.owners.len(), 2);
         assert_eq!(state.capacity_rejections, 2);
-        assert_eq!(state.used_bytes, state.entries.values().map(|entry| entry.charge).sum::<usize>());
+        assert_eq!(
+            state.used_bytes,
+            state
+                .entries
+                .values()
+                .map(|entry| entry.charge)
+                .sum::<usize>()
+        );
     }
 
     #[tokio::test]
@@ -367,11 +421,27 @@ mod tests {
         let size = charge(topic.as_ref(), &old).unwrap();
         let store = MemoryRetainStorage::with_limits(
             scx,
-            Limits { entries: 10, bytes: size, owner_entries: 10, owner_bytes: size },
+            Limits {
+                entries: 10,
+                bytes: size,
+                owner_entries: 10,
+                owner_bytes: size,
+            },
         );
-        store.set(&topic, old, Some(Duration::from_secs(60))).await.unwrap();
-        assert!(store.set(&topic, client_retain(topic.as_ref(), b"much larger"), None).await.is_err());
-        let values = store.get(&TopicFilter::from("meshcore/STO/A/status")).await.unwrap();
+        store
+            .set(&topic, old, Some(Duration::from_secs(60)))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .set(&topic, client_retain(topic.as_ref(), b"much larger"), None)
+                .await
+                .is_err()
+        );
+        let values = store
+            .get(&TopicFilter::from("meshcore/STO/A/status"))
+            .await
+            .unwrap();
         assert_eq!(values[0].1.publish.payload, Bytes::from_static(b"old"));
         let state = store.inner.state.lock().await;
         assert_eq!(state.expirations.len(), 1);
