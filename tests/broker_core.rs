@@ -3,7 +3,9 @@ use base64::Engine;
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use meshcore_mqtt_broker::config::{Config, MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS, MeshcoreIoConfig};
+use meshcore_mqtt_broker::config::{
+    Config, MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS, MeshcoreIoConfig,
+};
 use meshcore_mqtt_broker::meshcore_io::{
     MeshcoreIoRuntime, MeshcorePoster, PosterResult, UploadJob,
 };

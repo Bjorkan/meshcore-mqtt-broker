@@ -3,8 +3,8 @@ mod publish;
 mod subscribe;
 mod topics;
 
-pub(crate) use delivery::recipient_allows;
 pub use delivery::delivery_allows;
+pub(crate) use delivery::recipient_allows;
 pub use publish::{AllowedPublish, authorize_publish_with_retain};
 pub use subscribe::authorize_subscribe;
 pub use topics::{MeshcoreTopic, parse_meshcore_topic};
@@ -283,9 +283,15 @@ mod tests {
             ),
         ];
         for (topic, code) in cases {
-            let error =
-                authorize_publish_with_retain(&config(), &publisher(), true, &topic, &body(), false)
-                    .unwrap_err();
+            let error = authorize_publish_with_retain(
+                &config(),
+                &publisher(),
+                true,
+                &topic,
+                &body(),
+                false,
+            )
+            .unwrap_err();
             assert_eq!(error.code, code, "{topic}");
         }
         let stale = authorize_publish_with_retain(

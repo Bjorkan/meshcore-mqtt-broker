@@ -873,7 +873,8 @@ mod tests {
         }
         runtime.remember_status(&topic, b"", now_ms());
         assert_eq!(runtime.stats().observer_entries, 0);
-        let payload = serde_json::json!({"origin_id":key,"freq":869525000,"bw":125000,"sf":11,"cr":5});
+        let payload =
+            serde_json::json!({"origin_id":key,"freq":869525000,"bw":125000,"sf":11,"cr":5});
         runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
         assert_eq!(runtime.stats().observer_entries, 1);
         let packets = topic.replace("/status", "/packets");
