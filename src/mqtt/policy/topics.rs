@@ -37,7 +37,7 @@ pub(super) fn is_protected_root(root: &str) -> bool {
         .any(|name| root.eq_ignore_ascii_case(name))
 }
 
-pub(super) fn normalized_topic(parsed: &MeshcoreTopic) -> String {
+pub(crate) fn normalized_topic(parsed: &MeshcoreTopic) -> String {
     format!(
         "meshcore/{}/{}/{}",
         parsed.iata, parsed.public_key, parsed.subtopic

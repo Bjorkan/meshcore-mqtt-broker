@@ -41,7 +41,6 @@ struct RuntimeInner {
     poster: Arc<dyn MeshcorePoster>,
     state: Mutex<RuntimeState>,
     notify: Notify,
-    shutdown: Notify,
     stopped: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -78,7 +77,6 @@ impl MeshcoreIoRuntime {
                 poster,
                 state: Mutex::new(RuntimeState::default()),
                 notify: Notify::new(),
-                shutdown: Notify::new(),
                 stopped: AtomicBool::new(false),
                 tasks: Mutex::new(Vec::new()),
             }),
@@ -200,9 +198,10 @@ impl MeshcoreIoRuntime {
         if self.inner.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.inner.notify.notify_waiters();
-        self.inner.shutdown.notify_waiters();
         let tasks = std::mem::take(&mut *self.inner.tasks.lock().unwrap());
+        for task in &tasks {
+            task.abort();
+        }
         for task in tasks {
             let _ = task.await;
         }
@@ -229,7 +228,6 @@ impl MeshcoreIoRuntime {
             let Some(mut entry) = entry else {
                 tokio::select! {
                     _ = self.inner.notify.notified() => {}
-                    _ = self.inner.shutdown.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
                 continue;
@@ -385,7 +383,6 @@ impl MeshcoreIoRuntime {
             let Some(row) = row else {
                 tokio::select! {
                     _ = self.inner.notify.notified() => {}
-                    _ = self.inner.shutdown.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
                 continue;
@@ -417,10 +414,7 @@ impl MeshcoreIoRuntime {
             self.finish_dropped(&row.job.node_public_key, "attempt limit reached");
             return;
         }
-        let result = tokio::select! {
-            result = self.inner.poster.post(&row.job) => result,
-            _ = self.inner.shutdown.notified() => return,
-        };
+        let result = self.inner.poster.post(&row.job).await;
         match result {
             PosterResult::Accepted => self.finish_completed(&row.job, true),
             PosterResult::PermanentlyRejected(_reason) => {

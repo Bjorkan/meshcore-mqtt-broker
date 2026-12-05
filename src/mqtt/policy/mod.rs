@@ -10,7 +10,7 @@ pub use subscribe::authorize_subscribe;
 pub use topics::{MeshcoreTopic, parse_meshcore_topic};
 
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
-use topics::normalized_topic;
+pub(crate) use topics::normalized_topic;
 
 fn denied(code: Code, message: impl Into<String>, topic: &str) -> ObserverError {
     ObserverError::new(code, message).topic(topic)
