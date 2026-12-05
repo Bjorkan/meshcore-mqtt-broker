@@ -31,21 +31,13 @@ Example response (illustrative, integrations disabled):
     "jobsPending": 0,
     "jobsProcessing": 0,
     "jobsRetrying": 0,
-    "dedupEntries": 0,
     "observerEntries": 0,
     "nodeEntries": 0,
     "completedUploads": 0,
     "acceptedUploads": 0,
     "rejectedUploads": 0,
     "dryRunUploads": 0,
-    "httpRetries": 0,
-    "ingressOversized": 0,
-    "ingressFull": 0,
-    "ingressFailed": 0,
-    "ingressRetryExhausted": 0,
-    "ingressExpired": 0,
-    "ingressInvalidRadio": 0,
-    "ingressUnusableRaw": 0,
+    "ingressDropped": 0,
     "droppedUploads": 0,
     "capacityRejectedUploads": 0
   }
@@ -69,13 +61,10 @@ Example response (illustrative, integrations disabled):
 | meshcoreIo.enabled | upload integration enabled |
 | ingressPending | queued and active ingress work (maximum 1024) |
 | jobsPending, jobsProcessing, jobsRetrying | upload job states |
-| dedupEntries, observerEntries, nodeEntries | transient cache sizes, not global mesh totals |
+| observerEntries, nodeEntries | radio and accepted-advert cache sizes, not global mesh totals |
 | completedUploads | finished jobs, including terminal HTTP rejections and dry-run |
 | acceptedUploads, rejectedUploads, dryRunUploads | separate completion outcomes |
-| httpRetries | scheduled HTTP retries |
-| ingressOversized, ingressFull, ingressExpired | ingress capacity/expiry losses |
-| ingressFailed, ingressRetryExhausted | terminal ingress failures and exhausted retries |
-| ingressInvalidRadio, ingressUnusableRaw | unusable status radio samples and explicitly supplied unusable packet fields |
+| ingressDropped | aggregate ingress losses: oversize, full queue, invalid advert or exhausted missing-radio retry; bounded logs include the reason |
 | droppedUploads | dropped upload work |
 | capacityRejectedUploads | work rejected at capacity |
 

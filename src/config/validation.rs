@@ -239,8 +239,6 @@ pub(super) fn validate_meshcore_io(
             as usize,
         attempts: env_bounded("attempts", raw.attempts, 1, 100)? as u32,
         retry_delay_ms: env_bounded("retry_delay_ms", raw.retry_delay_ms, 0, 300_000)? as u64,
-        ingress_dedup_ms: env_bounded("ingress_dedup_ms", raw.ingress_dedup_ms, 1_000, 300_000)?
-            as u64,
     })
 }
 

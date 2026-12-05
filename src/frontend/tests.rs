@@ -121,7 +121,7 @@ async fn status_endpoint_uses_the_documented_stateless_contract() {
     assert_eq!(body["meshcoreIo"]["acceptedUploads"], 0);
     assert_eq!(body["meshcoreIo"]["rejectedUploads"], 0);
     assert_eq!(body["meshcoreIo"]["dryRunUploads"], 0);
-    assert_eq!(body["meshcoreIo"]["ingressFull"], 0);
+    assert_eq!(body["meshcoreIo"]["ingressDropped"], 0);
     assert_eq!(body["meshcoreIo"]["capacityRejectedUploads"], 0);
 }
 

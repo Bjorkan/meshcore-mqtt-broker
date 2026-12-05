@@ -106,7 +106,6 @@ pub(super) struct MeshcoreIoDocument {
     pub(super) max_queued_uploads: i64,
     pub(super) attempts: i64,
     pub(super) retry_delay_ms: i64,
-    pub(super) ingress_dedup_ms: i64,
 }
 
 impl Default for MeshcoreIoDocument {
@@ -123,7 +122,6 @@ impl Default for MeshcoreIoDocument {
             max_queued_uploads: 250,
             attempts: 3,
             retry_delay_ms: 5_000,
-            ingress_dedup_ms: 10_000,
         }
     }
 }

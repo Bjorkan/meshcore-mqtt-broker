@@ -6,7 +6,7 @@ use super::ingress::{
 use super::poster::{HttpMeshcorePoster, format_error};
 use super::queue::{JobAdmission, JobRow, JobStatus, NodeState, QueueStats, node_state_live};
 use super::radio::parse_radio_params;
-use super::types::{MeshcoreIoError, MeshcorePoster, PosterResult, RadioParams, UploadJob};
+use super::types::{MeshcoreIoError, MeshcorePoster, PosterResult, UploadJob};
 use crate::config::MeshcoreIoConfig;
 use indexmap::IndexMap;
 use rand::RngExt;
@@ -19,11 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-const INGRESS_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
 const OBSERVER_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 const SEEN_ADVERT_TTL_MS: u64 = 72 * 60 * 60 * 1_000;
 const MAX_INGRESS_ENTRIES: usize = 1_024;
-const MAX_INGRESS_DEDUP_ENTRIES: usize = 50_000;
 const MAX_OBSERVER_ENTRIES: usize = 10_000;
 const MAX_NODE_ENTRIES: usize = 50_000;
 const MAX_INGRESS_ATTEMPTS: u8 = 5;
@@ -48,26 +46,26 @@ struct RuntimeInner {
 #[derive(Default)]
 struct RuntimeState {
     ingress: VecDeque<IngressEntry>,
-    dedup: IndexMap<[u8; 32], u64>,
     observer_radio: IndexMap<[u8; 32], ObserverState>,
     jobs: Vec<JobRow>,
     node_state: IndexMap<String, NodeState>,
     ingress_in_flight: bool,
-    completed_uploads: u64,
     accepted_uploads: u64,
     rejected_uploads: u64,
     dry_run_uploads: u64,
-    http_retries: u64,
-    ingress_oversized: u64,
-    ingress_full: u64,
-    ingress_failed: u64,
-    ingress_retry_exhausted: u64,
-    ingress_expired: u64,
-    ingress_invalid_radio: u64,
-    ingress_unusable_raw: u64,
+    ingress_dropped: u64,
     dropped_uploads: u64,
     capacity_rejected_uploads: u64,
 }
+impl RuntimeState {
+    fn drop_ingress(&mut self, reason: &str) {
+        self.ingress_dropped += 1;
+        if self.ingress_dropped.is_power_of_two() {
+            tracing::warn!(drops = self.ingress_dropped, reason = %format_error(reason), "MeshCore.io ingress dropped");
+        }
+    }
+}
+
 impl MeshcoreIoRuntime {
     pub fn start(config: MeshcoreIoConfig) -> Result<Option<Self>, MeshcoreIoError> {
         if !config.enabled {
@@ -118,46 +116,29 @@ impl MeshcoreIoRuntime {
         if self.inner.stopped.load(Ordering::Acquire) || !relevant_topic(topic) {
             return;
         }
+        // Retained clears contain no integration work.
+        if payload.is_empty() {
+            return;
+        }
         if payload.len() > MAX_MQTT_PAYLOAD_BYTES {
-            self.inner.state.lock().unwrap().ingress_oversized += 1;
+            self.inner.state.lock().unwrap().drop_ingress("payload too large");
             return;
         }
         let now = now_ms();
         let radio_scope = radio_scope(topic, generation);
-        let digest = ingress_digest(&radio_scope, topic, payload);
         let mut state = self.inner.state.lock().unwrap();
         if self.inner.stopped.load(Ordering::Acquire) {
             return;
         }
         if state.ingress.len() + state.ingress_in_flight as usize >= MAX_INGRESS_ENTRIES {
-            state.ingress_full += 1;
-            if state.ingress_full.is_power_of_two() {
-                tracing::warn!(
-                    drops = state.ingress_full,
-                    "MeshCore.io ingress full; messages dropped"
-                );
-            }
+            state.drop_ingress("queue full");
             return;
-        }
-        if let Some(expires) = state.dedup.get(&digest).copied() {
-            if expires > now {
-                return;
-            }
-            state.dedup.shift_remove(&digest);
-        }
-        state
-            .dedup
-            .insert(digest, now + self.inner.config.ingress_dedup_ms);
-        while state.dedup.len() > MAX_INGRESS_DEDUP_ENTRIES {
-            state.dedup.shift_remove_index(0);
         }
         state.ingress.push_back(IngressEntry {
             topic: topic.into(),
             payload: payload.to_vec(),
             radio_scope,
-            radio_snapshot: None,
             received_at: now,
-            expires_at: now + INGRESS_RETENTION_MS,
             attempts: 0,
             retry_at: tokio::time::Instant::now(),
         });
@@ -169,12 +150,7 @@ impl MeshcoreIoRuntime {
         let now = now_ms();
         let state = self.inner.state.lock().unwrap();
         QueueStats {
-            ingress_pending: state
-                .ingress
-                .iter()
-                .filter(|row| row.expires_at > now)
-                .count()
-                + state.ingress_in_flight as usize,
+            ingress_pending: state.ingress.len() + state.ingress_in_flight as usize,
             jobs_pending: state
                 .jobs
                 .iter()
@@ -190,11 +166,6 @@ impl MeshcoreIoRuntime {
                 .iter()
                 .filter(|row| row.status == JobStatus::Retry)
                 .count(),
-            dedup_entries: state
-                .dedup
-                .values()
-                .filter(|expires| **expires > now)
-                .count(),
             observer_entries: state
                 .observer_radio
                 .values()
@@ -205,18 +176,11 @@ impl MeshcoreIoRuntime {
                 .values()
                 .filter(|row| node_state_live(row, now))
                 .count(),
-            completed_uploads: state.completed_uploads,
+            completed_uploads: state.accepted_uploads + state.rejected_uploads + state.dry_run_uploads,
             accepted_uploads: state.accepted_uploads,
             rejected_uploads: state.rejected_uploads,
             dry_run_uploads: state.dry_run_uploads,
-            http_retries: state.http_retries,
-            ingress_oversized: state.ingress_oversized,
-            ingress_full: state.ingress_full,
-            ingress_failed: state.ingress_failed,
-            ingress_retry_exhausted: state.ingress_retry_exhausted,
-            ingress_expired: state.ingress_expired,
-            ingress_invalid_radio: state.ingress_invalid_radio,
-            ingress_unusable_raw: state.ingress_unusable_raw,
+            ingress_dropped: state.ingress_dropped,
             dropped_uploads: state.dropped_uploads,
             capacity_rejected_uploads: state.capacity_rejected_uploads,
         }
@@ -249,7 +213,7 @@ impl MeshcoreIoRuntime {
                 let index = state
                     .ingress
                     .iter()
-                    .position(|row| row.expires_at > now && row.retry_at <= instant);
+                    .position(|row| row.retry_at <= instant);
                 let entry = index.and_then(|index| state.ingress.remove(index));
                 state.ingress_in_flight = entry.is_some();
                 entry
@@ -268,7 +232,6 @@ impl MeshcoreIoRuntime {
                 &entry.payload,
                 entry.received_at,
                 entry.radio_scope,
-                &mut entry.radio_snapshot,
             );
             let mut state = self.inner.state.lock().unwrap();
             state.ingress_in_flight = false;
@@ -277,25 +240,14 @@ impl MeshcoreIoRuntime {
                 Err(reason) if reason.retryable() => {
                     entry.attempts += 1;
                     if entry.attempts >= MAX_INGRESS_ATTEMPTS {
-                        state.ingress_retry_exhausted += 1;
-                        if state.ingress_retry_exhausted.is_power_of_two() {
-                            tracing::warn!(
-                                drops = state.ingress_retry_exhausted,
-                                "MeshCore.io ingress retries exhausted"
-                            );
-                        }
+                        state.drop_ingress("radio status not received");
                     } else {
                         entry.retry_at = tokio::time::Instant::now()
                             + Duration::from_millis(INGRESS_RETRY_DELAY_MS);
                         state.ingress.push_back(entry);
                     }
                 }
-                Err(reason) => {
-                    state.ingress_failed += 1;
-                    if state.ingress_failed.is_power_of_two() {
-                        tracing::warn!(drops = state.ingress_failed, reason = %format_error(&reason.to_string()), "MeshCore.io ingress dropped permanently");
-                    }
-                }
+                Err(reason) => state.drop_ingress(&reason.to_string()),
             }
         }
     }
@@ -312,7 +264,6 @@ impl MeshcoreIoRuntime {
             payload,
             received_at,
             radio_scope(topic, "test-generation"),
-            &mut None,
         )
     }
 
@@ -322,7 +273,6 @@ impl MeshcoreIoRuntime {
         payload: &[u8],
         received_at: u64,
         radio_scope: [u8; 32],
-        radio_snapshot: &mut Option<RadioParams>,
     ) -> Result<(), IngressError> {
         // offer_publish admitted an exact status/packets topic after broker
         // authentication and ACL. Do not derive identity from the JSON again.
@@ -342,18 +292,6 @@ impl MeshcoreIoRuntime {
         // Keepalives, retained clears and envelopes without usable raw
         // data are not ADVERT work; do not retry or warn for them.
         let Some(raw_packet) = packet_candidate(payload) else {
-            // Keepalives without raw are expected. Count explicitly supplied
-            // unusable raw values so format regressions are observable.
-            if serde_json::from_slice::<Value>(payload)
-                .ok()
-                .is_some_and(|value| {
-                    ["raw", "packet", "payload", "data"]
-                        .iter()
-                        .any(|key| value.get(*key).is_some())
-                })
-            {
-                self.inner.state.lock().unwrap().ingress_unusable_raw += 1;
-            }
             return Ok(());
         };
         if !is_advert_packet(&raw_packet) {
@@ -363,26 +301,20 @@ impl MeshcoreIoRuntime {
         if !advert.uploadable_type {
             return Ok(());
         }
-        let params = match *radio_snapshot {
-            Some(params) => params,
-            None => {
-                let state = self.inner.state.lock().unwrap();
-                let params = state
-                    .observer_radio
-                    .get(&radio_scope)
-                    .filter(|row| row.expires_at > now_ms())
-                    .map(|row| row.params)
-                    .unwrap_or_default()
-                    .rounded();
-                if !params.valid() {
-                    return Err(IngressError::InvalidRadioParameters);
-                }
-                // A capacity retry must not relabel an already observed
-                // packet with a later radio configuration.
-                *radio_snapshot = Some(params);
-                params
-            }
-        };
+        let params = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .observer_radio
+            .get(&radio_scope)
+            .filter(|row| row.expires_at > now_ms())
+            .map(|row| row.params)
+            .unwrap_or_default()
+            .rounded();
+        if !params.valid() {
+            return Err(IngressError::InvalidRadioParameters);
+        }
         let job = UploadJob {
             retries_allowed: self.inner.config.attempts,
             advert_timestamp: advert.timestamp,
@@ -405,23 +337,14 @@ impl MeshcoreIoRuntime {
         };
         let params = parse_radio_params(object);
         if !params.valid() {
-            self.inner.state.lock().unwrap().ingress_invalid_radio += 1;
             return;
         }
         let mut state = self.inner.state.lock().unwrap();
-        if state
-            .observer_radio
-            .get(&radio_scope)
-            .is_some_and(|current| current.updated_at > received_at)
-        {
-            return;
-        }
         state.observer_radio.shift_remove(&radio_scope);
         state.observer_radio.insert(
             radio_scope,
             ObserverState {
                 params,
-                updated_at: received_at,
                 expires_at: received_at + OBSERVER_TTL_MS,
             },
         );
@@ -543,7 +466,6 @@ impl MeshcoreIoRuntime {
         };
         row.status = JobStatus::Retry;
         row.next_attempt_at = now + backoff + jitter;
-        state.http_retries += 1;
     }
 
     fn finish_completed(&self, job: &UploadJob, result: PosterResult) {
@@ -552,7 +474,6 @@ impl MeshcoreIoRuntime {
         state
             .jobs
             .retain(|row| row.job.node_public_key != job.node_public_key);
-        state.completed_uploads += 1;
         match &result {
             PosterResult::Accepted => state.accepted_uploads += 1,
             PosterResult::PermanentlyRejected(_) => state.rejected_uploads += 1,
@@ -597,16 +518,6 @@ fn radio_scope(topic: &str, generation: &str) -> [u8; 32] {
         .into()
 }
 
-fn ingress_digest(scope: &[u8; 32], topic: &str, payload: &[u8]) -> [u8; 32] {
-    Sha256::new()
-        .chain_update(scope)
-        .chain_update(topic.as_bytes())
-        .chain_update([0])
-        .chain_update(payload)
-        .finalize()
-        .into()
-}
-
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -614,10 +525,6 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 fn sweep_state(state: &mut RuntimeState, now: u64) {
-    let before = state.ingress.len();
-    state.ingress.retain(|row| row.expires_at > now);
-    state.ingress_expired += (before - state.ingress.len()) as u64;
-    state.dedup.retain(|_, expires| *expires > now);
     state.observer_radio.retain(|_, row| row.expires_at > now);
     state.node_state.retain(|_, row| node_state_live(row, now));
 }
@@ -641,7 +548,6 @@ mod tests {
             max_queued_uploads: 1,
             attempts: 2,
             retry_delay_ms: 0,
-            ingress_dedup_ms: 1_000,
             ..Default::default()
         }
     }
@@ -692,12 +598,9 @@ mod tests {
     }
 
     #[test]
-    fn radio_is_scoped_to_generation_and_iata_and_snapshotted_across_retries() {
+    fn radio_is_scoped_to_generation_and_iata() {
         let runtime = MeshcoreIoRuntime::with_poster(
-            MeshcoreIoConfig {
-                max_queued_uploads: 1,
-                ..config()
-            },
+            config(),
             Arc::new(SequencePoster {
                 calls: AtomicUsize::new(0),
                 retry_first: false,
@@ -710,48 +613,21 @@ mod tests {
         let other_iata = format!("meshcore/GOT/{key}/packets");
         let payload = format!(r#"{{"raw":"{}"}}"#, hex::encode(packet));
         let old_scope = radio_scope(&status_topic, "old");
-        let new_scope = radio_scope(&status_topic, "new");
-        let mut snapshot = None;
         runtime.remember_status(old_scope, br#"{"radio":"869.525,125,11,5"}"#, now_ms());
-        for scope in [new_scope, radio_scope(&other_iata, "old")] {
+        for scope in [radio_scope(&status_topic, "new"), radio_scope(&other_iata, "old")] {
             assert!(matches!(
-                runtime.process_ingress_with_scope(
-                    &packet_topic,
-                    payload.as_bytes(),
-                    now_ms(),
-                    scope,
-                    &mut snapshot
-                ),
+                runtime.process_ingress_with_scope(&packet_topic, payload.as_bytes(), now_ms(), scope),
                 Err(IngressError::InvalidRadioParameters)
             ));
         }
-        assert_eq!(runtime.admit_job(job('1')), JobAdmission::Enqueued);
-        assert!(matches!(
-            runtime.process_ingress_with_scope(
-                &packet_topic,
-                payload.as_bytes(),
-                now_ms(),
-                old_scope,
-                &mut snapshot
-            ),
-            Err(IngressError::UploadQueueAtCapacity)
-        ));
-        assert_eq!(snapshot.unwrap().freq, Some(869.525));
-        runtime.remember_status(old_scope, br#"{"radio":"868.125,125,11,5"}"#, now_ms());
-        runtime.inner.state.lock().unwrap().jobs.clear();
-        runtime
-            .process_ingress_with_scope(
-                &packet_topic,
-                payload.as_bytes(),
-                now_ms(),
-                old_scope,
-                &mut snapshot,
-            )
-            .unwrap();
-        assert_eq!(
-            runtime.claim_job().unwrap().job.radio_params.freq,
-            Some(869.525)
-        );
+        runtime.process_ingress_with_scope(&packet_topic, payload.as_bytes(), now_ms(), old_scope).unwrap();
+        assert_eq!(runtime.claim_job().unwrap().job.radio_params.freq, Some(869.525));
+    }
+
+    #[test]
+    fn capacity_pressure_drops_work_without_an_ingress_retry() {
+        assert!(!IngressError::UploadQueueAtCapacity.retryable());
+        assert!(IngressError::InvalidRadioParameters.retryable());
     }
 
     #[test]
@@ -770,7 +646,7 @@ mod tests {
             &topic,
             &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1],
         );
-        assert_eq!(runtime.stats().ingress_oversized, 1);
+        assert_eq!(runtime.stats().ingress_dropped, 1);
         assert_eq!(runtime.stats().ingress_pending, 0);
     }
 
@@ -794,7 +670,6 @@ mod tests {
         runtime.process_job(retry).await;
         assert_eq!(runtime.stats().completed_uploads, 1);
         assert_eq!(runtime.stats().accepted_uploads, 1);
-        assert_eq!(runtime.stats().http_retries, 1);
         assert_eq!(runtime.stats().dropped_uploads, 0);
         assert_eq!(poster.calls.load(Ordering::Acquire), 2);
         assert_eq!(runtime.admit_job(job('1')), JobAdmission::Duplicate);
@@ -854,18 +729,21 @@ mod tests {
             .state
             .lock()
             .unwrap()
-            .dedup
-            .insert([42; 32], 0);
+            .observer_radio
+            .insert([42; 32], ObserverState {
+                params: RadioParams::default(),
+                expires_at: 0,
+            });
 
         tokio::time::advance(STATE_SWEEP_INTERVAL).await;
         tokio::task::yield_now().await;
 
-        assert!(runtime.inner.state.lock().unwrap().dedup.is_empty());
+        assert!(runtime.inner.state.lock().unwrap().observer_radio.is_empty());
         runtime.stop().await;
     }
 
     #[test]
-    fn ingress_dedup_and_radio_normalization_are_bounded() {
+    fn repeated_status_can_restore_the_previous_radio_profile() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
             Arc::new(SequencePoster {
@@ -875,15 +753,29 @@ mod tests {
             false,
         );
         let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
-        let payload = br#"{"origin_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","radio":"869.525000,125.0,11,5"}"#;
-        runtime.offer_publish("test-generation", &topic, payload);
-        runtime.offer_publish("test-generation", &topic, payload);
-        assert_eq!(runtime.stats().ingress_pending, 1);
-        assert_eq!(runtime.stats().dedup_entries, 1);
+        let first = br#"{"radio":"869.525,125,11,5"}"#;
+        let second = br#"{"radio":"868.125,125,11,5"}"#;
+        for payload in [first.as_slice(), second.as_slice(), first.as_slice()] {
+            runtime.offer_publish("test-generation", &topic, payload);
+        }
+        assert_eq!(runtime.stats().ingress_pending, 3);
+        let mut state = runtime.inner.state.lock().unwrap();
+        let entries = std::mem::take(&mut state.ingress);
+        drop(state);
+        for entry in entries {
+            runtime.process_ingress_with_scope(
+                &entry.topic, &entry.payload, entry.received_at, entry.radio_scope
+            ).unwrap();
+        }
+        assert_eq!(
+            runtime.inner.state.lock().unwrap().observer_radio
+                .get(&radio_scope(&topic, "test-generation")).unwrap().params.freq,
+            Some(869.525)
+        );
     }
 
     #[test]
-    fn ingress_rejected_for_capacity_is_not_recorded_as_a_duplicate() {
+    fn ingress_capacity_is_bounded_and_new_work_can_enter_when_space_frees() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
             Arc::new(SequencePoster {
@@ -893,27 +785,16 @@ mod tests {
             false,
         );
         let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
-        let max_ingress = MAX_INGRESS_ENTRIES;
-        for index in 0..max_ingress {
-            runtime.offer_publish("test-generation", &topic, index.to_string().as_bytes());
+        for _ in 0..MAX_INGRESS_ENTRIES {
+            runtime.offer_publish("test-generation", &topic, b"{}");
         }
-        let payload = b"capacity-retry";
-        runtime.offer_publish("test-generation", &topic, payload);
-        assert_eq!(runtime.stats().ingress_pending, max_ingress);
-
+        runtime.offer_publish("test-generation", &topic, b"{}");
+        assert_eq!(runtime.stats().ingress_pending, MAX_INGRESS_ENTRIES);
+        assert_eq!(runtime.stats().ingress_dropped, 1);
         runtime.inner.state.lock().unwrap().ingress.pop_front();
-        runtime.offer_publish("test-generation", &topic, payload);
-        assert_eq!(runtime.stats().ingress_pending, max_ingress);
-        let digest = ingress_digest(&radio_scope(&topic, "test-generation"), &topic, payload);
-        assert!(
-            runtime
-                .inner
-                .state
-                .lock()
-                .unwrap()
-                .dedup
-                .contains_key(&digest)
-        );
+        runtime.offer_publish("test-generation", &topic, b"{}");
+        assert_eq!(runtime.stats().ingress_pending, MAX_INGRESS_ENTRIES);
+        assert_eq!(runtime.stats().ingress_dropped, 1);
     }
 
     #[test]

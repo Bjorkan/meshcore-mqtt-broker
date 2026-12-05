@@ -123,7 +123,8 @@ These settings control optional uploads of verified node adverts to MeshCore.io.
 | `meshcore_io.max_queued_uploads` | integer, 250 | 1–4096; reduce older larger values before upgrading |
 | `meshcore_io.attempts` | integer, 3 | 1–100 |
 | `meshcore_io.retry_delay_ms` | integer, 5000 | 0–300000 |
-| `meshcore_io.ingress_dedup_ms` | integer, 10000 | 1000–300000 |
+
+Existing `meshcore_io.ingress_dedup_ms` settings and their environment override are no longer used; remove them. Deduplication is based on the verified node advert timestamp and one outstanding upload per node.
 
 ## Healthcheck
 

@@ -193,7 +193,6 @@ pub struct MeshcoreIoConfig {
     pub max_queued_uploads: usize,
     pub attempts: u32,
     pub retry_delay_ms: u64,
-    pub ingress_dedup_ms: u64,
 }
 
 impl Default for MeshcoreIoConfig {
@@ -209,7 +208,6 @@ impl Default for MeshcoreIoConfig {
             max_queued_uploads: 250,
             attempts: 3,
             retry_delay_ms: 5_000,
-            ingress_dedup_ms: 10_000,
         }
     }
 }
@@ -275,7 +273,6 @@ impl fmt::Debug for MeshcoreIoConfig {
             .field("max_queued_uploads", &self.max_queued_uploads)
             .field("attempts", &self.attempts)
             .field("retry_delay_ms", &self.retry_delay_ms)
-            .field("ingress_dedup_ms", &self.ingress_dedup_ms)
             .finish()
     }
 }
