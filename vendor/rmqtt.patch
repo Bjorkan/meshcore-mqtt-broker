@@ -1986,3 +1986,81 @@
  
      //automatic subscription
      #[cfg(feature = "auto-subscription")]
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -61,7 +61,6 @@
+ //! backward compatibility through protocol negotiation and feature detection.
+ 
+ use std::collections::vec_deque::VecDeque;
+-use std::convert::From as _f;
+ use std::fmt;
+ use std::num::NonZeroU16;
+ use std::ops::{Deref, DerefMut};
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1691,7 +1691,7 @@
+     }
+ 
+     #[inline]
+-    async fn reforward<Io>(&self, sink: &mut Sink<Io>, mut iflt_msg: OutInflightMessage) -> Result<()>
++    async fn reforward<Io>(&self, sink: &mut Sink<Io>, mut iflt_msg: OutInflightMessage) -> std::result::Result<(), Reason>
+     where Io: AsyncRead + AsyncWrite + Unpin,
+     {
+         let result = match iflt_msg.status {
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1697,7 +1697,7 @@
+         let result = match iflt_msg.status {
+             MomentStatus::UnAck | MomentStatus::UnReceived => {
+                 iflt_msg.publish.dup = true;
+-                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await
++                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await.map_err(Into::into)
+             }
+             MomentStatus::UnComplete => {
+                 let expiry = self.hook.message_expiry_check(iflt_msg.from.clone(), &iflt_msg.publish).await;
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1700,9 +1700,9 @@
+                 self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await.map_err(Into::into)
+             }
+             MomentStatus::UnComplete => {
+-                let expiry = self.hook.message_expiry_check(iflt_msg.from.clone(), &iflt_msg.publish).await;
+-                if expiry.is_expiry() { return Ok(()); }
+-                self.send_rerelease(sink, iflt_msg.clone()).await.map_err(Into::into)
++                // The receiver already acknowledged PUBLISH with PUBREC;
++                // finish the QoS 2 handshake even if the payload has expired.
++                self.send_rerelease(sink, iflt_msg.clone()).await
+             }
+         };
+         // A transport failure during a retransmission must not lose the old
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -1709,7 +1709,7 @@
+         // packet ID/state before another reconnect.
+         if result.is_err() {
+             let mut inflight = self.out_inflight().write().await;
+-            if iflt_msg.publish.packet_id.is_some_and(|id| !inflight.exist(id.get())) {
++            if iflt_msg.publish.packet_id.is_some_and(|id| !inflight.exist(&id.get())) {
+                 inflight.push_back(iflt_msg);
+             }
+         }
+--- a/rmqtt-0.24.0/src/hook.rs
++++ b/vendor/rmqtt/src/hook.rs
+@@ -1196,11 +1196,12 @@
+         if expiry_interval == 0 {
+             return MessageExpiryCheckResult::Remaining(None);
+         }
+-        let remaining = timestamp_millis() - publish.create_time.unwrap_or_else(timestamp_millis);
+-        if remaining < expiry_interval {
+-            return MessageExpiryCheckResult::Remaining(NonZeroU32::new(
+-                ((expiry_interval - remaining) / 1000) as u32,
+-            ));
++        let elapsed = timestamp_millis().saturating_sub(publish.create_time.unwrap_or_else(timestamp_millis)).max(0);
++        if elapsed < expiry_interval {
++            // An unexpired fractional second must not turn into None
++            // (which would remove the MQTT expiry property entirely).
++            let seconds = ((expiry_interval - elapsed) as u64).div_ceil(1000).min(u64::from(u32::MAX));
++            return MessageExpiryCheckResult::Remaining(NonZeroU32::new(seconds as u32));
+         }
+         MessageExpiryCheckResult::Expiry
+     }

@@ -61,7 +61,6 @@
 //! backward compatibility through protocol negotiation and feature detection.
 
 use std::collections::vec_deque::VecDeque;
-use std::convert::From as _f;
 use std::fmt;
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut};
@@ -1692,25 +1691,25 @@ impl SessionState {
     }
 
     #[inline]
-    async fn reforward<Io>(&self, sink: &mut Sink<Io>, mut iflt_msg: OutInflightMessage) -> Result<()>
+    async fn reforward<Io>(&self, sink: &mut Sink<Io>, mut iflt_msg: OutInflightMessage) -> std::result::Result<(), Reason>
     where Io: AsyncRead + AsyncWrite + Unpin,
     {
         let result = match iflt_msg.status {
             MomentStatus::UnAck | MomentStatus::UnReceived => {
                 iflt_msg.publish.dup = true;
-                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await
+                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await.map_err(Into::into)
             }
             MomentStatus::UnComplete => {
-                let expiry = self.hook.message_expiry_check(iflt_msg.from.clone(), &iflt_msg.publish).await;
-                if expiry.is_expiry() { return Ok(()); }
-                self.send_rerelease(sink, iflt_msg.clone()).await.map_err(Into::into)
+                // The receiver already acknowledged PUBLISH with PUBREC;
+                // finish the QoS 2 handshake even if the payload has expired.
+                self.send_rerelease(sink, iflt_msg.clone()).await
             }
         };
         // A transport failure during a retransmission must not lose the old
         // packet ID/state before another reconnect.
         if result.is_err() {
             let mut inflight = self.out_inflight().write().await;
-            if iflt_msg.publish.packet_id.is_some_and(|id| !inflight.exist(id.get())) {
+            if iflt_msg.publish.packet_id.is_some_and(|id| !inflight.exist(&id.get())) {
                 inflight.push_back(iflt_msg);
             }
         }

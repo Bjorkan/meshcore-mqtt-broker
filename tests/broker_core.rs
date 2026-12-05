@@ -1584,6 +1584,29 @@ async fn mqtt5_retained_expiry_is_explicit_on_the_wire() {
 }
 
 #[tokio::test]
+async fn mqtt5_retained_replay_preserves_remaining_expiry_property() {
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let mut publisher = observer_connect_v5(broker.port, "remaining-expiry-owner", &format!("v1_{key}"), &token).await;
+    let topic = format!("meshcore/STO/{key}/status");
+    let payload = format!(r#"{{"origin_id":"{key}"}}"#);
+    assert_eq!(retained_qos1_v5(&mut publisher, &topic, payload.as_bytes(), Some(20)).await, 0);
+    // More than two whole seconds makes the reset regression unambiguous,
+    // independent of sub-second rounding.
+    sleep(Duration::from_millis(2100)).await;
+    let mut subscriber = persistent_connect(broker.port, "remaining-expiry-subscriber", "full", broker.password.as_str(), true, true, false).await;
+    assert_eq!(protocol_subscribe(&mut subscriber, &topic, true, 0).await, 0);
+    let replay = read_packet(&mut subscriber).await;
+    assert_eq!(replay[0] & 1, 1);
+    let (actual, body) = decode_publish(&replay);
+    assert_eq!(actual, topic);
+    assert_eq!(&body[..2], &[5, 2]);
+    let remaining = u32::from_be_bytes(body[2..6].try_into().unwrap());
+    assert!((1..=18).contains(&remaining), "replay reset expiry: {remaining}");
+    assert_eq!(&body[6..], payload.as_bytes());
+}
+
+#[tokio::test]
 async fn retained_quota_rejects_mqtt5_without_disconnect_and_recovers_after_clear() {
     use rmqtt::types::{TopicFilter, TopicName};
     let broker = start_broker().await;
@@ -2113,6 +2136,49 @@ async fn same_identity_resumes_and_cross_identity_discards_all_protocol_state() 
             assert!(data.ends_with(b"sentinel"));
         }
     }
+}
+
+#[tokio::test]
+async fn mqtt5_resume_honors_reduced_receive_maximum() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let name = "resume-credit";
+    let topic = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+    let mut first = persistent_connect(broker.port, name, "full", broker.password.as_str(), true, false, false).await;
+    assert_eq!(protocol_subscribe(&mut first, &topic, true, 1).await, 1);
+    let dest = session(&broker, name).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        broker.scx.extends.shared().await.forwards(None, From::from_system(dest.id.clone()), local_publish(&topic, QoS::AtLeastOnce, b"unacked")).await.unwrap();
+        let data = read_packet(&mut first).await;
+        assert_eq!(data[0], 0x32);
+        ids.push(wire_packet_id(&data));
+    }
+    drop(first);
+    timeout(Duration::from_secs(2), async {
+        while dest.connected().await.unwrap() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    broker.scx.extends.shared().await.forwards(None, From::from_system(dest.id.clone()), local_publish(&topic, QoS::AtLeastOnce, b"offline")).await.unwrap();
+    let mut resumed = websocket_path(broker.port, "/mqtt").await;
+    let mut body = b"\0\x04MQTT\x05\xc0\0\x1e".to_vec();
+    body.extend([8, 0x11, 0, 0, 0, 60, 0x21, 0, 1]);
+    for value in [name, "full", broker.password.as_str()] { put_utf8(&mut body, value); }
+    resumed.send(Message::Binary(packet(0x10, body).into())).await.unwrap();
+    let ack = read_packet(&mut resumed).await;
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(&ack[1+n..3+n], &[1, 0]);
+    for id in ids {
+        let replay = read_packet(&mut resumed).await;
+        assert_eq!(replay[0], 0x3a);
+        assert_eq!(wire_packet_id(&replay), id);
+        assert_no_packet(&mut resumed).await;
+        puback(&mut resumed, id).await;
+    }
+    let offline = read_packet(&mut resumed).await;
+    assert_eq!(offline[0], 0x32);
+    assert!(offline.ends_with(b"offline"));
+    puback(&mut resumed, wire_packet_id(&offline)).await;
 }
 
 #[tokio::test]

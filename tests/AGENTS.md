@@ -33,3 +33,5 @@ Run the root locked validation suite when modifying integration tests; see [deve
   and HTTP wire tests for contracts that cannot be verified by a mock.
 
 Retained expiry and quota tests must send real MQTT 5 PUBLISH packets (negative Quota Exceeded ACK, successful clear and retry). Test session capacity including a confirmed offline session, mailbox saturation across sender clones and rejection of nonzero observer Will Delay.
+
+Cover strict weak-key rejection, remaining MQTT 5 retained expiry on replay, a kick with a saturated data mailbox, and real same-identity resumption with a reduced MQTT 5 Receive Maximum. Preserve old packet IDs and wait for credit before sending another resumed message.
