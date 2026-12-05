@@ -1281,8 +1281,20 @@ async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchange
     let target = TargetBridge::with_sink(sink.clone());
     let broker = start_broker_with_integrations(None, Some(target.clone()), None).await;
     let (key, token) = observer_identity();
-    let mut observer = connect(broker.port, "payload-observer", &format!("v1_{key}"), &token).await;
-    let mut full = connect(broker.port, "payload-beacon", "full", broker.password.as_str()).await;
+    let mut observer = connect(
+        broker.port,
+        "payload-observer",
+        &format!("v1_{key}"),
+        &token,
+    )
+    .await;
+    let mut full = connect(
+        broker.port,
+        "payload-beacon",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
     let base = format!("meshcore/STO/{key}");
     // OffbandMesh uses topic identity, Agessaman's polling protocol embeds
