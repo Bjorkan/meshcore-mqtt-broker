@@ -89,6 +89,7 @@ impl MeshcoreHandler {
         &self,
         principal: &Principal,
         owns_observer: bool,
+        generation: &rmqtt::types::Id,
         publish: &Publish,
     ) -> Result<Publish, ObserverError> {
         let allowed = authorize_publish_with_retain(
@@ -104,11 +105,16 @@ impl MeshcoreHandler {
         changed.topic = allowed.topic.into();
         changed.retain = allowed.retain;
 
-        self.forward_accepted(principal, &changed);
+        self.forward_accepted(principal, generation, &changed);
         Ok(changed)
     }
 
-    fn forward_accepted(&self, principal: &Principal, publish: &Publish) {
+    fn forward_accepted(
+        &self,
+        principal: &Principal,
+        generation: &rmqtt::types::Id,
+        publish: &Publish,
+    ) {
         if let Principal::Publisher { public_key } = principal {
             let topic = publish.topic.as_ref();
             if let Some(target) = &self.target {
@@ -122,7 +128,7 @@ impl MeshcoreHandler {
             if !topic.starts_with("meshcore/test/")
                 && let Some(meshcore_io) = &self.meshcore_io
             {
-                meshcore_io.offer_publish(topic, publish.payload.as_ref());
+                meshcore_io.offer_publish(&generation.to_string(), topic, publish.payload.as_ref());
             }
         }
     }
@@ -329,7 +335,7 @@ impl Handler for MeshcoreHandler {
                     Ok(_) => {
                         // RMQTT invokes MessagePublish before ACL. Only this
                         // acceptance point may update outbound integrations.
-                        self.forward_accepted(&principal, publish);
+                        self.forward_accepted(&principal, &session.id, publish);
                         (
                             false,
                             Some(HookResult::PublishAclResult(PublishAclResult::allow())),
@@ -367,7 +373,7 @@ impl Handler for MeshcoreHandler {
                     }
                     _ => true,
                 };
-                match self.transform_and_forward(&principal, owns, publish) {
+                match self.transform_and_forward(&principal, owns, &from.id, publish) {
                     Ok(changed) => (false, Some(HookResult::Publish(changed))),
                     Err(error) => {
                         tracing::warn!(client = %from.id, code = %error.code, topic = %publish.topic, "last will denied");

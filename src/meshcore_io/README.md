@@ -46,3 +46,5 @@ accepted MQTT → offer_publish → bounded ingress / dedup
 `stop` stops admission, aborts and joins owned tasks; no lock is held across HTTP I/O. Restart clears caches, jobs, counters and generated signing identity. See [external checks](../../tests/external/README.md) and [AGENTS.md](AGENTS.md) for invariants.
 
 Operational status separates accepted, rejected and dry-run completions, scheduled HTTP retries and ingress losses (oversize, full queue, expired, failed, retry exhausted, invalid radio, unusable raw). HTTP redirects are not followed. Repeated ingress/upload drop warnings are emitted at powers of two rather than for every dropped item.
+
+Radio cache and ingress dedup keys incorporate canonical IATA, observer public key and exact RMQTT connection generation. A reconnect needs its own status sample; other IATAs and displaced generations cannot supply it. The bounded ingress entry snapshots its first valid radio parameters across capacity retries. Missing same-generation status may still arrive late during the bounded retry window.

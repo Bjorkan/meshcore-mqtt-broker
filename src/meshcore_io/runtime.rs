@@ -6,7 +6,7 @@ use super::ingress::{
 use super::poster::{HttpMeshcorePoster, format_error};
 use super::queue::{JobAdmission, JobRow, JobStatus, NodeState, QueueStats, node_state_live};
 use super::radio::parse_radio_params;
-use super::types::{MeshcoreIoError, MeshcorePoster, PosterResult, UploadJob};
+use super::types::{MeshcoreIoError, MeshcorePoster, PosterResult, RadioParams, UploadJob};
 use crate::config::MeshcoreIoConfig;
 use indexmap::IndexMap;
 use rand::RngExt;
@@ -49,7 +49,7 @@ struct RuntimeInner {
 struct RuntimeState {
     ingress: VecDeque<IngressEntry>,
     dedup: IndexMap<[u8; 32], u64>,
-    observer_radio: IndexMap<String, ObserverState>,
+    observer_radio: IndexMap<[u8; 32], ObserverState>,
     jobs: Vec<JobRow>,
     node_state: IndexMap<String, NodeState>,
     ingress_in_flight: bool,
@@ -114,7 +114,7 @@ impl MeshcoreIoRuntime {
     }
 
     /// Accept only publications already authorized by the broker hooks.
-    pub(crate) fn offer_publish(&self, topic: &str, payload: &[u8]) {
+    pub(crate) fn offer_publish(&self, generation: &str, topic: &str, payload: &[u8]) {
         if self.inner.stopped.load(Ordering::Acquire) || !relevant_topic(topic) {
             return;
         }
@@ -123,12 +123,8 @@ impl MeshcoreIoRuntime {
             return;
         }
         let now = now_ms();
-        let digest: [u8; 32] = Sha256::new()
-            .chain_update(topic.as_bytes())
-            .chain_update([0])
-            .chain_update(payload)
-            .finalize()
-            .into();
+        let radio_scope = radio_scope(topic, generation);
+        let digest = ingress_digest(&radio_scope, topic, payload);
         let mut state = self.inner.state.lock().unwrap();
         if self.inner.stopped.load(Ordering::Acquire) {
             return;
@@ -158,6 +154,8 @@ impl MeshcoreIoRuntime {
         state.ingress.push_back(IngressEntry {
             topic: topic.into(),
             payload: payload.to_vec(),
+            radio_scope,
+            radio_snapshot: None,
             received_at: now,
             expires_at: now + INGRESS_RETENTION_MS,
             attempts: 0,
@@ -265,7 +263,13 @@ impl MeshcoreIoRuntime {
             };
             // Only this task processes ingress. Move the entry out instead of
             // cloning a payload and looking it up later by a synthetic ID.
-            let result = self.process_ingress(&entry.topic, &entry.payload, entry.received_at);
+            let result = self.process_ingress_with_scope(
+                &entry.topic,
+                &entry.payload,
+                entry.received_at,
+                entry.radio_scope,
+                &mut entry.radio_snapshot,
+            );
             let mut state = self.inner.state.lock().unwrap();
             state.ingress_in_flight = false;
             match result {
@@ -296,23 +300,40 @@ impl MeshcoreIoRuntime {
         }
     }
 
+    #[cfg(test)]
     fn process_ingress(
         &self,
         topic: &str,
         payload: &[u8],
         received_at: u64,
     ) -> Result<(), IngressError> {
+        self.process_ingress_with_scope(
+            topic,
+            payload,
+            received_at,
+            radio_scope(topic, "test-generation"),
+            &mut None,
+        )
+    }
+
+    fn process_ingress_with_scope(
+        &self,
+        topic: &str,
+        payload: &[u8],
+        received_at: u64,
+        radio_scope: [u8; 32],
+        radio_snapshot: &mut Option<RadioParams>,
+    ) -> Result<(), IngressError> {
         // offer_publish admitted an exact status/packets topic after broker
         // authentication and ACL. Do not derive identity from the JSON again.
         let mut parts = topic.splitn(4, '/');
-        let (Some("meshcore"), Some(_), Some(observer), Some(subtopic)) =
+        let (Some("meshcore"), Some(_), Some(_), Some(subtopic)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
             return Err(IngressError::UnknownTopic);
         };
-        let observer_id = observer.to_ascii_lowercase();
         if subtopic == "status" {
-            self.remember_status(&observer_id, payload, received_at);
+            self.remember_status(radio_scope, payload, received_at);
             return Ok(());
         }
         if subtopic != "packets" {
@@ -342,21 +363,26 @@ impl MeshcoreIoRuntime {
         if !advert.uploadable_type {
             return Ok(());
         }
-        let state = self.inner.state.lock().unwrap();
-        let observer = state
-            .observer_radio
-            .get(&observer_id)
-            .filter(|row| row.expires_at > now_ms())
-            .cloned();
-        drop(state);
-        let params = observer
-            .as_ref()
-            .map(|row| row.params)
-            .unwrap_or_default()
-            .rounded();
-        if !params.valid() {
-            return Err(IngressError::InvalidRadioParameters);
-        }
+        let params = match *radio_snapshot {
+            Some(params) => params,
+            None => {
+                let state = self.inner.state.lock().unwrap();
+                let params = state
+                    .observer_radio
+                    .get(&radio_scope)
+                    .filter(|row| row.expires_at > now_ms())
+                    .map(|row| row.params)
+                    .unwrap_or_default()
+                    .rounded();
+                if !params.valid() {
+                    return Err(IngressError::InvalidRadioParameters);
+                }
+                // A capacity retry must not relabel an already observed
+                // packet with a later radio configuration.
+                *radio_snapshot = Some(params);
+                params
+            }
+        };
         let job = UploadJob {
             retries_allowed: self.inner.config.attempts,
             advert_timestamp: advert.timestamp,
@@ -370,7 +396,7 @@ impl MeshcoreIoRuntime {
         }
     }
 
-    fn remember_status(&self, observer_id: &str, payload: &[u8], received_at: u64) {
+    fn remember_status(&self, radio_scope: [u8; 32], payload: &[u8], received_at: u64) {
         let Ok(value) = serde_json::from_slice::<Value>(payload) else {
             return;
         };
@@ -385,13 +411,14 @@ impl MeshcoreIoRuntime {
         let mut state = self.inner.state.lock().unwrap();
         if state
             .observer_radio
-            .get(observer_id)
-            .is_some_and(|current| current.updated_at >= received_at)
+            .get(&radio_scope)
+            .is_some_and(|current| current.updated_at > received_at)
         {
             return;
         }
+        state.observer_radio.shift_remove(&radio_scope);
         state.observer_radio.insert(
-            observer_id.to_owned(),
+            radio_scope,
             ObserverState {
                 params,
                 updated_at: received_at,
@@ -557,6 +584,29 @@ impl MeshcoreIoRuntime {
     }
 }
 
+// The canonical topic prefix binds radio to IATA and observer key. The
+// exact established RMQTT generation prevents reconnects inheriting old
+// radio data. Hashing keeps cache keys bounded even for long client IDs.
+fn radio_scope(topic: &str, generation: &str) -> [u8; 32] {
+    let namespace = topic.rsplit_once('/').map_or(topic, |(prefix, _)| prefix);
+    Sha256::new()
+        .chain_update(namespace.as_bytes())
+        .chain_update([0])
+        .chain_update(generation.as_bytes())
+        .finalize()
+        .into()
+}
+
+fn ingress_digest(scope: &[u8; 32], topic: &str, payload: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(scope)
+        .chain_update(topic.as_bytes())
+        .chain_update([0])
+        .chain_update(payload)
+        .finalize()
+        .into()
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -642,6 +692,60 @@ mod tests {
     }
 
     #[test]
+    fn radio_is_scoped_to_generation_and_iata_and_snapshotted_across_retries() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            MeshcoreIoConfig {
+                max_queued_uploads: 1,
+                ..config()
+            },
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let (packet, key) = signed_test_packet(100);
+        let status_topic = format!("meshcore/STO/{key}/status");
+        let packet_topic = format!("meshcore/STO/{key}/packets");
+        let other_iata = format!("meshcore/GOT/{key}/packets");
+        let payload = format!(r#"{{"raw":"{}"}}"#, hex::encode(packet));
+        let old_scope = radio_scope(&status_topic, "old");
+        let new_scope = radio_scope(&status_topic, "new");
+        let mut snapshot = None;
+        runtime.remember_status(
+            old_scope,
+            br#"{"radio":"869.525,125,11,5"}"#,
+            now_ms(),
+        );
+        for scope in [new_scope, radio_scope(&other_iata, "old")] {
+            assert!(matches!(
+                runtime.process_ingress_with_scope(
+                    &packet_topic, payload.as_bytes(), now_ms(), scope, &mut snapshot
+                ),
+                Err(IngressError::InvalidRadioParameters)
+            ));
+        }
+        assert_eq!(runtime.admit_job(job('1')), JobAdmission::Enqueued);
+        assert!(matches!(
+            runtime.process_ingress_with_scope(
+                &packet_topic, payload.as_bytes(), now_ms(), old_scope, &mut snapshot
+            ),
+            Err(IngressError::UploadQueueAtCapacity)
+        ));
+        assert_eq!(snapshot.unwrap().freq, Some(869.525));
+        runtime.remember_status(
+            old_scope,
+            br#"{"radio":"868.125,125,11,5"}"#,
+            now_ms(),
+        );
+        runtime.inner.state.lock().unwrap().jobs.clear();
+        runtime.process_ingress_with_scope(
+            &packet_topic, payload.as_bytes(), now_ms(), old_scope, &mut snapshot
+        ).unwrap();
+        assert_eq!(runtime.claim_job().unwrap().job.radio_params.freq, Some(869.525));
+    }
+
+    #[test]
     fn ingress_oversize_is_counted_without_admission() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
@@ -652,7 +756,7 @@ mod tests {
             false,
         );
         let topic = format!("meshcore/STO/{}/packets", "a".repeat(64));
-        runtime.offer_publish(&topic, &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1]);
+        runtime.offer_publish("test-generation", &topic, &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1]);
         assert_eq!(runtime.stats().ingress_oversized, 1);
         assert_eq!(runtime.stats().ingress_pending, 0);
     }
@@ -759,8 +863,8 @@ mod tests {
         );
         let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
         let payload = br#"{"origin_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","radio":"869.525000,125.0,11,5"}"#;
-        runtime.offer_publish(&topic, payload);
-        runtime.offer_publish(&topic, payload);
+        runtime.offer_publish("test-generation", &topic, payload);
+        runtime.offer_publish("test-generation", &topic, payload);
         assert_eq!(runtime.stats().ingress_pending, 1);
         assert_eq!(runtime.stats().dedup_entries, 1);
     }
@@ -778,21 +882,16 @@ mod tests {
         let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
         let max_ingress = MAX_INGRESS_ENTRIES;
         for index in 0..max_ingress {
-            runtime.offer_publish(&topic, index.to_string().as_bytes());
+            runtime.offer_publish("test-generation", &topic, index.to_string().as_bytes());
         }
         let payload = b"capacity-retry";
-        runtime.offer_publish(&topic, payload);
+        runtime.offer_publish("test-generation", &topic, payload);
         assert_eq!(runtime.stats().ingress_pending, max_ingress);
 
         runtime.inner.state.lock().unwrap().ingress.pop_front();
-        runtime.offer_publish(&topic, payload);
+        runtime.offer_publish("test-generation", &topic, payload);
         assert_eq!(runtime.stats().ingress_pending, max_ingress);
-        let digest: [u8; 32] = Sha256::new()
-            .chain_update(topic.as_bytes())
-            .chain_update([0])
-            .chain_update(payload)
-            .finalize()
-            .into();
+        let digest = ingress_digest(&radio_scope(&topic, "test-generation"), &topic, payload);
         assert!(
             runtime
                 .inner
@@ -820,7 +919,7 @@ mod tests {
                 scope.spawn(move || {
                     let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
                     for index in 0..128 {
-                        runtime.offer_publish(
+                        runtime.offer_publish("test-generation", 
                             &topic,
                             format!("worker-{worker}-message-{index}").as_bytes(),
                         );
@@ -929,7 +1028,7 @@ mod tests {
             true,
         );
         let topic = format!("meshcore/STO/{}/packets", "a".repeat(64));
-        runtime.offer_publish(&topic, b"xyz");
+        runtime.offer_publish("test-generation", &topic, b"xyz");
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(runtime.stats().ingress_pending, 0);
@@ -980,11 +1079,11 @@ mod tests {
             r#"{{"origin_id":"{key}","raw":"{}"}}"#,
             hex::encode(&packet)
         );
-        runtime.offer_publish(&packets_topic, packet_payload.as_bytes());
+        runtime.offer_publish("test-generation", &packets_topic, packet_payload.as_bytes());
         // The status (radio parameters) arrives right after the packet.
         let status_topic = format!("meshcore/STO/{key}/status");
         let status_payload = format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
-        runtime.offer_publish(&status_topic, status_payload.as_bytes());
+        runtime.offer_publish("test-generation", &status_topic, status_payload.as_bytes());
 
         // Before the ~1 s backoff elapses the packet must not have been
         // uploaded: the first attempt failed for missing radio state.

@@ -49,3 +49,5 @@ Inspect /status and sanitized logs before disabling dry_run. Verify intended pub
 Remote plaintext destinations require explicit `allow_insecure_transport: true` in the relevant integration section. Literal loopback IPs and localhost remain available for local tests. Use TLS for production. The bridge stops admitting new messages during shutdown and attempts to drain its existing queue for up to five seconds; remaining messages are counted as dropped before stopping the sink.
 
 MeshCore.io exposes separate completion and ingress-reason counters in `/status`; normal packet traffic without ADVERT work is not an upload failure. `NODES_INSERTED` indicates remote acceptance only on successful HTTP status. Signed uploads do not follow redirects.
+
+Radio samples are scoped to IATA, authenticated observer and exact connection generation. After reconnect, send status again; a packet may wait for a late same-generation status, but cannot use a prior connection's radio settings. Capacity retries retain the first valid sample used for a packet.

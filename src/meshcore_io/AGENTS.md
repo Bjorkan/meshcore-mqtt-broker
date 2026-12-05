@@ -22,3 +22,5 @@ shutdown. Follow `src/AGENTS.md` as well. The broker supplies accepted original 
   tasks, speculative traits or extra worker processes.
 
 Keep `completedUploads` compatible and expose accepted/rejected/dry-run separately. Count ingress loss and unusable formats by reason; aggregate recurring warnings. Do not follow HTTP redirects or accept positive API codes on unsuccessful HTTP statuses.
+
+Scope radio state and ingress deduplication to canonical IATA, public key and exact MQTT connection generation. A missing sample may retry for a late same-generation status; once a packet has a valid radio sample, preserve it across upload-capacity retries.

@@ -21,3 +21,5 @@ Follow the parent [MQTT instructions](../AGENTS.md) and [broker implementation g
 ## Verification
 
 Run the locked unit suite and real `tests/broker_core.rs` tests. Preserve MQTT 3.1.1 and 5 handshake failures, generation takeover, denied Wills, cross-account QoS 1/2 session state, retained replay/clear/expiry, resource limits, named policies, property stripping and fail-closed redaction. Test pre-enqueue filtering separately from the final gate. If vendor behavior changes, regenerate and verify the RMQTT patch as described in the root instructions.
+
+Pass the authenticated exact connection generation to MeshCore.io on both ordinary PUBLISH and accepted Last Wills; the integration must not reuse radio settings across connections or IATAs.

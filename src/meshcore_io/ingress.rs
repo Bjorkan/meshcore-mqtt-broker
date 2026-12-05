@@ -8,6 +8,8 @@ const MAX_PACKET_HEX_CHARS: usize = 1_024;
 pub(super) struct IngressEntry {
     pub(super) topic: String,
     pub(super) payload: Vec<u8>,
+    pub(super) radio_scope: [u8; 32],
+    pub(super) radio_snapshot: Option<RadioParams>,
     pub(super) received_at: u64,
     pub(super) expires_at: u64,
     pub(super) attempts: u8,
