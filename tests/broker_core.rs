@@ -126,7 +126,8 @@ async fn start_broker_inner(
         },
     });
     let scx = ServerContext::new().build().await;
-    *scx.extends.shared_mut().await = Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(max_sessions));
+    *scx.extends.shared_mut().await =
+        Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(max_sessions));
     let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
@@ -1511,7 +1512,12 @@ async fn session_limit_counts_offline_sessions() {
     let first = observer_connect_v5(broker.port, "capacity-first", &username, &token).await;
     drop(first);
     let mut second = websocket(broker.port).await;
-    second.send(Message::Binary(mqtt_connect("capacity-second", &username, &token).into())).await.unwrap();
+    second
+        .send(Message::Binary(
+            mqtt_connect("capacity-second", &username, &token).into(),
+        ))
+        .await
+        .unwrap();
     let ack = read_packet(&mut second).await;
     assert_eq!(ack, vec![0x20, 0x02, 0x00, 0x03]);
     let _resumed = observer_connect_v5(broker.port, "capacity-first", &username, &token).await;
@@ -1523,7 +1529,10 @@ async fn session_mailbox_is_bounded_across_sender_clones() {
     let (tx, mut rx) = SessionTx::new(1);
     let mut accepted = 0;
     for _ in 0..10 {
-        match tx.clone().try_send(SessionMessage::Closed(Reason::from_static("test"))) {
+        match tx
+            .clone()
+            .try_send(SessionMessage::Closed(Reason::from_static("test")))
+        {
             Ok(()) => accepted += 1,
             Err(error) => {
                 assert!(error.is_full());
@@ -1535,7 +1544,10 @@ async fn session_mailbox_is_bounded_across_sender_clones() {
     for _ in 0..accepted {
         assert!(rx.next().await.is_some());
     }
-    assert!(tx.try_send(SessionMessage::Closed(Reason::from_static("test"))).is_ok());
+    assert!(
+        tx.try_send(SessionMessage::Closed(Reason::from_static("test")))
+            .is_ok()
+    );
 }
 
 async fn qos1_publish(socket: &mut Socket, topic: &str, data: &[u8], retain: bool) {
