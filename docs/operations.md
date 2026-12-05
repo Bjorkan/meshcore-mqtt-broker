@@ -20,7 +20,6 @@ Example response (illustrative, integrations disabled):
   "retained": {
     "entries": 0,
     "accountedBytes": 0,
-    "maxEntries": 65536,
     "maxAccountedBytes": 67108864,
     "capacityRejections": 0
   },
@@ -51,7 +50,7 @@ Example response (illustrative, integrations disabled):
 | uptimeMs | elapsed milliseconds since status state initialization |
 | observers | number of keys registered as established owners, not all MQTT clients |
 | retained.entries, retained.accountedBytes | current retained usage, after expiry purge; accounted bytes are not process RSS |
-| retained.maxEntries, retained.maxAccountedBytes | global storage budgets |
+| retained.maxAccountedBytes | global accounted-byte budget |
 | retained.capacityRejections | retained writes rejected at global or observer quota |
 | `target.enabled` | outbound bridge enabled |
 | `target.connected` | target connection state (when enabled) |

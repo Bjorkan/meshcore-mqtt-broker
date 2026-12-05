@@ -40,7 +40,7 @@ flowchart TD
 
 ## Limitations
 
-The broker does not provide comprehensive data-loss prevention, durable delivery, high availability or public TLS termination. Retained storage is RAM-only with global and per-observer entry/byte budgets and no capacity eviction. A client-ID collision can disconnect another client. Topic and subscription bounds are enforced, but operators still need edge rate limits and memory monitoring.
+The broker does not provide comprehensive data-loss prevention, durable delivery, high availability or public TLS termination. Retained storage is RAM-only with global and per-observer byte budgets and no capacity eviction. A client-ID collision can disconnect another client. Topic and subscription bounds are enforced, but operators still need edge rate limits and memory monitoring.
 
 At the reviewed post-PR-305 implementation, ClientEstablished uses a nonblocking per-client entry lock and skips activation on contention. A successful CONNACK could be followed by missing ownership if the current session loses that lock; this potential availability issue was identified by source review, not reproduced. Verify lock lifecycle before changes; do not treat the check as proof against all concurrent executions.
 

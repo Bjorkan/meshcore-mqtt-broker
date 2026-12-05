@@ -31,7 +31,7 @@ struct State {
     expirations: BTreeSet<(Instant, String)>,
     maximum_entries: usize,
     used_bytes: usize,
-    owners: BTreeMap<String, Usage>,
+    owners: BTreeMap<String, usize>,
     capacity_rejections: u64,
 }
 
@@ -46,31 +46,20 @@ struct Entry {
 pub struct RetainedStats {
     pub entries: usize,
     pub accounted_bytes: usize,
-    pub max_entries: usize,
     pub max_accounted_bytes: usize,
     pub capacity_rejections: u64,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Usage {
-    entries: usize,
-    bytes: usize,
-}
-
 #[derive(Clone, Copy)]
 struct Limits {
-    entries: usize,
     bytes: usize,
-    owner_entries: usize,
     owner_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            entries: 65_536,
             bytes: 64 * 1024 * 1024,
-            owner_entries: 1_024,
             owner_bytes: 4 * 1024 * 1024,
         }
     }
@@ -121,24 +110,18 @@ impl State {
         }
         self.used_bytes -= old.charge;
         let key = scope(topic);
-        if let Some(usage) = self.owners.get_mut(key) {
-            usage.entries -= 1;
-            usage.bytes -= old.charge;
-            if usage.entries == 0 {
-                self.owners.remove(key);
-            }
+        let used = self.owners.get_mut(key).expect("retained owner usage");
+        *used -= old.charge;
+        if *used == 0 {
+            self.owners.remove(key);
         }
     }
 
     fn fits(&self, topic: &str, charge: usize, limits: Limits) -> bool {
-        let old = self.entries.get(topic);
-        let old_charge = old.map_or(0, |entry| entry.charge);
-        let added = usize::from(old.is_none());
-        let usage = self.owners.get(scope(topic)).copied().unwrap_or_default();
-        self.entries.len().saturating_add(added) <= limits.entries
-            && (self.used_bytes - old_charge).saturating_add(charge) <= limits.bytes
-            && usage.entries.saturating_add(added) <= limits.owner_entries
-            && (usage.bytes - old_charge).saturating_add(charge) <= limits.owner_bytes
+        let old_charge = self.entries.get(topic).map_or(0, |entry| entry.charge);
+        let used = self.owners.get(scope(topic)).copied().unwrap_or_default();
+        (self.used_bytes - old_charge).saturating_add(charge) <= limits.bytes
+            && (used - old_charge).saturating_add(charge) <= limits.owner_bytes
     }
 
     fn purge_expired(&mut self, now: Instant) {
@@ -182,7 +165,6 @@ impl MemoryRetainStorage {
         RetainedStats {
             entries: state.entries.len(),
             accounted_bytes: state.used_bytes,
-            max_entries: self.inner.limits.entries,
             max_accounted_bytes: self.inner.limits.bytes,
             capacity_rejections: state.capacity_rejections,
         }
@@ -248,9 +230,7 @@ impl RetainStorage for MemoryRetainStorage {
             state.expirations.insert((deadline, topic_str.to_owned()));
         }
         state.used_bytes += size;
-        let usage = state.owners.entry(scope(topic_str).to_owned()).or_default();
-        usage.entries += 1;
-        usage.bytes += size;
+        *state.owners.entry(scope(topic_str).to_owned()).or_default() += size;
         state.entries.insert(
             topic_str.to_owned(),
             Entry {
@@ -357,19 +337,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn capacity_preserves_existing_values_and_releases_on_clear_or_expiry() {
         let scx = ServerContext::new().build().await;
-        let store = MemoryRetainStorage::with_limits(
-            scx,
-            Limits {
-                entries: 2,
-                bytes: usize::MAX,
-                owner_entries: 1,
-                owner_bytes: usize::MAX,
-            },
-        );
         let a = TopicName::from("meshcore/STO/A/status");
         let same_owner = TopicName::from("meshcore/GOT/A/packets");
         let b = TopicName::from("meshcore/STO/B/status");
         let c = TopicName::from("meshcore/STO/C/status");
+        // The serialized identity can vary slightly with its timestamp.
+        // Leave headroom for one value per owner but never two.
+        let budget = [a.as_ref(), same_owner.as_ref(), b.as_ref(), c.as_ref()]
+            .into_iter()
+            .map(|topic: &str| charge(topic, &client_retain(topic, b"value")).unwrap())
+            .max()
+            .unwrap() + 16;
+        let store = MemoryRetainStorage::with_limits(
+            scx,
+            Limits {
+                bytes: 2 * budget,
+                owner_bytes: budget,
+            },
+        );
         store
             .set(&a, client_retain(a.as_ref(), b"old"), None)
             .await
@@ -443,9 +428,7 @@ mod tests {
         let store = MemoryRetainStorage::with_limits(
             scx,
             Limits {
-                entries: 10,
                 bytes: size,
-                owner_entries: 10,
                 owner_bytes: size,
             },
         );

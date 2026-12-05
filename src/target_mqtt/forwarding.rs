@@ -2,7 +2,7 @@ use super::connection::RumqttTarget;
 use super::{TargetError, TargetSink, TargetStatus};
 use crate::config::TargetMqttConfig;
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,7 +21,6 @@ struct Inner {
     dropped: AtomicU64,
     successful: AtomicU64,
     pending: AtomicUsize,
-    stopping: AtomicBool,
     publish_timeout: Duration,
     max_pending: usize,
     forward_public_extensions: bool,
@@ -77,7 +76,6 @@ impl TargetBridge {
                 dropped: AtomicU64::new(0),
                 successful: AtomicU64::new(0),
                 pending: AtomicUsize::new(0),
-                stopping: AtomicBool::new(false),
                 publish_timeout,
                 max_pending,
                 forward_public_extensions,
@@ -99,34 +97,22 @@ impl TargetBridge {
         payload: Bytes,
         retained: bool,
     ) {
-        if !should_forward_to_target(public_key, topic, self.inner.forward_public_extensions)
-            || self.inner.stopping.load(Ordering::Acquire)
-        {
+        if !should_forward_to_target(public_key, topic, self.inner.forward_public_extensions) {
             return;
         }
-        if !self.inner.sink.connected() {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+        // The sender is the admission gate. Holding its short lock serializes
+        // offers with shutdown and with other pending-count reservations.
         let sender = self.inner.tx.lock().unwrap();
-        if self.inner.stopping.load(Ordering::Acquire) {
-            return;
-        }
         let Some(tx) = sender.as_ref() else {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if self
-            .inner
-            .pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                (pending < self.inner.max_pending).then_some(pending + 1)
-            })
-            .is_err()
+        if !self.inner.sink.connected()
+            || self.inner.pending.load(Ordering::Acquire) >= self.inner.max_pending
         {
             self.inner.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        self.inner.pending.fetch_add(1, Ordering::AcqRel);
         let message = ForwardMessage {
             topic: topic.to_owned(),
             payload,
@@ -155,8 +141,10 @@ impl TargetBridge {
                 self.inner.successful.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
-                self.inner.dropped.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(topic = %message.topic, %error, "target MQTT forward dropped");
+                let drops = self.inner.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if drops.is_power_of_two() {
+                    tracing::warn!(drops, %error, "target MQTT forward dropped");
+                }
             }
         }
     }
@@ -199,12 +187,10 @@ impl TargetBridge {
     }
 
     pub async fn stop(&self) {
-        if self.inner.stopping.swap(true, Ordering::AcqRel) {
+        // Taking the only sender stops admission and lets the worker drain.
+        if self.inner.tx.lock().unwrap().take().is_none() {
             return;
         }
-        // Close the queue and drain: the worker processes every offered
-        // message in order before exiting, bounded by the drain deadline.
-        drop(self.inner.tx.lock().unwrap().take());
         let worker = self.inner.worker.lock().unwrap().take();
         if let Some(mut task) = worker
             && tokio::time::timeout(Duration::from_secs(5), &mut task)
@@ -256,6 +242,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicBool;
 
     const KEY: &str = "4852B69364572B52EFA1B6BB3E6D0ABED4F389A1CBFBB60A9BBA2CCE649CAF0E";
 

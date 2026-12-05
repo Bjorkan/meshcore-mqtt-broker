@@ -64,7 +64,6 @@ impl StatusState {
             "retained": {
                 "entries": retained.entries,
                 "accountedBytes": retained.accounted_bytes,
-                "maxEntries": retained.max_entries,
                 "maxAccountedBytes": retained.max_accounted_bytes,
                 "capacityRejections": retained.capacity_rejections,
             },

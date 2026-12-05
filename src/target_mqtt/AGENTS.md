@@ -15,4 +15,4 @@ and preserve the independently persistent remote broker boundary.
   callbacks, reconnect, shutdown and retained ordering; use the [external TLS check](../../tests/external/target-tls/README.md) for certificate and hostname boundaries. Run
   `tests/target_network.rs` for connection or forwarding changes.
 
-Shutdown closes admission before draining; the worker may continue sending existing work while the sink is connected. Count abandoned pending messages after abort/join. Expose pending depth via `/status`.
+The optional sender is the sole admission gate; no separate stopping flag. Shutdown closes admission before draining; the worker may continue sending existing work while the sink is connected. Count abandoned pending messages after abort/join. Expose pending depth via `/status`.
