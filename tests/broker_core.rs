@@ -1513,10 +1513,22 @@ async fn session_limit_counts_offline_sessions() {
     drop(first);
     timeout(Duration::from_secs(2), async {
         loop {
-            if broker.scx.extends.shared().await.session_status("capacity-first").await.is_some_and(|status| !status.online) { break; }
+            if broker
+                .scx
+                .extends
+                .shared()
+                .await
+                .session_status("capacity-first")
+                .await
+                .is_some_and(|status| !status.online)
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("offline session should remain in the shared map");
+    })
+    .await
+    .expect("offline session should remain in the shared map");
     let mut second = websocket(broker.port).await;
     second
         .send(Message::Binary(

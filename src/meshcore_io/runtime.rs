@@ -1,7 +1,6 @@
 use super::advert::{is_advert_packet, parse_verified_advert};
 use super::ingress::{
-    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, packet_candidate,
-    relevant_topic,
+    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, packet_candidate, relevant_topic,
 };
 use super::poster::{HttpMeshcorePoster, format_error};
 use super::queue::{JobAdmission, JobRow, JobStatus, QueueStats};
@@ -15,9 +14,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::Instant;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const MAX_INGRESS_ENTRIES: usize = 1_024;
 const MAX_OBSERVER_ENTRIES: usize = 10_000;
@@ -210,11 +209,8 @@ impl MeshcoreIoRuntime {
             };
             // Only this task processes ingress. Move the entry out instead of
             // cloning a payload and looking it up later by a synthetic ID.
-            let result = self.process_ingress_with_scope(
-                &entry.topic,
-                &entry.payload,
-                entry.radio_scope,
-            );
+            let result =
+                self.process_ingress_with_scope(&entry.topic, &entry.payload, entry.radio_scope);
             let mut state = self.inner.state.lock().unwrap();
             state.ingress_in_flight = false;
             match result {
@@ -235,16 +231,8 @@ impl MeshcoreIoRuntime {
     }
 
     #[cfg(test)]
-    fn process_ingress(
-        &self,
-        topic: &str,
-        payload: &[u8],
-    ) -> Result<(), IngressError> {
-        self.process_ingress_with_scope(
-            topic,
-            payload,
-            radio_scope(topic, "test-generation"),
-        )
+    fn process_ingress(&self, topic: &str, payload: &[u8]) -> Result<(), IngressError> {
+        self.process_ingress_with_scope(topic, payload, radio_scope(topic, "test-generation"))
     }
 
     fn process_ingress_with_scope(
@@ -333,7 +321,8 @@ impl MeshcoreIoRuntime {
             .get(&job.node_public_key)
             .is_some_and(|timestamp| {
                 *timestamp >= job.advert_timestamp
-                    || job.advert_timestamp < timestamp.saturating_add(self.inner.config.min_reupload_seconds as u32)
+                    || job.advert_timestamp
+                        < timestamp.saturating_add(self.inner.config.min_reupload_seconds as u32)
             })
         {
             return JobAdmission::Duplicate;
@@ -443,7 +432,9 @@ impl MeshcoreIoRuntime {
         // advert, not just remote acceptance. Transient exhaustion is not
         // terminal and does not advance this timestamp.
         state.node_state.shift_remove(&job.node_public_key);
-        state.node_state.insert(job.node_public_key.clone(), job.advert_timestamp);
+        state
+            .node_state
+            .insert(job.node_public_key.clone(), job.advert_timestamp);
         while state.node_state.len() > MAX_NODE_ENTRIES {
             state.node_state.shift_remove_index(0);
         }
@@ -471,7 +462,6 @@ fn radio_scope(topic: &str, generation: &str) -> [u8; 32] {
         .finalize()
         .into()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -561,11 +551,7 @@ mod tests {
             radio_scope(&other_iata, "old"),
         ] {
             assert!(matches!(
-                runtime.process_ingress_with_scope(
-                    &packet_topic,
-                    payload.as_bytes(),
-                    scope
-                ),
+                runtime.process_ingress_with_scope(&packet_topic, payload.as_bytes(), scope),
                 Err(IngressError::InvalidRadioParameters)
             ));
         }
@@ -667,31 +653,63 @@ mod tests {
 
     #[test]
     fn caches_are_bounded_without_expiry_timers() {
-        let runtime = MeshcoreIoRuntime::with_poster(config(), Arc::new(SequencePoster {
-            calls: AtomicUsize::new(0), retry_first: false,
-        }), false);
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
         for index in 0..=MAX_OBSERVER_ENTRIES {
             let mut scope = [0; 32];
             scope[..8].copy_from_slice(&(index as u64).to_le_bytes());
             runtime.remember_status(scope, br#"{"radio":"869.525,125,11,5"}"#);
         }
         assert_eq!(runtime.stats().observer_entries, MAX_OBSERVER_ENTRIES);
-        assert!(!runtime.inner.state.lock().unwrap().observer_radio.contains_key(&[0; 32]));
+        assert!(
+            !runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .observer_radio
+                .contains_key(&[0; 32])
+        );
         for index in 0..=MAX_NODE_ENTRIES {
             let mut row = job('0');
             row.node_public_key = format!("{index:064x}");
             runtime.finish_completed(&row, PosterResult::DryRun);
         }
         assert_eq!(runtime.stats().node_entries, MAX_NODE_ENTRIES);
-        assert!(!runtime.inner.state.lock().unwrap().node_state.contains_key(&"0".repeat(64)));
+        assert!(
+            !runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .node_state
+                .contains_key(&"0".repeat(64))
+        );
     }
 
     #[test]
     fn terminal_rejections_and_dry_run_do_not_repeat_the_same_advert() {
-        let runtime = MeshcoreIoRuntime::with_poster(config(), Arc::new(SequencePoster {
-            calls: AtomicUsize::new(0), retry_first: false,
-        }), false);
-        for (suffix, result) in [('1', PosterResult::PermanentlyRejected("invalid advert".into())), ('2', PosterResult::DryRun)] {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        for (suffix, result) in [
+            (
+                '1',
+                PosterResult::PermanentlyRejected("invalid advert".into()),
+            ),
+            ('2', PosterResult::DryRun),
+        ] {
             let row = job(suffix);
             runtime.finish_completed(&row, result);
             assert_eq!(runtime.admit_job(job(suffix)), JobAdmission::Duplicate);
@@ -722,11 +740,7 @@ mod tests {
         drop(state);
         for entry in entries {
             runtime
-                .process_ingress_with_scope(
-                    &entry.topic,
-                    &entry.payload,
-                        entry.radio_scope,
-                )
+                .process_ingress_with_scope(&entry.topic, &entry.payload, entry.radio_scope)
                 .unwrap();
         }
         assert_eq!(
@@ -826,9 +840,7 @@ mod tests {
             br#"{"len":"0","raw":""}"#,
             br#"{"raw":"invalid"}"#,
         ] {
-            runtime
-                .process_ingress(&packets, payload)
-                .unwrap();
+            runtime.process_ingress(&packets, payload).unwrap();
         }
         assert_eq!(runtime.stats().jobs_pending, 0);
     }
