@@ -6,12 +6,10 @@ pub(super) const MAX_MQTT_PAYLOAD_BYTES: usize = 16 * 1_024;
 const MAX_PACKET_HEX_CHARS: usize = 1_024;
 
 pub(super) struct IngressEntry {
-    pub(super) id: u64,
     pub(super) topic: String,
     pub(super) payload: Vec<u8>,
     pub(super) received_at: u64,
     pub(super) expires_at: u64,
-    pub(super) processing: bool,
     pub(super) attempts: u8,
     pub(super) retry_at: tokio::time::Instant,
 }

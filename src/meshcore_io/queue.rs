@@ -18,7 +18,6 @@ pub struct QueueStats {
 pub enum JobAdmission {
     Enqueued,
     Duplicate,
-    Cooldown,
     CapacityRejected,
 }
 
@@ -31,21 +30,17 @@ pub(super) enum JobStatus {
 
 #[derive(Clone)]
 pub(super) struct JobRow {
-    pub(super) id: u64,
     pub(super) job: UploadJob,
     pub(super) status: JobStatus,
     pub(super) next_attempt_at: u64,
     pub(super) attempt_count: u32,
 }
 
-#[derive(Clone, Default)]
 pub(super) struct NodeState {
-    pub(super) cooldown_until: Option<u64>,
-    pub(super) accepted_timestamp: Option<u32>,
-    pub(super) accepted_expires_at: Option<u64>,
+    pub(super) accepted_timestamp: u32,
+    pub(super) accepted_expires_at: u64,
 }
 
 pub(super) fn node_state_live(state: &NodeState, now: u64) -> bool {
-    state.cooldown_until.is_some_and(|value| value > now)
-        || state.accepted_expires_at.is_some_and(|value| value > now)
+    state.accepted_expires_at > now
 }
