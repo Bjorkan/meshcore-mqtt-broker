@@ -386,6 +386,26 @@ async fn observer_connect_v5(port: u16, client_id: &str, username: &str, token: 
     socket
 }
 
+async fn retained_qos1_v5(socket: &mut Socket, topic: &str, payload: &[u8], expiry: Option<u32>) -> u8 {
+    let mut body = Vec::new();
+    put_utf8(&mut body, topic);
+    body.extend(7u16.to_be_bytes());
+    if let Some(seconds) = expiry {
+        body.extend([5, 0x02]);
+        body.extend(seconds.to_be_bytes());
+    } else {
+        body.push(0);
+    }
+    body.extend_from_slice(payload);
+    socket.send(Message::Binary(packet(0x33, body).into())).await.unwrap();
+    let ack = read_packet(socket).await;
+    assert_eq!(ack[0], 0x40);
+    let (_, offset) = decode_remaining(&ack[1..]);
+    let body = &ack[1 + offset..];
+    assert_eq!(&body[..2], &7u16.to_be_bytes());
+    body.get(2).copied().unwrap_or(0)
+}
+
 fn mqtt_publish_v5_qos0(topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
     let mut body = Vec::new();
     put_utf8(&mut body, topic);
@@ -1502,6 +1522,96 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     .await;
     assert_eq!(subscribe(&mut new_late, 1, &topic).await, 0);
     assert_no_packet(&mut new_late).await;
+}
+
+#[tokio::test]
+async fn mqtt5_retained_expiry_is_explicit_on_the_wire() {
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let mut socket = observer_connect_v5(broker.port, "expiry-owner", &format!("v1_{key}"), &token).await;
+    let persistent = format!("meshcore/STO/{key}/status");
+    let expires = format!("meshcore/STO/{key}/neighbors");
+    let payload = format!(r#"{{"origin_id":"{key}"}}"#);
+    assert_eq!(retained_qos1_v5(&mut socket, &persistent, payload.as_bytes(), None).await, 0);
+    assert_eq!(retained_qos1_v5(&mut socket, &expires, payload.as_bytes(), Some(1)).await, 0);
+    let (entries, _) = broker.scx.extends.retain().await.get_all_paginated(0, 10).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    for (topic, _, deadline) in entries {
+        let topic = <rmqtt::types::TopicName as AsRef<str>>::as_ref(&topic);
+        assert_eq!(deadline.is_some(), topic == expires);
+    }
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if broker.scx.extends.retain().await.count().await == 1 { break; }
+            sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("explicit MQTT 5 retained expiry was not honored");
+    let mut subscriber = connect(broker.port, "expiry-late", "full", broker.password.as_str()).await;
+    assert_eq!(subscribe(&mut subscriber, 1, &persistent).await, 0);
+    assert_eq!(decode_publish(&read_packet(&mut subscriber).await).1, payload.as_bytes());
+    assert_eq!(subscribe(&mut subscriber, 2, &expires).await, 0);
+    assert_no_packet(&mut subscriber).await;
+}
+
+#[tokio::test]
+async fn retained_quota_rejects_mqtt5_without_disconnect_and_recovers_after_clear() {
+    use rmqtt::types::{TopicFilter, TopicName};
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let mut socket = observer_connect_v5(broker.port, "quota-owner", &username, &token).await;
+    let prefix = format!("meshcore/STO/{key}/telemetry");
+    let initial = format!("{prefix}/fill0000");
+    let payload = format!(r#"{{"origin_id":"{key}","data":"{}"}}"#, "x".repeat(7800));
+    assert_eq!(retained_qos1_v5(&mut socket, &initial, payload.as_bytes(), None).await, 0);
+    // Fill the real production budget through the store so the wire test
+    // exercises quota without hundreds of sequential network round trips.
+    let rejected_topic = {
+        let store = broker.scx.extends.retain().await;
+        let template = store.get(&TopicFilter::from(initial.clone())).await.unwrap().pop().unwrap().1;
+        let mut rejected = None;
+        for index in 1..=1024 {
+            let topic = TopicName::from(format!("{prefix}/fill{index:04}"));
+            let mut value = template.clone();
+            value.publish.topic = topic.clone();
+            if store.set(&topic, value, None).await.is_err() {
+                rejected = Some(topic.to_string());
+                break;
+            }
+        }
+        rejected.expect("the production per-observer byte budget should be reached")
+    };
+    assert_eq!(retained_qos1_v5(&mut socket, &rejected_topic, payload.as_bytes(), None).await, 0x97);
+    // Previous state survives, and a clear is legal at full capacity.
+    assert_eq!(broker.scx.extends.retain().await.get(&TopicFilter::from(initial.clone())).await.unwrap().len(), 1);
+    assert_eq!(retained_qos1_v5(&mut socket, &initial, b"", None).await, 0);
+    assert_eq!(retained_qos1_v5(&mut socket, &rejected_topic, payload.as_bytes(), None).await, 0);
+    let retained = broker.scx.extends.retain().await.get(&TopicFilter::from(rejected_topic)).await.unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].1.publish.payload.as_ref(), payload.as_bytes());
+}
+
+#[tokio::test]
+async fn observer_connect_rejects_nonzero_will_delay() {
+    let broker = start_broker().await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let payload = format!(r#"{{"origin_id":"{key}","status":"offline"}}"#);
+    let mut body = vec![0, 4, b'M', b'Q', b'T', b'T', 5, 0xe6, 0, 30];
+    body.extend([5, 0x11, 0, 0, 0, 60]);
+    put_utf8(&mut body, "delayed-will");
+    body.extend([5, 0x18, 0, 0, 0, 5]);
+    put_utf8(&mut body, &topic);
+    put_bytes(&mut body, payload.as_bytes());
+    put_utf8(&mut body, &username);
+    put_bytes(&mut body, token.as_bytes());
+    let mut socket = websocket(broker.port).await;
+    socket.send(Message::Binary(packet(0x10, body).into())).await.unwrap();
+    let ack = read_packet(&mut socket).await;
+    assert_eq!(ack[0], 0x20);
+    assert_eq!(ack[3], 0x87);
+    assert_eq!(broker.handler.observer_count(), 0);
 }
 
 #[tokio::test]

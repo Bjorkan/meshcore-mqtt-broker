@@ -138,3 +138,5 @@ Before promotion:
 - Run the documented locked Rust suite, dependency policy and image scans/smoke tests for the final commit. Record results. Validate rollback by restoring the prior image and compatible private configuration. Remote retained values are independent and are not removed by rollback.
 
 Promote only after all applicable checks have evidence. Roll back on ACL violations, unexpected data export, memory growth, repeated process crashes or unaccepted data loss. For a public service, restrict unauthenticated status access to trusted monitoring clients at the proxy.
+
+The broker now has a total 4096-session limit including offline state, a bounded RMQTT session mailbox and a five-minute maximum offline lifetime. Include slow subscribers and offline-session churn in the load test; record memory at steady state. A count bound is not a measured RSS limit.

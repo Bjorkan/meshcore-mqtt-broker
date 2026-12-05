@@ -31,3 +31,5 @@ Run the root locked validation suite when modifying integration tests; see [deve
   as the expected production error response.
 - For security regressions, where practical prove the test fails with the targeted guard disabled or on the prior implementation. Restore the guard before committing. Prefer deterministic inputs and targeted unit tests; keep real MQTT
   and HTTP wire tests for contracts that cannot be verified by a mock.
+
+Retained expiry and quota tests must send real MQTT 5 PUBLISH packets (negative Quota Exceeded ACK, successful clear and retry). Test session capacity including a confirmed offline session, mailbox saturation across sender clones and rejection of nonzero observer Will Delay.

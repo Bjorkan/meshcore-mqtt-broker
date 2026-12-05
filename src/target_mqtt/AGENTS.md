@@ -16,3 +16,5 @@ and preserve the independently persistent remote broker boundary.
   `tests/target_network.rs` for connection or forwarding changes.
 
 The optional sender is the sole admission gate; no separate stopping flag. Shutdown closes admission before draining; the worker may continue sending existing work while the sink is connected. Count abandoned pending messages after abort/join. Expose pending depth via `/status`.
+
+Default exact status/packets/neighbors leaf matching is case-insensitive for compatibility; preserve the original topic. Never implicitly export reserved roots.

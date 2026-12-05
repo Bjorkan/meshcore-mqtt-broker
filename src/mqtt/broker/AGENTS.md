@@ -23,3 +23,5 @@ Follow the parent [MQTT instructions](../AGENTS.md) and [broker implementation g
 Run the locked unit suite and real `tests/broker_core.rs` tests. Preserve MQTT 3.1.1 and 5 handshake failures, generation takeover, denied Wills, cross-account QoS 1/2 session state, retained replay/clear/expiry, resource limits, named policies, property stripping and fail-closed redaction. Test pre-enqueue filtering separately from the final gate. If vendor behavior changes, regenerate and verify the RMQTT patch as described in the root instructions.
 
 Pass the authenticated exact connection generation to MeshCore.io on both ordinary PUBLISH and accepted Last Wills; the integration must not reuse radio settings across connections or IATAs.
+
+Compare exact `Id` values directly for observer ownership; schedule at most one denial-close task per generation. Keep the listener's implicit expiry disabled and preserve explicit MQTT 5 expiry, bounded RMQTT sessions/mailbox, and typed retained quota rejection. Nonzero observer Will Delay is rejected at CONNECT; zero is immediate. Do not retain historical ownership for delayed Wills.
