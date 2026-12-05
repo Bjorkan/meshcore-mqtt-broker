@@ -9,7 +9,7 @@ This module contains synchronous decisions. It receives `Config`, `Principal`, a
 | [topics.rs](topics.rs) | `MeshcoreTopic`, `parse_meshcore_topic`, `normalized_topic`, protected root classification |
 | [publish.rs](publish.rs) | `AllowedPublish`, `authorize_publish_with_retain`, observer and command checks |
 | [subscribe.rs](subscribe.rs) | `authorize_subscribe` |
-| [delivery.rs](delivery.rs) | `route_allows`, `delivery_allows` and `recipient_allows` |
+| [delivery.rs](delivery.rs) | `delivery_allows` and `recipient_allows` |
 | [mod.rs](mod.rs) | Public API, denial helpers and policy tests |
 
 ## Ingress
@@ -24,7 +24,7 @@ This module contains synchronous decisions. It receives `Config`, `Principal`, a
 
 `authorize_subscribe` permits ordinary valid filters for subscribers with a read grant. It restricts observers to own error/command filters and checks ownership. Successful SUBACK does not establish a data entitlement.
 
-`recipient_allows` applies full concrete-topic checks (canonical shape, configured IATA, broker source for errors, protected roots, actual principal and current observer ownership). Earlier route_allows/delivery_allows omit source/config information unavailable at that stage. Never use early routing as the final gate.
+`recipient_allows` applies full concrete-topic checks (canonical shape, configured IATA, broker source for errors, protected roots, actual principal and current observer ownership). Earlier `delivery_allows` omits source/config information unavailable at that stage. Always supply the actual observer ownership boolean. Never use early routing as the final gate. Pass the incoming RETAIN bit explicitly to publish authorization.
 
 Compiled `AccessPolicy` and `Projection` are owned by [config](../../config/README.md). Payload redaction is applied by the broker adapter only after recipient authorization. Errors drop the recipient copy rather than falling back to original bytes.
 

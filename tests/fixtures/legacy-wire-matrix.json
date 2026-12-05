@@ -87,7 +87,7 @@
       "category": "acl",
       "legacyExpectation": "LIMITED receives projected packet and neighbor fields",
       "rustResult": "LIMITED receives projected packet and neighbor fields",
-      "test": "retained_neighbors_are_filtered_per_role_without_mutating_stored_payload"
+      "test": "retained_neighbors_are_filtered_per_policy_without_mutating_stored_payload"
     },
     {
       "id": "last-will-authorization",

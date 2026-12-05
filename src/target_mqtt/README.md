@@ -19,6 +19,8 @@ The optional bridge forwards accepted observer telemetry to an independent broke
 
 The worker calls publish with a five-second timeout; successful outgoing writes increment success, failures increment dropped. A write callback is not a remote acknowledgement (QoS 0).
 
+`TargetStatus` contains only the four fields used by the HTTP status response: enabled, connected, dropped messages and successful messages. `TargetBridge` retains no redundant destination URL, client ID or credential-bearing configuration after constructing its sink. All publish callers pass the original retain bit explicitly.
+
 ## Completion tracking
 
 Rumqttc `Outgoing::Publish` does not identify the originating QoS 0 request. `WriteTracker` stores `VecDeque<(write ID, oneshot sender)>`; serialized submission registers a completion before handing a request to rumqttc. The eventloop resolves completions in order. Failed submission removes its own ID; connection errors drain outstanding completions. Preserve this pairing and ordering when modifying concurrency.
