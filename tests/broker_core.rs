@@ -712,15 +712,7 @@ async fn last_wills_follow_acl_takeover_and_neighbor_retention_contracts() {
 async fn stale_status_last_will_has_no_subscriber_target_or_meshcore_effect() {
     let sink = Arc::new(RecordingTarget::default());
     sink.connected.store(true, Ordering::Release);
-    let target = TargetBridge::with_sink(
-        TargetMqttConfig {
-            enabled: true,
-            url: "mqtt://target.invalid:1883".into(),
-            ..Default::default()
-        },
-        "will-stale-target".into(),
-        sink.clone(),
-    );
+    let target = TargetBridge::with_sink(sink.clone());
     let meshcore = MeshcoreIoRuntime::with_poster(
         MeshcoreIoConfig {
             enabled: true,
