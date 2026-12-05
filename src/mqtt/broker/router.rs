@@ -57,9 +57,7 @@ impl Router for PolicyRouter {
                     return false;
                 };
                 let is_owner = match &principal {
-                    Principal::Publisher { public_key } => {
-                        self.ownership.is_owner(public_key, id)
-                    }
+                    Principal::Publisher { public_key } => self.ownership.is_owner(public_key, id),
                     _ => true,
                 };
                 delivery_allows(&principal, topic, is_owner)

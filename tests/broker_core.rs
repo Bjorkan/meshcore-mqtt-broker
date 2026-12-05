@@ -1469,9 +1469,22 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
     let replay = read_packet(&mut late).await;
     assert_eq!(replay[0] & 1, 1);
     assert_eq!(decode_publish(&replay).1, payload.as_bytes());
-    let (entries, _) = broker.scx.extends.retain().await.get_all_paginated(0, 10).await.unwrap();
-    let stored = entries.iter().find(|row| row.0.as_ref() == topic.as_str()).unwrap();
-    assert!(stored.2.is_none(), "wire PUBLISH without expiry must not get a deadline");
+    let (entries, _) = broker
+        .scx
+        .extends
+        .retain()
+        .await
+        .get_all_paginated(0, 10)
+        .await
+        .unwrap();
+    let stored = entries
+        .iter()
+        .find(|row| row.0.as_ref() == topic.as_str())
+        .unwrap();
+    assert!(
+        stored.2.is_none(),
+        "wire PUBLISH without expiry must not get a deadline"
+    );
 
     // No durable database: a new broker process has an empty retained store.
     drop(broker);

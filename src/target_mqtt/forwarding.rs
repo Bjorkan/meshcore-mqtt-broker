@@ -234,7 +234,10 @@ fn should_forward_to_target(public_key: &str, topic: &str, extensions: bool) -> 
     {
         return false;
     }
-    extensions || ["status", "packets", "neighbors"].iter().any(|leaf| subtopic.eq_ignore_ascii_case(leaf))
+    extensions
+        || ["status", "packets", "neighbors"]
+            .iter()
+            .any(|leaf| subtopic.eq_ignore_ascii_case(leaf))
 }
 
 #[cfg(test)]

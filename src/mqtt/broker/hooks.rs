@@ -150,9 +150,7 @@ impl MeshcoreHandler {
             return false;
         };
         let owns = match &principal {
-            Principal::Publisher { public_key } => {
-                self.observers.is_owner(public_key, id)
-            }
+            Principal::Publisher { public_key } => self.observers.is_owner(public_key, id),
             _ => true,
         };
         recipient_allows(
@@ -174,9 +172,7 @@ impl MeshcoreHandler {
             return DeliveryDecision::Drop;
         };
         let owns = match &principal {
-            Principal::Publisher { public_key } => {
-                self.observers.is_owner(public_key, id)
-            }
+            Principal::Publisher { public_key } => self.observers.is_owner(public_key, id),
             _ => true,
         };
         let topic = publish.topic.as_ref();
@@ -243,10 +239,18 @@ impl Handler for MeshcoreHandler {
                     .auth
                     .authenticate(&info.id().to_string(), username, password, now)
                 {
-                    Ok(Principal::Publisher { .. }) if info.last_will().and_then(|will| will.will_delay_interval()).is_some_and(|delay| !delay.is_zero()) => {
+                    Ok(Principal::Publisher { .. })
+                        if info
+                            .last_will()
+                            .and_then(|will| will.will_delay_interval())
+                            .is_some_and(|delay| !delay.is_zero()) =>
+                    {
                         // Delayed observer Wills cannot safely outlive ownership.
                         tracing::warn!(client = %info.id(), "observer Will Delay is unsupported");
-                        (false, Some(HookResult::AuthResult(AuthResult::NotAuthorized)))
+                        (
+                            false,
+                            Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
+                        )
                     }
                     Ok(_) => {
                         tracing::info!(client = %info.id(), "client authenticated");
