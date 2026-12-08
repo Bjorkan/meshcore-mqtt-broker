@@ -85,35 +85,38 @@ mod tests {
     #[test]
     fn activation_replaces_and_returns_the_previous_generation_atomically() {
         let registry = ObserverRegistry::default();
+        let first = id("a-conn");
         assert_eq!(registry.len(), 0);
         // First activation installs the owner and displaces nobody.
-        assert!(registry.activate("KEY", &id("a-conn")).is_none());
-        assert!(registry.is_owner("KEY", &id("a-conn")));
+        assert!(registry.activate("KEY", &first).is_none());
+        assert!(registry.is_owner("KEY", &first));
         assert_eq!(registry.len(), 1);
+        let second = id("b-conn");
         // The second activation atomically displaces the first: the
         // returned generation is exactly the one to disconnect, and the
         // registry already names the newcomer.
-        let displaced = registry.activate("KEY", &id("b-conn"));
-        assert_eq!(displaced, Some(id("a-conn")));
-        assert!(registry.is_owner("KEY", &id("b-conn")));
-        assert!(!registry.is_owner("KEY", &id("a-conn")));
+        let displaced = registry.activate("KEY", &second);
+        assert_eq!(displaced.as_ref(), Some(&first));
+        assert!(registry.is_owner("KEY", &second));
+        assert!(!registry.is_owner("KEY", &first));
         assert_eq!(registry.len(), 1);
     }
 
     #[test]
     fn release_only_removes_the_exact_generation() {
         let registry = ObserverRegistry::default();
-        registry.activate("KEY", &id("a-conn"));
+        let first = id("a-conn");
+        registry.activate("KEY", &first);
         // A stale generation cannot remove the current owner.
         assert!(!registry.release("KEY", &id("stale-conn")));
-        assert!(registry.is_owner("KEY", &id("a-conn")));
+        assert!(registry.is_owner("KEY", &first));
         // Unknown keys and exact-match removals behave.
-        assert!(!registry.release("MISSING", &id("a-conn")));
-        assert!(registry.release("KEY", &id("a-conn")));
-        assert!(!registry.is_owner("KEY", &id("a-conn")));
+        assert!(!registry.release("MISSING", &first));
+        assert!(registry.release("KEY", &first));
+        assert!(!registry.is_owner("KEY", &first));
         assert_eq!(registry.len(), 0);
         // Releasing twice is a safe no-op.
-        assert!(!registry.release("KEY", &id("a-conn")));
+        assert!(!registry.release("KEY", &first));
     }
 
     #[test]
