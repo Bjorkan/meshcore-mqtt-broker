@@ -24,6 +24,6 @@ Keep `completedUploads` compatible and expose accepted/rejected/dry-run separate
 
 Scope radio state to canonical IATA, public key and exact MQTT connection generation. Only a missing sample may retry for a late same-generation status. Follow the reference uploader's per-node terminal timestamp model; do not restore a separate MQTT-payload deduplication cache or an ingress capacity-retry mechanism.
 
-Use monotonic time for retry deadlines. Cache entries are only size-bounded; terminal rejections and dry-run advance the same timestamp history as successful uploads, but exhausted transient retries do not. Keep ingress separate from HTTP workers so endpoint latency does not block radio processing.
+Use monotonic time for retry deadlines and the 72-hour advert watermark window. Check watermark age on admission; do not add a cleanup worker. Both caches still have size limits. Terminal rejections and dry-run advance the same timestamp history as successful uploads, but exhausted transient retries do not. Keep ingress separate from HTTP workers so endpoint latency does not block radio processing.
 
 Use strict Ed25519 verification for ADVERTs; keep weak-key rejection covered by a regression.

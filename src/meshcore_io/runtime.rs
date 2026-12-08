@@ -21,6 +21,8 @@ use tokio::time::Instant;
 const MAX_INGRESS_ENTRIES: usize = 1_024;
 const MAX_OBSERVER_ENTRIES: usize = 10_000;
 const MAX_NODE_ENTRIES: usize = 50_000;
+// Bound how long a corrected device clock can be held back by an old timestamp.
+const ADVERT_HISTORY_TTL: Duration = Duration::from_secs(72 * 60 * 60);
 const MAX_INGRESS_ATTEMPTS: u8 = 5;
 /// Delay ingress retries so later status messages can supply missing radio state.
 const INGRESS_RETRY_DELAY_MS: u64 = 1_000;
@@ -44,7 +46,7 @@ struct RuntimeState {
     ingress: VecDeque<IngressEntry>,
     observer_radio: IndexMap<[u8; 32], RadioParams>,
     jobs: Vec<JobRow>,
-    node_state: IndexMap<String, u32>,
+    node_state: IndexMap<String, AdvertWatermark>,
     ingress_in_flight: bool,
     accepted_uploads: u64,
     rejected_uploads: u64,
@@ -53,6 +55,11 @@ struct RuntimeState {
     dropped_uploads: u64,
     capacity_rejected_uploads: u64,
 }
+struct AdvertWatermark {
+    timestamp: u32,
+    expires_at: Instant,
+}
+
 impl RuntimeState {
     fn drop_ingress(&mut self, reason: &str) {
         self.ingress_dropped += 1;
@@ -319,10 +326,13 @@ impl MeshcoreIoRuntime {
         if state
             .node_state
             .get(&job.node_public_key)
-            .is_some_and(|timestamp| {
-                *timestamp >= job.advert_timestamp
-                    || job.advert_timestamp
-                        < timestamp.saturating_add(self.inner.config.min_reupload_seconds as u32)
+            .is_some_and(|watermark| {
+                now < watermark.expires_at
+                    && (watermark.timestamp >= job.advert_timestamp
+                        || job.advert_timestamp
+                            < watermark
+                                .timestamp
+                                .saturating_add(self.inner.config.min_reupload_seconds as u32))
             })
         {
             return JobAdmission::Duplicate;
@@ -432,9 +442,13 @@ impl MeshcoreIoRuntime {
         // advert, not just remote acceptance. Transient exhaustion is not
         // terminal and does not advance this timestamp.
         state.node_state.shift_remove(&job.node_public_key);
-        state
-            .node_state
-            .insert(job.node_public_key.clone(), job.advert_timestamp);
+        state.node_state.insert(
+            job.node_public_key.clone(),
+            AdvertWatermark {
+                timestamp: job.advert_timestamp,
+                expires_at: Instant::now() + ADVERT_HISTORY_TTL,
+            },
+        );
         while state.node_state.len() > MAX_NODE_ENTRIES {
             state.node_state.shift_remove_index(0);
         }
@@ -716,6 +730,42 @@ mod tests {
         }
         assert_eq!(runtime.stats().accepted_uploads, 0);
         assert_eq!(runtime.stats().completed_uploads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn corrected_advert_clock_recovers_after_the_monotonic_history_window() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let mut future_dated = job('1');
+        future_dated.advert_timestamp = 2_000_000_000;
+        runtime.finish_completed(&future_dated, PosterResult::Accepted);
+
+        let corrected = job('1');
+        assert_eq!(
+            runtime.admit_job(corrected.clone()),
+            JobAdmission::Duplicate
+        );
+        tokio::time::advance(ADVERT_HISTORY_TTL - Duration::from_secs(1)).await;
+        assert_eq!(
+            runtime.admit_job(corrected.clone()),
+            JobAdmission::Duplicate
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(runtime.admit_job(corrected.clone()), JobAdmission::Enqueued);
+        assert_eq!(
+            runtime.admit_job(corrected.clone()),
+            JobAdmission::Duplicate
+        );
+
+        let row = runtime.claim_job().expect("corrected advert is eligible");
+        runtime.finish_completed(&row.job, PosterResult::Accepted);
+        assert_eq!(runtime.admit_job(corrected), JobAdmission::Duplicate);
     }
 
     #[test]
