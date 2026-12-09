@@ -6,7 +6,7 @@ Collect device status, packets and neighbor information from authenticated MeshC
 
 You can run your own instance on a server or home lab using Docker. No database is required.
 
-## Projects using this broker
+## Currently in use by:
 
 - [Meshat.se](https://meshat.se/) ([MeshCore MQTT instance](https://meshcore-mqtt.meshat.se))
 - [Greater Boston Mesh](https://bostonme.sh/)
