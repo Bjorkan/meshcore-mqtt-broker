@@ -4,12 +4,11 @@ mod notifications;
 mod observer;
 mod retained;
 mod router;
-mod status_guard;
 
 pub use heartbeat::{BROKER_HEARTBEAT_INTERVAL, HeartbeatPublisher};
 pub use hooks::MeshcoreHandler;
 pub use observer::ObserverRegistry;
-pub use retained::MemoryRetainStorage;
+pub use retained::{MemoryRetainStorage, RetainedStats};
 pub use router::PolicyRouter;
 
 /// A delayed disconnect or observer takeover targets one connection generation.

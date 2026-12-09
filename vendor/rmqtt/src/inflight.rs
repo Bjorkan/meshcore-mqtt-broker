@@ -144,6 +144,9 @@ pub struct OutInflight {
     interval: TimestampMillis,
     next: Arc<AtomicU16>,
     queues: OutQueues,
+    // Restored but not yet retransmitted entries form a prefix of queues.
+    // They reserve packet IDs but do not consume the new connection's credit.
+    resume_pending: usize,
     on_push_fn: Option<Arc<dyn OnEventFn>>,
     on_pop_fn: Option<Arc<dyn OnEventFn>>,
 }
@@ -164,6 +167,7 @@ impl OutInflight {
             interval,
             next: Arc::new(AtomicU16::new(1)),
             queues: OutQueues::default(),
+            resume_pending: 0,
             on_push_fn: None,
             on_pop_fn: None,
         }
@@ -207,7 +211,7 @@ impl OutInflight {
         if self.interval == 0 {
             return None;
         }
-        if let Some((_, m)) = self.queues.front() {
+        if let Some((_, m)) = self.queues.iter().nth(self.resume_pending) {
             let mut t = self.interval - (timestamp_millis() - m.update_time);
             if t < 1 {
                 t = 1;
@@ -216,19 +220,6 @@ impl OutInflight {
             return Some(Duration::from_millis(t as u64));
         }
         None
-    }
-
-    #[inline]
-    fn front_timeout(&self) -> bool {
-        if self.interval == 0 {
-            return false;
-        }
-        if let Some((_, m)) = self.queues.front() {
-            if m.timeout(self.interval) {
-                return true;
-            }
-        }
-        false
     }
 
     #[inline]
@@ -244,6 +235,7 @@ impl OutInflight {
     #[inline]
     pub fn pop_front(&mut self) -> Option<OutInflightMessage> {
         if let Some(msg) = self.queues.pop_front().map(|(_, m)| m) {
+            self.resume_pending = self.resume_pending.saturating_sub(1);
             if let Some(f) = self.on_pop_fn.as_ref() {
                 f();
             }
@@ -255,7 +247,27 @@ impl OutInflight {
 
     #[inline]
     pub fn pop_front_timeout(&mut self) -> Option<OutInflightMessage> {
-        if self.front_timeout() {
+        let (id, msg) = self.queues.iter().nth(self.resume_pending)?;
+        if !msg.timeout(self.interval) {
+            return None;
+        }
+        let id = *id;
+        self.remove(&id)
+    }
+
+    /// Restore the previous connection's inflight entries before ordinary delivery.
+    pub fn restore(&mut self, messages: Vec<OutInflightMessage>) {
+        for msg in messages {
+            if msg.publish.packet_id.is_some() {
+                self.push_back(msg);
+                self.resume_pending += 1;
+            }
+        }
+    }
+
+    /// Take one pending retransmission when the new connection has credit.
+    pub fn pop_resume(&mut self) -> Option<OutInflightMessage> {
+        if self.resume_pending > 0 && self.has_credit() {
             self.pop_front()
         } else {
             None
@@ -283,7 +295,9 @@ impl OutInflight {
 
     #[inline]
     pub fn remove(&mut self, packet_id: &PacketId) -> Option<OutInflightMessage> {
+        let pending = self.queues.iter().take(self.resume_pending).any(|(id, _)| id == packet_id);
         if let Some(msg) = self.queues.remove(packet_id) {
+            if pending { self.resume_pending -= 1; }
             if let Some(f) = self.on_pop_fn.as_ref() {
                 f();
             }
@@ -317,7 +331,7 @@ impl OutInflight {
 
     #[inline]
     pub fn has_credit(&self) -> bool {
-        (self.cap - self.queues.len()) > 0
+        self.queues.len() - self.resume_pending < self.cap
     }
 
     #[inline]

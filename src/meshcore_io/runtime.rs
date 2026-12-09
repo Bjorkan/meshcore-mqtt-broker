@@ -1,34 +1,31 @@
 use super::advert::{is_advert_packet, parse_verified_advert};
 use super::ingress::{
-    IngressEntry, IngressError, ObserverState, observer_identity, packet_candidate, relevant_topic,
+    IngressEntry, IngressError, MAX_MQTT_PAYLOAD_BYTES, packet_candidate, relevant_topic,
 };
 use super::poster::{HttpMeshcorePoster, format_error};
-use super::queue::{JobAdmission, JobRow, JobStatus, NodeState, QueueStats, node_state_live};
+use super::queue::{JobAdmission, JobRow, JobStatus, QueueStats};
 use super::radio::parse_radio_params;
-use super::types::{MeshcoreIoError, MeshcorePoster, PosterResult, UploadJob};
+use super::types::{MeshcoreIoError, MeshcorePoster, PosterResult, RadioParams, UploadJob};
 use crate::config::MeshcoreIoConfig;
 use indexmap::IndexMap;
-use rand::RngExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-const INGRESS_RETENTION_MS: u64 = 24 * 60 * 60 * 1_000;
-const OBSERVER_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
-const SEEN_ADVERT_TTL_MS: u64 = 72 * 60 * 60 * 1_000;
-const VALID_ADVERT_COOLDOWN_MS: u64 = 60 * 60 * 1_000;
-const MAX_INGRESS_DEDUP_ENTRIES: usize = 50_000;
+const MAX_INGRESS_ENTRIES: usize = 1_024;
 const MAX_OBSERVER_ENTRIES: usize = 10_000;
 const MAX_NODE_ENTRIES: usize = 50_000;
+// Bound how long a corrected device clock can be held back by an old timestamp.
+const ADVERT_HISTORY_TTL: Duration = Duration::from_secs(72 * 60 * 60);
 const MAX_INGRESS_ATTEMPTS: u8 = 5;
 /// Delay ingress retries so later status messages can supply missing radio state.
 const INGRESS_RETRY_DELAY_MS: u64 = 1_000;
-const STATE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct MeshcoreIoRuntime {
@@ -40,7 +37,6 @@ struct RuntimeInner {
     poster: Arc<dyn MeshcorePoster>,
     state: Mutex<RuntimeState>,
     notify: Notify,
-    shutdown: Notify,
     stopped: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -48,16 +44,31 @@ struct RuntimeInner {
 #[derive(Default)]
 struct RuntimeState {
     ingress: VecDeque<IngressEntry>,
-    dedup: IndexMap<[u8; 32], u64>,
-    observer_radio: IndexMap<String, ObserverState>,
+    observer_radio: IndexMap<[u8; 32], RadioParams>,
     jobs: Vec<JobRow>,
-    node_state: IndexMap<String, NodeState>,
-    next_ingress_id: u64,
-    next_job_id: u64,
-    completed_uploads: u64,
+    node_state: IndexMap<String, AdvertWatermark>,
+    ingress_in_flight: bool,
+    accepted_uploads: u64,
+    rejected_uploads: u64,
+    dry_run_uploads: u64,
+    ingress_dropped: u64,
     dropped_uploads: u64,
     capacity_rejected_uploads: u64,
 }
+struct AdvertWatermark {
+    timestamp: u32,
+    expires_at: Instant,
+}
+
+impl RuntimeState {
+    fn drop_ingress(&mut self, reason: &str) {
+        self.ingress_dropped += 1;
+        if self.ingress_dropped.is_power_of_two() {
+            tracing::warn!(drops = self.ingress_dropped, reason = %format_error(reason), "MeshCore.io ingress dropped");
+        }
+    }
+}
+
 impl MeshcoreIoRuntime {
     pub fn start(config: MeshcoreIoConfig) -> Result<Option<Self>, MeshcoreIoError> {
         if !config.enabled {
@@ -78,19 +89,11 @@ impl MeshcoreIoRuntime {
                 poster,
                 state: Mutex::new(RuntimeState::default()),
                 notify: Notify::new(),
-                shutdown: Notify::new(),
                 stopped: AtomicBool::new(false),
                 tasks: Mutex::new(Vec::new()),
             }),
         };
         if start_workers {
-            let cleanup = runtime.clone();
-            runtime
-                .inner
-                .tasks
-                .lock()
-                .unwrap()
-                .push(tokio::spawn(async move { cleanup.cleanup_loop().await }));
             let ingress = runtime.clone();
             runtime
                 .inner
@@ -111,44 +114,36 @@ impl MeshcoreIoRuntime {
         runtime
     }
 
-    pub fn offer_publish(&self, topic: &str, payload: &[u8]) {
+    /// Accept only publications already authorized by the broker hooks.
+    pub(crate) fn offer_publish(&self, generation: &str, topic: &str, payload: &[u8]) {
         if self.inner.stopped.load(Ordering::Acquire) || !relevant_topic(topic) {
             return;
         }
-        let now = now_ms();
-        let digest: [u8; 32] = Sha256::new()
-            .chain_update(topic.as_bytes())
-            .chain_update([0])
-            .chain_update(payload)
-            .finalize()
-            .into();
-        let mut state = self.inner.state.lock().unwrap();
-        let max_ingress = 10_000.max(self.inner.config.max_queued_uploads.saturating_mul(20));
-        if state.ingress.len() >= max_ingress {
-            tracing::warn!(topic, "MeshCore.io ingress full; message dropped");
+        // Retained clears contain no integration work.
+        if payload.is_empty() {
             return;
         }
-        if let Some(expires) = state.dedup.get(&digest).copied() {
-            if expires > now {
-                return;
-            }
-            state.dedup.shift_remove(&digest);
+        if payload.len() > MAX_MQTT_PAYLOAD_BYTES {
+            self.inner
+                .state
+                .lock()
+                .unwrap()
+                .drop_ingress("payload too large");
+            return;
         }
-        state
-            .dedup
-            .insert(digest, now + self.inner.config.ingress_dedup_ms);
-        while state.dedup.len() > MAX_INGRESS_DEDUP_ENTRIES {
-            state.dedup.shift_remove_index(0);
+        let radio_scope = radio_scope(topic, generation);
+        let mut state = self.inner.state.lock().unwrap();
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return;
         }
-        state.next_ingress_id += 1;
-        let id = state.next_ingress_id;
+        if state.ingress.len() + state.ingress_in_flight as usize >= MAX_INGRESS_ENTRIES {
+            state.drop_ingress("queue full");
+            return;
+        }
         state.ingress.push_back(IngressEntry {
-            id,
             topic: topic.into(),
             payload: payload.to_vec(),
-            received_at: now,
-            expires_at: now + INGRESS_RETENTION_MS,
-            processing: false,
+            radio_scope,
             attempts: 0,
             retry_at: tokio::time::Instant::now(),
         });
@@ -157,14 +152,9 @@ impl MeshcoreIoRuntime {
     }
 
     pub fn stats(&self) -> QueueStats {
-        let now = now_ms();
         let state = self.inner.state.lock().unwrap();
         QueueStats {
-            ingress_pending: state
-                .ingress
-                .iter()
-                .filter(|row| row.expires_at > now)
-                .count(),
+            ingress_pending: state.ingress.len() + state.ingress_in_flight as usize,
             jobs_pending: state
                 .jobs
                 .iter()
@@ -180,22 +170,15 @@ impl MeshcoreIoRuntime {
                 .iter()
                 .filter(|row| row.status == JobStatus::Retry)
                 .count(),
-            dedup_entries: state
-                .dedup
-                .values()
-                .filter(|expires| **expires > now)
-                .count(),
-            observer_entries: state
-                .observer_radio
-                .values()
-                .filter(|row| row.expires_at > now)
-                .count(),
-            node_entries: state
-                .node_state
-                .values()
-                .filter(|row| node_state_live(row, now))
-                .count(),
-            completed_uploads: state.completed_uploads,
+            observer_entries: state.observer_radio.len(),
+            node_entries: state.node_state.len(),
+            completed_uploads: state.accepted_uploads
+                + state.rejected_uploads
+                + state.dry_run_uploads,
+            accepted_uploads: state.accepted_uploads,
+            rejected_uploads: state.rejected_uploads,
+            dry_run_uploads: state.dry_run_uploads,
+            ingress_dropped: state.ingress_dropped,
             dropped_uploads: state.dropped_uploads,
             capacity_rejected_uploads: state.capacity_rejected_uploads,
         }
@@ -205,9 +188,10 @@ impl MeshcoreIoRuntime {
         if self.inner.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.inner.notify.notify_waiters();
-        self.inner.shutdown.notify_waiters();
         let tasks = std::mem::take(&mut *self.inner.tasks.lock().unwrap());
+        for task in &tasks {
+            task.abort();
+        }
         for task in tasks {
             let _ = task.await;
         }
@@ -215,167 +199,112 @@ impl MeshcoreIoRuntime {
 
     async fn ingress_loop(self) {
         while !self.inner.stopped.load(Ordering::Acquire) {
-            let claimed = {
-                let now = now_ms();
+            let instant = Instant::now();
+            let entry = {
                 let mut state = self.inner.state.lock().unwrap();
-                state
-                    .ingress
-                    .iter_mut()
-                    .find(|row| {
-                        !row.processing
-                            && row.expires_at > now
-                            && row.retry_at <= tokio::time::Instant::now()
-                    })
-                    .map(|row| {
-                        row.processing = true;
-                        (
-                            row.id,
-                            row.topic.clone(),
-                            row.payload.clone(),
-                            row.received_at,
-                        )
-                    })
+                let index = state.ingress.iter().position(|row| row.retry_at <= instant);
+                let entry = index.and_then(|index| state.ingress.remove(index));
+                state.ingress_in_flight = entry.is_some();
+                entry
             };
-            let Some((id, topic, payload, received_at)) = claimed else {
+            let Some(mut entry) = entry else {
                 tokio::select! {
                     _ = self.inner.notify.notified() => {}
-                    _ = self.inner.shutdown.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
                 continue;
             };
-            let result = self.process_ingress(&topic, &payload, received_at);
+            // Only this task processes ingress. Move the entry out instead of
+            // cloning a payload and looking it up later by a synthetic ID.
+            let result =
+                self.process_ingress_with_scope(&entry.topic, &entry.payload, entry.radio_scope);
             let mut state = self.inner.state.lock().unwrap();
-            let Some(index) = state.ingress.iter().position(|row| row.id == id) else {
-                continue;
-            };
+            state.ingress_in_flight = false;
             match result {
-                Ok(()) => {
-                    state.ingress.remove(index);
-                }
+                Ok(()) => {}
                 Err(reason) if reason.retryable() => {
-                    let row = &mut state.ingress[index];
-                    row.processing = false;
-                    row.attempts += 1;
-                    if row.attempts >= MAX_INGRESS_ATTEMPTS {
-                        let topic = row.topic.clone();
-                        state.ingress.remove(index);
-                        tracing::warn!(
-                            topic,
-                            "MeshCore.io ingress entry dropped after {MAX_INGRESS_ATTEMPTS} attempts"
-                        );
+                    entry.attempts += 1;
+                    if entry.attempts >= MAX_INGRESS_ATTEMPTS {
+                        state.drop_ingress("radio status not received");
                     } else {
-                        // Back off so a status message arriving shortly after
-                        // its packet has time to be processed first.
-                        row.retry_at = tokio::time::Instant::now()
+                        entry.retry_at = tokio::time::Instant::now()
                             + Duration::from_millis(INGRESS_RETRY_DELAY_MS);
+                        state.ingress.push_back(entry);
                     }
                 }
-                Err(reason) => {
-                    state.ingress.remove(index);
-                    tracing::warn!(topic, reason = %format_error(&reason.to_string()), "MeshCore.io ingress entry dropped permanently");
-                }
+                Err(reason) => state.drop_ingress(&reason.to_string()),
             }
         }
     }
 
-    async fn cleanup_loop(self) {
-        let mut interval = tokio::time::interval(STATE_SWEEP_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Tokio intervals tick immediately once. Consume that tick so the
-        // first cleanup is periodic rather than racing startup inserts.
-        interval.tick().await;
-        loop {
-            if self.inner.stopped.load(Ordering::Acquire) {
-                return;
-            }
-            tokio::select! {
-                _ = interval.tick() => {
-                    let wait_started = std::time::Instant::now();
-                    let mut state = self.inner.state.lock().unwrap();
-                    let lock_wait = wait_started.elapsed();
-                    let sweep_started = std::time::Instant::now();
-                    let before = state.ingress.len()
-                        + state.dedup.len()
-                        + state.observer_radio.len()
-                        + state.node_state.len();
-                    sweep_state(&mut state, now_ms());
-                    let after = state.ingress.len()
-                        + state.dedup.len()
-                        + state.observer_radio.len()
-                        + state.node_state.len();
-                    drop(state);
-                    tracing::debug!(
-                        lock_wait_us = lock_wait.as_micros() as u64,
-                        lock_held_us = sweep_started.elapsed().as_micros() as u64,
-                        removed = before.saturating_sub(after),
-                        remaining = after,
-                        "MeshCore.io state sweep completed"
-                    );
-                }
-                _ = self.inner.shutdown.notified() => return,
-            }
-        }
+    #[cfg(test)]
+    fn process_ingress(&self, topic: &str, payload: &[u8]) -> Result<(), IngressError> {
+        self.process_ingress_with_scope(topic, payload, radio_scope(topic, "test-generation"))
     }
 
-    fn process_ingress(
+    fn process_ingress_with_scope(
         &self,
         topic: &str,
         payload: &[u8],
-        received_at: u64,
+        radio_scope: [u8; 32],
     ) -> Result<(), IngressError> {
-        let subtopic = topic.split('/').nth(3).unwrap_or_default();
+        // offer_publish admitted an exact status/packets topic after broker
+        // authentication and ACL. Do not derive identity from the JSON again.
+        let mut parts = topic.splitn(4, '/');
+        let (Some("meshcore"), Some(_), Some(_), Some(subtopic)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(IngressError::UnknownTopic);
+        };
         if subtopic == "status" {
-            self.remember_status(topic, payload, received_at);
+            self.remember_status(radio_scope, payload);
             return Ok(());
         }
         if subtopic != "packets" {
             return Err(IngressError::UnknownTopic);
         }
-        let candidate = packet_candidate(topic, payload).ok_or(IngressError::UnparseablePacket)?;
-        if !is_advert_packet(&candidate.raw_packet) {
+        // Keepalives, retained clears and envelopes without usable raw
+        // data are not ADVERT work; do not retry or warn for them.
+        let Some(raw_packet) = packet_candidate(payload) else {
+            return Ok(());
+        };
+        if !is_advert_packet(&raw_packet) {
             return Ok(());
         }
-        let advert = parse_verified_advert(&candidate.raw_packet)?;
+        let advert = parse_verified_advert(&raw_packet)?;
         if !advert.uploadable_type {
             return Ok(());
         }
-        let state = self.inner.state.lock().unwrap();
-        let observer = state
+        let params = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
             .observer_radio
-            .get(&candidate.observer_id)
-            .filter(|row| row.expires_at > now_ms())
-            .cloned();
-        drop(state);
-        let params = observer
-            .as_ref()
-            .map(|row| row.params)
+            .get(&radio_scope)
+            .copied()
             .unwrap_or_default()
             .rounded();
         if !params.valid() {
             return Err(IngressError::InvalidRadioParameters);
         }
         let job = UploadJob {
-            retries_allowed: self.inner.config.attempts,
             advert_timestamp: advert.timestamp,
             node_public_key: advert.public_key,
-            raw_packet_hex: hex::encode(candidate.raw_packet),
+            raw_packet_hex: hex::encode(raw_packet),
             radio_params: params,
         };
         match self.admit_job(job) {
             JobAdmission::CapacityRejected => Err(IngressError::UploadQueueAtCapacity),
-            JobAdmission::Enqueued | JobAdmission::Duplicate | JobAdmission::Cooldown => Ok(()),
+            JobAdmission::Enqueued | JobAdmission::Duplicate => Ok(()),
         }
     }
 
-    fn remember_status(&self, topic: &str, payload: &[u8], received_at: u64) {
+    fn remember_status(&self, radio_scope: [u8; 32], payload: &[u8]) {
         let Ok(value) = serde_json::from_slice::<Value>(payload) else {
             return;
         };
         let Some(object) = value.as_object() else {
-            return;
-        };
-        let Some(observer_id) = observer_identity(topic, object) else {
             return;
         };
         let params = parse_radio_params(object);
@@ -383,21 +312,8 @@ impl MeshcoreIoRuntime {
             return;
         }
         let mut state = self.inner.state.lock().unwrap();
-        if state
-            .observer_radio
-            .get(&observer_id)
-            .is_some_and(|current| current.updated_at >= received_at)
-        {
-            return;
-        }
-        state.observer_radio.insert(
-            observer_id,
-            ObserverState {
-                params,
-                updated_at: received_at,
-                expires_at: received_at + OBSERVER_TTL_MS,
-            },
-        );
+        state.observer_radio.shift_remove(&radio_scope);
+        state.observer_radio.insert(radio_scope, params);
         while state.observer_radio.len() > MAX_OBSERVER_ENTRIES {
             state.observer_radio.shift_remove_index(0);
         }
@@ -405,25 +321,21 @@ impl MeshcoreIoRuntime {
 
     #[must_use]
     pub fn admit_job(&self, job: UploadJob) -> JobAdmission {
-        let now = now_ms();
+        let now = Instant::now();
         let mut state = self.inner.state.lock().unwrap();
-        let node = state
+        if state
             .node_state
             .get(&job.node_public_key)
-            .cloned()
-            .unwrap_or_default();
-        if node
-            .accepted_expires_at
-            .is_some_and(|expires| expires > now)
-            && let Some(previous) = node.accepted_timestamp
-            && (previous >= job.advert_timestamp
-                || job.advert_timestamp
-                    < previous.saturating_add(self.inner.config.min_reupload_seconds as u32))
+            .is_some_and(|watermark| {
+                now < watermark.expires_at
+                    && (watermark.timestamp >= job.advert_timestamp
+                        || job.advert_timestamp
+                            < watermark
+                                .timestamp
+                                .saturating_add(self.inner.config.min_reupload_seconds as u32))
+            })
         {
             return JobAdmission::Duplicate;
-        }
-        if node.cooldown_until.is_some_and(|until| until > now) {
-            return JobAdmission::Cooldown;
         }
         if state
             .jobs
@@ -436,26 +348,12 @@ impl MeshcoreIoRuntime {
             state.capacity_rejected_uploads += 1;
             return JobAdmission::CapacityRejected;
         }
-        let node_public_key = job.node_public_key.clone();
-        state.next_job_id += 1;
-        let id = state.next_job_id;
         state.jobs.push(JobRow {
-            id,
             job,
             status: JobStatus::Pending,
             next_attempt_at: now,
             attempt_count: 0,
         });
-        state.node_state.insert(
-            node_public_key,
-            NodeState {
-                cooldown_until: Some(now + VALID_ADVERT_COOLDOWN_MS),
-                ..node
-            },
-        );
-        while state.node_state.len() > MAX_NODE_ENTRIES {
-            state.node_state.shift_remove_index(0);
-        }
         drop(state);
         self.inner.notify.notify_waiters();
         JobAdmission::Enqueued
@@ -467,7 +365,6 @@ impl MeshcoreIoRuntime {
             let Some(row) = row else {
                 tokio::select! {
                     _ = self.inner.notify.notified() => {}
-                    _ = self.inner.shutdown.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
                 continue;
@@ -477,7 +374,7 @@ impl MeshcoreIoRuntime {
     }
 
     fn claim_job(&self) -> Option<JobRow> {
-        let now = now_ms();
+        let now = Instant::now();
         let mut state = self.inner.state.lock().unwrap();
         let index = state
             .jobs
@@ -487,7 +384,7 @@ impl MeshcoreIoRuntime {
                 matches!(row.status, JobStatus::Pending | JobStatus::Retry)
                     && row.next_attempt_at <= now
             })
-            .min_by_key(|(_, row)| (row.next_attempt_at, row.id))
+            .min_by_key(|(_, row)| row.next_attempt_at)
             .map(|(index, _)| index)?;
         state.jobs[index].status = JobStatus::Processing;
         state.jobs[index].attempt_count += 1;
@@ -495,122 +392,94 @@ impl MeshcoreIoRuntime {
     }
 
     async fn process_job(&self, row: JobRow) {
-        if row.attempt_count > row.job.retries_allowed.max(1) {
-            self.finish_dropped(row.id, "attempt limit reached");
-            return;
-        }
-        let result = tokio::select! {
-            result = self.inner.poster.post(&row.job) => result,
-            _ = self.inner.shutdown.notified() => return,
-        };
+        let result = self.inner.poster.post(&row.job).await;
         match result {
-            PosterResult::Accepted => self.finish_completed(row.id, &row.job, true),
-            PosterResult::PermanentlyRejected(_reason) => {
-                self.finish_completed(row.id, &row.job, false)
+            result @ (PosterResult::Accepted
+            | PosterResult::PermanentlyRejected(_)
+            | PosterResult::DryRun) => {
+                self.finish_completed(&row.job, result);
             }
-            PosterResult::Retry(_error) if row.attempt_count < row.job.retries_allowed.max(1) => {
-                self.schedule_retry(row.id)
+            PosterResult::Retry(_error)
+                if row.attempt_count < self.inner.config.attempts.max(1) =>
+            {
+                self.schedule_retry(&row.job.node_public_key)
             }
-            PosterResult::Retry(error) => self.finish_dropped(row.id, &error),
+            PosterResult::Retry(error) => self.finish_dropped(&row.job.node_public_key, &error),
         }
     }
 
-    fn schedule_retry(&self, id: u64) {
-        let now = now_ms();
+    fn schedule_retry(&self, key: &str) {
+        let now = Instant::now();
         let mut state = self.inner.state.lock().unwrap();
         let Some(row) = state
             .jobs
             .iter_mut()
-            .find(|row| row.id == id && row.status == JobStatus::Processing)
+            .find(|row| row.job.node_public_key == key && row.status == JobStatus::Processing)
         else {
             return;
-        };
-        let base = self.inner.config.retry_delay_ms;
-        let backoff = base
-            .saturating_mul(2_u64.saturating_pow(row.attempt_count.saturating_sub(1)))
-            .min(300_000);
-        let jitter_max = 1_000.min(backoff / 4 + 1);
-        let jitter = if jitter_max == 0 {
-            0
-        } else {
-            rand::rng().random_range(0..jitter_max)
         };
         row.status = JobStatus::Retry;
-        row.next_attempt_at = now + backoff + jitter;
+        row.next_attempt_at = now + Duration::from_millis(self.inner.config.retry_delay_ms);
     }
 
-    fn finish_completed(&self, id: u64, job: &UploadJob, accepted: bool) {
-        let now = now_ms();
+    fn finish_completed(&self, job: &UploadJob, result: PosterResult) {
         let mut state = self.inner.state.lock().unwrap();
-        let Some(index) = state
+        state
             .jobs
-            .iter()
-            .position(|row| row.id == id && row.status == JobStatus::Processing)
-        else {
-            return;
-        };
-        state.jobs.remove(index);
-        state.completed_uploads += 1;
-        let current = state
-            .node_state
-            .get(&job.node_public_key)
-            .cloned()
-            .unwrap_or_default();
+            .retain(|row| row.job.node_public_key != job.node_public_key);
+        match &result {
+            PosterResult::Accepted => state.accepted_uploads += 1,
+            PosterResult::PermanentlyRejected(reason) => {
+                state.rejected_uploads += 1;
+                if state.rejected_uploads.is_power_of_two() {
+                    tracing::warn!(rejections = state.rejected_uploads, reason = %format_error(reason), "MeshCore.io upload rejected");
+                }
+            }
+            PosterResult::DryRun => state.dry_run_uploads += 1,
+            PosterResult::Retry(_) => unreachable!("retry is not a completion"),
+        }
+        // Match the reference uploader: remember a terminally processed
+        // advert, not just remote acceptance. Transient exhaustion is not
+        // terminal and does not advance this timestamp.
+        state.node_state.shift_remove(&job.node_public_key);
         state.node_state.insert(
             job.node_public_key.clone(),
-            if accepted {
-                NodeState {
-                    cooldown_until: None,
-                    accepted_timestamp: Some(job.advert_timestamp),
-                    accepted_expires_at: Some(now + SEEN_ADVERT_TTL_MS),
-                }
-            } else {
-                NodeState {
-                    cooldown_until: None,
-                    ..current
-                }
+            AdvertWatermark {
+                timestamp: job.advert_timestamp,
+                expires_at: Instant::now() + ADVERT_HISTORY_TTL,
             },
         );
-    }
-
-    fn finish_dropped(&self, id: u64, reason: &str) {
-        let mut state = self.inner.state.lock().unwrap();
-        let Some(index) = state
-            .jobs
-            .iter()
-            .position(|row| row.id == id && row.status == JobStatus::Processing)
-        else {
-            return;
-        };
-        let node_key = state.jobs[index].job.node_public_key.clone();
-        state.jobs.remove(index);
-        state.dropped_uploads += 1;
-        if let Some(node) = state.node_state.get_mut(&node_key) {
-            node.cooldown_until = None;
+        while state.node_state.len() > MAX_NODE_ENTRIES {
+            state.node_state.shift_remove_index(0);
         }
-        tracing::warn!(reason = %format_error(reason), "MeshCore.io upload dropped");
+    }
+
+    fn finish_dropped(&self, key: &str, reason: &str) {
+        let mut state = self.inner.state.lock().unwrap();
+        state.jobs.retain(|row| row.job.node_public_key != key);
+        state.dropped_uploads += 1;
+        if state.dropped_uploads.is_power_of_two() {
+            tracing::warn!(drops = state.dropped_uploads, reason = %format_error(reason), "MeshCore.io uploads dropped");
+        }
     }
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-fn sweep_state(state: &mut RuntimeState, now: u64) {
-    state
-        .ingress
-        .retain(|row| row.processing || row.expires_at > now);
-    state.dedup.retain(|_, expires| *expires > now);
-    state.observer_radio.retain(|_, row| row.expires_at > now);
-    state.node_state.retain(|_, row| node_state_live(row, now));
+// The canonical topic prefix binds radio to IATA and observer key. The
+// exact established RMQTT generation prevents reconnects inheriting old
+// radio data. Hashing keeps cache keys bounded even for long client IDs.
+fn radio_scope(topic: &str, generation: &str) -> [u8; 32] {
+    let namespace = topic.rsplit_once('/').map_or(topic, |(prefix, _)| prefix);
+    Sha256::new()
+        .chain_update(namespace.as_bytes())
+        .chain_update([0])
+        .chain_update(generation.as_bytes())
+        .finalize()
+        .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meshcore_io::RadioParams;
     use crate::meshcore_io::advert::signed_test_packet;
     use async_trait::async_trait;
     use std::sync::atomic::AtomicUsize;
@@ -626,7 +495,6 @@ mod tests {
             max_queued_uploads: 1,
             attempts: 2,
             retry_delay_ms: 0,
-            ingress_dedup_ms: 1_000,
             ..Default::default()
         }
     }
@@ -634,7 +502,6 @@ mod tests {
     fn job(suffix: char) -> UploadJob {
         let node_public_key = format!("{}{}", "a".repeat(63), suffix);
         UploadJob {
-            retries_allowed: 2,
             advert_timestamp: 100,
             node_public_key,
             raw_packet_hex: "00".into(),
@@ -676,6 +543,67 @@ mod tests {
         }
     }
 
+    #[test]
+    fn radio_is_scoped_to_generation_and_iata() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let (packet, key) = signed_test_packet(100);
+        let status_topic = format!("meshcore/STO/{key}/status");
+        let packet_topic = format!("meshcore/STO/{key}/packets");
+        let other_iata = format!("meshcore/GOT/{key}/packets");
+        let payload = format!(r#"{{"raw":"{}"}}"#, hex::encode(packet));
+        let old_scope = radio_scope(&status_topic, "old");
+        runtime.remember_status(old_scope, br#"{"radio":"869.525,125,11,5"}"#);
+        for scope in [
+            radio_scope(&status_topic, "new"),
+            radio_scope(&other_iata, "old"),
+        ] {
+            assert!(matches!(
+                runtime.process_ingress_with_scope(&packet_topic, payload.as_bytes(), scope),
+                Err(IngressError::InvalidRadioParameters)
+            ));
+        }
+        runtime
+            .process_ingress_with_scope(&packet_topic, payload.as_bytes(), old_scope)
+            .unwrap();
+        assert_eq!(
+            runtime.claim_job().unwrap().job.radio_params.freq,
+            Some(869.525)
+        );
+    }
+
+    #[test]
+    fn capacity_pressure_drops_work_without_an_ingress_retry() {
+        assert!(!IngressError::UploadQueueAtCapacity.retryable());
+        assert!(IngressError::InvalidRadioParameters.retryable());
+    }
+
+    #[test]
+    fn ingress_oversize_is_counted_without_admission() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let topic = format!("meshcore/STO/{}/packets", "a".repeat(64));
+        runtime.offer_publish(
+            "test-generation",
+            &topic,
+            &vec![0; MAX_MQTT_PAYLOAD_BYTES + 1],
+        );
+        assert_eq!(runtime.stats().ingress_dropped, 1);
+        assert_eq!(runtime.stats().ingress_pending, 0);
+    }
+
     #[tokio::test]
     async fn retry_completion_drop_and_queue_counters_match_contract() {
         let poster = Arc::new(SequencePoster {
@@ -684,6 +612,7 @@ mod tests {
         });
         let runtime = MeshcoreIoRuntime::with_poster(config(), poster.clone(), false);
         assert_eq!(runtime.admit_job(job('1')), JobAdmission::Enqueued);
+        assert_eq!(runtime.admit_job(job('1')), JobAdmission::Duplicate);
         assert_eq!(runtime.admit_job(job('2')), JobAdmission::CapacityRejected);
         assert_eq!(runtime.stats().jobs_pending, 1);
         assert_eq!(runtime.stats().capacity_rejected_uploads, 1);
@@ -694,8 +623,10 @@ mod tests {
         assert_eq!(retry.attempt_count, 2);
         runtime.process_job(retry).await;
         assert_eq!(runtime.stats().completed_uploads, 1);
+        assert_eq!(runtime.stats().accepted_uploads, 1);
         assert_eq!(runtime.stats().dropped_uploads, 0);
         assert_eq!(poster.calls.load(Ordering::Acquire), 2);
+        assert_eq!(runtime.admit_job(job('1')), JobAdmission::Duplicate);
         assert_eq!(runtime.admit_job(job('2')), JobAdmission::Enqueued);
         assert_eq!(runtime.stats().jobs_pending, 1);
 
@@ -711,9 +642,7 @@ mod tests {
             dropping,
             false,
         );
-        let mut one_attempt = job('3');
-        one_attempt.retries_allowed = 1;
-        assert_eq!(runtime.admit_job(one_attempt), JobAdmission::Enqueued);
+        assert_eq!(runtime.admit_job(job('3')), JobAdmission::Enqueued);
         let row = runtime.claim_job().unwrap();
         runtime.process_job(row).await;
         assert_eq!(runtime.stats().dropped_uploads, 1);
@@ -736,34 +665,8 @@ mod tests {
             .expect("shutdown did not cancel in-flight upload");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn expired_state_is_swept_periodically_outside_the_ingress_loop() {
-        let runtime = MeshcoreIoRuntime::with_poster(
-            config(),
-            Arc::new(SequencePoster {
-                calls: AtomicUsize::new(0),
-                retry_first: false,
-            }),
-            true,
-        );
-        tokio::task::yield_now().await;
-        runtime
-            .inner
-            .state
-            .lock()
-            .unwrap()
-            .dedup
-            .insert([42; 32], 0);
-
-        tokio::time::advance(STATE_SWEEP_INTERVAL).await;
-        tokio::task::yield_now().await;
-
-        assert!(runtime.inner.state.lock().unwrap().dedup.is_empty());
-        runtime.stop().await;
-    }
-
     #[test]
-    fn ingress_dedup_and_radio_normalization_are_bounded() {
+    fn caches_are_bounded_without_expiry_timers() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
             Arc::new(SequencePoster {
@@ -772,55 +675,163 @@ mod tests {
             }),
             false,
         );
-        let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
-        let payload = br#"{"origin_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","freq":869525000,"bw":125000,"sf":11,"cr":5}"#;
-        runtime.offer_publish(&topic, payload);
-        runtime.offer_publish(&topic, payload);
-        assert_eq!(runtime.stats().ingress_pending, 1);
-        assert_eq!(runtime.stats().dedup_entries, 1);
-    }
-
-    #[test]
-    fn ingress_rejected_for_capacity_is_not_recorded_as_a_duplicate() {
-        let runtime = MeshcoreIoRuntime::with_poster(
-            config(),
-            Arc::new(SequencePoster {
-                calls: AtomicUsize::new(0),
-                retry_first: false,
-            }),
-            false,
-        );
-        let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
-        let max_ingress = 10_000.max(runtime.inner.config.max_queued_uploads * 20);
-        for index in 0..max_ingress {
-            runtime.offer_publish(&topic, index.to_string().as_bytes());
+        for index in 0..=MAX_OBSERVER_ENTRIES {
+            let mut scope = [0; 32];
+            scope[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            runtime.remember_status(scope, br#"{"radio":"869.525,125,11,5"}"#);
         }
-        let payload = b"capacity-retry";
-        runtime.offer_publish(&topic, payload);
-        assert_eq!(runtime.stats().ingress_pending, max_ingress);
-
-        runtime.inner.state.lock().unwrap().ingress.pop_front();
-        runtime.offer_publish(&topic, payload);
-        assert_eq!(runtime.stats().ingress_pending, max_ingress);
-        let digest: [u8; 32] = Sha256::new()
-            .chain_update(topic.as_bytes())
-            .chain_update([0])
-            .chain_update(payload)
-            .finalize()
-            .into();
+        assert_eq!(runtime.stats().observer_entries, MAX_OBSERVER_ENTRIES);
         assert!(
+            !runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .observer_radio
+                .contains_key(&[0; 32])
+        );
+        for index in 0..=MAX_NODE_ENTRIES {
+            let mut row = job('0');
+            row.node_public_key = format!("{index:064x}");
+            runtime.finish_completed(&row, PosterResult::DryRun);
+        }
+        assert_eq!(runtime.stats().node_entries, MAX_NODE_ENTRIES);
+        assert!(
+            !runtime
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .node_state
+                .contains_key(&"0".repeat(64))
+        );
+    }
+
+    #[test]
+    fn terminal_rejections_and_dry_run_do_not_repeat_the_same_advert() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        for (suffix, result) in [
+            (
+                '1',
+                PosterResult::PermanentlyRejected("invalid advert".into()),
+            ),
+            ('2', PosterResult::DryRun),
+        ] {
+            let row = job(suffix);
+            runtime.finish_completed(&row, result);
+            assert_eq!(runtime.admit_job(job(suffix)), JobAdmission::Duplicate);
+        }
+        assert_eq!(runtime.stats().accepted_uploads, 0);
+        assert_eq!(runtime.stats().completed_uploads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn corrected_advert_clock_recovers_after_the_monotonic_history_window() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let mut future_dated = job('1');
+        future_dated.advert_timestamp = 2_000_000_000;
+        runtime.finish_completed(&future_dated, PosterResult::Accepted);
+
+        let corrected = job('1');
+        assert_eq!(
+            runtime.admit_job(corrected.clone()),
+            JobAdmission::Duplicate
+        );
+        tokio::time::advance(ADVERT_HISTORY_TTL - Duration::from_secs(1)).await;
+        assert_eq!(
+            runtime.admit_job(corrected.clone()),
+            JobAdmission::Duplicate
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(runtime.admit_job(corrected.clone()), JobAdmission::Enqueued);
+        assert_eq!(
+            runtime.admit_job(corrected.clone()),
+            JobAdmission::Duplicate
+        );
+
+        let row = runtime.claim_job().expect("corrected advert is eligible");
+        runtime.finish_completed(&row.job, PosterResult::Accepted);
+        assert_eq!(runtime.admit_job(corrected), JobAdmission::Duplicate);
+    }
+
+    #[test]
+    fn repeated_status_can_restore_the_previous_radio_profile() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
+        let first = br#"{"radio":"869.525,125,11,5"}"#;
+        let second = br#"{"radio":"868.125,125,11,5"}"#;
+        for payload in [first.as_slice(), second.as_slice(), first.as_slice()] {
+            runtime.offer_publish("test-generation", &topic, payload);
+        }
+        assert_eq!(runtime.stats().ingress_pending, 3);
+        let mut state = runtime.inner.state.lock().unwrap();
+        let entries = std::mem::take(&mut state.ingress);
+        drop(state);
+        for entry in entries {
+            runtime
+                .process_ingress_with_scope(&entry.topic, &entry.payload, entry.radio_scope)
+                .unwrap();
+        }
+        assert_eq!(
             runtime
                 .inner
                 .state
                 .lock()
                 .unwrap()
-                .dedup
-                .contains_key(&digest)
+                .observer_radio
+                .get(&radio_scope(&topic, "test-generation"))
+                .unwrap()
+                .freq,
+            Some(869.525)
         );
     }
 
     #[test]
-    fn concurrent_ingress_and_cleanup_preserve_every_accepted_entry() {
+    fn ingress_capacity_is_bounded_and_new_work_can_enter_when_space_frees() {
+        let runtime = MeshcoreIoRuntime::with_poster(
+            config(),
+            Arc::new(SequencePoster {
+                calls: AtomicUsize::new(0),
+                retry_first: false,
+            }),
+            false,
+        );
+        let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
+        for _ in 0..MAX_INGRESS_ENTRIES {
+            runtime.offer_publish("test-generation", &topic, b"{}");
+        }
+        runtime.offer_publish("test-generation", &topic, b"{}");
+        assert_eq!(runtime.stats().ingress_pending, MAX_INGRESS_ENTRIES);
+        assert_eq!(runtime.stats().ingress_dropped, 1);
+        runtime.inner.state.lock().unwrap().ingress.pop_front();
+        runtime.offer_publish("test-generation", &topic, b"{}");
+        assert_eq!(runtime.stats().ingress_pending, MAX_INGRESS_ENTRIES);
+        assert_eq!(runtime.stats().ingress_dropped, 1);
+    }
+
+    #[test]
+    fn concurrent_ingress_and_status_reads_preserve_every_accepted_entry() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
             Arc::new(SequencePoster {
@@ -834,8 +845,9 @@ mod tests {
                 let runtime = runtime.clone();
                 scope.spawn(move || {
                     let topic = format!("meshcore/STO/{}/status", "b".repeat(64));
-                    for index in 0..1_000 {
+                    for index in 0..128 {
                         runtime.offer_publish(
+                            "test-generation",
                             &topic,
                             format!("worker-{worker}-message-{index}").as_bytes(),
                         );
@@ -845,16 +857,16 @@ mod tests {
             let runtime = runtime.clone();
             scope.spawn(move || {
                 for _ in 0..20 {
-                    sweep_state(&mut runtime.inner.state.lock().unwrap(), now_ms());
+                    assert!(runtime.stats().ingress_pending <= MAX_INGRESS_ENTRIES);
                     std::thread::yield_now();
                 }
             });
         });
-        assert_eq!(runtime.stats().ingress_pending, 4_000);
+        assert_eq!(runtime.stats().ingress_pending, 512);
     }
 
     #[test]
-    fn status_identity_must_match_and_retained_clear_cannot_create_radio_state() {
+    fn retained_clears_and_packet_keepalives_create_no_upload_work() {
         let runtime = MeshcoreIoRuntime::with_poster(
             config(),
             Arc::new(SequencePoster {
@@ -865,23 +877,21 @@ mod tests {
         );
         let key = "a".repeat(64);
         let topic = format!("meshcore/STO/{}/status", key.to_ascii_uppercase());
-        for payload in [
-            serde_json::json!({"freq":869525000,"bw":125000,"sf":11,"cr":5}),
-            serde_json::json!({"origin_id":"b".repeat(64),"freq":869525000,"bw":125000,"sf":11,"cr":5}),
-        ] {
-            runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
-        }
-        runtime.remember_status(&topic, b"", now_ms());
+        runtime.process_ingress(&topic, b"").unwrap();
         assert_eq!(runtime.stats().observer_entries, 0);
-        let payload =
-            serde_json::json!({"origin_id":key,"freq":869525000,"bw":125000,"sf":11,"cr":5});
-        runtime.remember_status(&topic, payload.to_string().as_bytes(), now_ms());
+        let payload = serde_json::json!({"origin_id":key,"radio":"869.525000,125.0,11,5"});
+        runtime
+            .process_ingress(&topic, payload.to_string().as_bytes())
+            .unwrap();
         assert_eq!(runtime.stats().observer_entries, 1);
         let packets = topic.replace("/status", "/packets");
-        assert!(matches!(
-            runtime.process_ingress(&packets, b"", now_ms()),
-            Err(IngressError::UnparseablePacket)
-        ));
+        for payload in [
+            b"".as_slice(),
+            br#"{"len":"0","raw":""}"#,
+            br#"{"raw":"invalid"}"#,
+        ] {
+            runtime.process_ingress(&packets, payload).unwrap();
+        }
         assert_eq!(runtime.stats().jobs_pending, 0);
     }
 
@@ -897,7 +907,7 @@ mod tests {
         );
         let topic = format!("meshcore/STO/{}/other", "a".repeat(64));
         assert!(matches!(
-            runtime.process_ingress(&topic, b"{}", now_ms()),
+            runtime.process_ingress(&topic, b"{}"),
             Err(IngressError::UnknownTopic)
         ));
     }
@@ -911,19 +921,18 @@ mod tests {
         let runtime = MeshcoreIoRuntime::with_poster(config(), poster.clone(), false);
         let (packet, key) = signed_test_packet(100);
         let status_topic = format!("meshcore/STO/{key}/status");
-        let status =
-            format!(r#"{{"origin_id":"{key}","freq":869525000,"bw":125000,"sf":11,"cr":5}}"#);
+        let status = format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
         runtime
-            .process_ingress(&status_topic, status.as_bytes(), now_ms())
+            .process_ingress(&status_topic, status.as_bytes())
             .unwrap();
 
         let packet_topic = format!("meshcore/STO/{key}/packets");
         let payload = format!(
-            r#"{{"origin_id":"{key}","raw":"0X{}"}}"#,
-            hex::encode(&packet)
+            r#"{{"type":"PACKET","direction":"rx","raw":"{}"}}"#,
+            hex::encode_upper(&packet)
         );
         runtime
-            .process_ingress(&packet_topic, payload.as_bytes(), now_ms())
+            .process_ingress(&packet_topic, payload.as_bytes())
             .unwrap();
         let job = runtime
             .claim_job()
@@ -945,7 +954,7 @@ mod tests {
             true,
         );
         let topic = format!("meshcore/STO/{}/packets", "a".repeat(64));
-        runtime.offer_publish(&topic, b"xyz");
+        runtime.offer_publish("test-generation", &topic, b"xyz");
         tokio::time::advance(Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(runtime.stats().ingress_pending, 0);
@@ -967,7 +976,7 @@ mod tests {
         let packet_topic = format!("meshcore/STO/{key}/packets");
         let payload = format!(r#"{{"origin_id":"{key}","raw":"{}"}}"#, hex::encode(packet));
         assert!(matches!(
-            runtime.process_ingress(&packet_topic, payload.as_bytes(), now_ms()),
+            runtime.process_ingress(&packet_topic, payload.as_bytes()),
             Err(IngressError::InvalidAdvert(_))
         ));
 
@@ -975,7 +984,7 @@ mod tests {
         let packet_topic = format!("meshcore/STO/{key}/packets");
         let payload = format!(r#"{{"origin_id":"{key}","raw":"{}"}}"#, hex::encode(packet));
         assert!(matches!(
-            runtime.process_ingress(&packet_topic, payload.as_bytes(), now_ms()),
+            runtime.process_ingress(&packet_topic, payload.as_bytes()),
             Err(IngressError::InvalidRadioParameters)
         ));
     }
@@ -996,12 +1005,11 @@ mod tests {
             r#"{{"origin_id":"{key}","raw":"{}"}}"#,
             hex::encode(&packet)
         );
-        runtime.offer_publish(&packets_topic, packet_payload.as_bytes());
+        runtime.offer_publish("test-generation", &packets_topic, packet_payload.as_bytes());
         // The status (radio parameters) arrives right after the packet.
         let status_topic = format!("meshcore/STO/{key}/status");
-        let status_payload =
-            format!(r#"{{"origin_id":"{key}","freq":869525000,"bw":125000,"sf":11,"cr":5}}"#);
-        runtime.offer_publish(&status_topic, status_payload.as_bytes());
+        let status_payload = format!(r#"{{"origin_id":"{key}","radio":"869.525000,125.0,11,5"}}"#);
+        runtime.offer_publish("test-generation", &status_topic, status_payload.as_bytes());
 
         // Before the ~1 s backoff elapses the packet must not have been
         // uploaded: the first attempt failed for missing radio state.

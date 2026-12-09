@@ -2,7 +2,7 @@ use super::connection::RumqttTarget;
 use super::{TargetError, TargetSink, TargetStatus};
 use crate::config::TargetMqttConfig;
 use bytes::Bytes;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,9 +21,9 @@ struct Inner {
     dropped: AtomicU64,
     successful: AtomicU64,
     pending: AtomicUsize,
-    stopping: AtomicBool,
     publish_timeout: Duration,
     max_pending: usize,
+    forward_public_extensions: bool,
     tx: StdMutex<Option<mpsc::Sender<ForwardMessage>>>,
     worker: StdMutex<Option<JoinHandle<()>>>,
 }
@@ -40,17 +40,33 @@ impl TargetBridge {
             return Ok(None);
         }
         let sink = RumqttTarget::connect(&config, &client_id)?;
-        Ok(Some(Self::with_sink(sink)))
+        Ok(Some(Self::with_sink_and_public_extensions(
+            sink,
+            config.forward_public_extensions,
+        )))
     }
 
     pub fn with_sink(sink: Arc<dyn TargetSink>) -> Self {
-        Self::with_limits(sink, TARGET_PUBLISH_TIMEOUT, TARGET_MAX_PENDING)
+        Self::with_sink_and_public_extensions(sink, false)
+    }
+
+    pub fn with_sink_and_public_extensions(
+        sink: Arc<dyn TargetSink>,
+        forward_public_extensions: bool,
+    ) -> Self {
+        Self::with_limits(
+            sink,
+            TARGET_PUBLISH_TIMEOUT,
+            TARGET_MAX_PENDING,
+            forward_public_extensions,
+        )
     }
 
     fn with_limits(
         sink: Arc<dyn TargetSink>,
         publish_timeout: Duration,
         max_pending: usize,
+        forward_public_extensions: bool,
     ) -> Self {
         assert!(max_pending > 0);
         let (tx, rx) = mpsc::channel(max_pending);
@@ -60,9 +76,9 @@ impl TargetBridge {
                 dropped: AtomicU64::new(0),
                 successful: AtomicU64::new(0),
                 pending: AtomicUsize::new(0),
-                stopping: AtomicBool::new(false),
                 publish_timeout,
                 max_pending,
+                forward_public_extensions,
                 tx: StdMutex::new(Some(tx)),
                 worker: StdMutex::new(None),
             }),
@@ -81,31 +97,22 @@ impl TargetBridge {
         payload: Bytes,
         retained: bool,
     ) {
-        if !should_forward_to_target(public_key, topic)
-            || self.inner.stopping.load(Ordering::Acquire)
-        {
+        if !should_forward_to_target(public_key, topic, self.inner.forward_public_extensions) {
             return;
         }
-        if !self.inner.sink.connected() {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        if self
-            .inner
-            .pending
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-                (pending < self.inner.max_pending).then_some(pending + 1)
-            })
-            .is_err()
-        {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let Some(tx) = self.inner.tx.lock().unwrap().clone() else {
-            self.inner.pending.fetch_sub(1, Ordering::AcqRel);
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+        // The sender is the admission gate. Holding its short lock serializes
+        // offers with shutdown and with other pending-count reservations.
+        let sender = self.inner.tx.lock().unwrap();
+        let Some(tx) = sender.as_ref() else {
             return;
         };
+        if !self.inner.sink.connected()
+            || self.inner.pending.load(Ordering::Acquire) >= self.inner.max_pending
+        {
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.inner.pending.fetch_add(1, Ordering::AcqRel);
         let message = ForwardMessage {
             topic: topic.to_owned(),
             payload,
@@ -134,28 +141,40 @@ impl TargetBridge {
                 self.inner.successful.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
-                self.inner.dropped.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(topic = %message.topic, %error, "target MQTT forward dropped");
+                let drops = self.inner.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if drops.is_power_of_two() {
+                    tracing::warn!(drops, %error, "target MQTT forward dropped");
+                }
             }
         }
     }
 
     async fn publish(&self, topic: &str, payload: Bytes, retain: bool) -> Result<(), TargetError> {
         self.ensure_ready()?;
-        tokio::time::timeout(
+        match tokio::time::timeout(
             self.inner.publish_timeout,
             self.inner.sink.publish(topic, payload, retain),
         )
         .await
-        .map_err(|_| TargetError::Timeout)?
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.inner.sink.on_publish_timeout();
+                Err(TargetError::Timeout)
+            }
+        }
     }
 
     fn ensure_ready(&self) -> Result<(), TargetError> {
-        if self.inner.stopping.load(Ordering::Acquire) || !self.inner.sink.connected() {
+        if !self.inner.sink.connected() {
             Err(TargetError::NotReady)
         } else {
             Ok(())
         }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.inner.pending.load(Ordering::Acquire)
     }
 
     pub fn status(&self) -> TargetStatus {
@@ -168,12 +187,10 @@ impl TargetBridge {
     }
 
     pub async fn stop(&self) {
-        if self.inner.stopping.swap(true, Ordering::AcqRel) {
+        // Taking the only sender stops admission and lets the worker drain.
+        if self.inner.tx.lock().unwrap().take().is_none() {
             return;
         }
-        // Close the queue and drain: the worker processes every offered
-        // message in order before exiting, bounded by the drain deadline.
-        drop(self.inner.tx.lock().unwrap().take());
         let worker = self.inner.worker.lock().unwrap().take();
         if let Some(mut task) = worker
             && tokio::time::timeout(Duration::from_secs(5), &mut task)
@@ -184,22 +201,43 @@ impl TargetBridge {
             task.abort();
             let _ = task.await;
         }
+        let abandoned = self.inner.pending.swap(0, Ordering::AcqRel);
+        self.inner
+            .dropped
+            .fetch_add(abandoned as u64, Ordering::Relaxed);
         self.inner.sink.stop().await;
     }
 }
 
-fn should_forward_to_target(public_key: &str, topic: &str) -> bool {
-    let parts = topic.split('/').collect::<Vec<_>>();
-    if parts.len() != 4 || parts[0] != "meshcore" {
+fn should_forward_to_target(public_key: &str, topic: &str, extensions: bool) -> bool {
+    // The broker already authorized this observer's publication. Forward
+    // public telemetry, but never export reserved control-plane roots.
+    let mut parts = topic.splitn(4, '/');
+    let (Some("meshcore"), Some(iata), Some(key), Some(subtopic)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if !(iata == "test" || iata.len() == 3 && iata.bytes().all(|c| c.is_ascii_uppercase()))
+        || key.len() != 64
+        || !key.bytes().all(|c| c.is_ascii_hexdigit())
+        || !key.eq_ignore_ascii_case(public_key)
+        || subtopic.contains(['+', '#', '\0'])
+        || subtopic.split('/').any(|part| part.trim().is_empty())
+    {
         return false;
     }
-    if !parts[2].eq_ignore_ascii_case(public_key) {
+    let root = subtopic.split('/').next().unwrap_or_default();
+    if ["serial", "internal", "error", "raw"]
+        .iter()
+        .any(|reserved| root.eq_ignore_ascii_case(reserved))
+    {
         return false;
     }
-    matches!(
-        parts[3].to_ascii_lowercase().as_str(),
-        "status" | "packets" | "neighbors"
-    )
+    extensions
+        || ["status", "packets", "neighbors"]
+            .iter()
+            .any(|leaf| subtopic.eq_ignore_ascii_case(leaf))
 }
 
 #[cfg(test)]
@@ -207,6 +245,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicBool;
 
     const KEY: &str = "4852B69364572B52EFA1B6BB3E6D0ABED4F389A1CBFBB60A9BBA2CCE649CAF0E";
 
@@ -258,25 +297,78 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_policy_is_exact() {
-        for subtopic in ["status", "STATUS", "packets", "neighbors"] {
+    fn forwarding_policy_allows_public_extensions_and_excludes_private_roots() {
+        for subtopic in [
+            "status",
+            "STATUS",
+            "packets",
+            "neighbors",
+            "polling",
+            "telemetry",
+            "battery",
+            "pollkey",
+            "vendor/status",
+            "status/extra",
+        ] {
             assert!(should_forward_to_target(
                 KEY,
-                &format!("meshcore/STO/{KEY}/{subtopic}")
+                &format!("meshcore/STO/{KEY}/{subtopic}"),
+                true,
             ));
         }
         for subtopic in [
             "serial/commands",
             "internal",
             "error",
-            "vendor/status",
-            "status/extra",
+            "serial/responses",
+            "SeRiAl/private",
+            "Internal/foo",
+            "error/detail",
+            "raw",
+            "raw/packet",
+            "vendor/+",
+            "status/",
+            "",
         ] {
             assert!(!should_forward_to_target(
                 KEY,
-                &format!("meshcore/STO/{KEY}/{subtopic}")
+                &format!("meshcore/STO/{KEY}/{subtopic}"),
+                true,
             ));
         }
+    }
+
+    #[test]
+    fn default_export_excludes_extensions() {
+        for leaf in ["status", "STATUS", "packets", "neighbors"] {
+            assert!(should_forward_to_target(
+                KEY,
+                &format!("meshcore/STO/{KEY}/{leaf}"),
+                false
+            ));
+        }
+        for leaf in ["polling", "pollkey", "status/extra", "vendor/private"] {
+            assert!(!should_forward_to_target(
+                KEY,
+                &format!("meshcore/STO/{KEY}/{leaf}"),
+                false
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_drains_connected_queue() {
+        let sink = Arc::new(FakeSink::default());
+        sink.connected.store(true, Ordering::Release);
+        let bridge = TargetBridge::with_sink(sink.clone());
+        let topic = format!("meshcore/STO/{KEY}/status");
+        for _ in 0..3 {
+            bridge.offer_publish_with_retain(KEY, &topic, Bytes::from_static(b"{}"), false);
+        }
+        bridge.stop().await;
+        assert_eq!(sink.writes.lock().unwrap().len(), 3);
+        assert_eq!(bridge.status().successful_messages, 3);
+        assert_eq!(bridge.pending_count(), 0);
     }
 
     #[tokio::test]
@@ -346,7 +438,7 @@ mod tests {
     async fn target_does_not_generate_implicit_expiry_or_capacity_clears() {
         let sink = Arc::new(FakeSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 100);
+        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 100, false);
         for iata in ["STO", "MMX", "GOT"] {
             bridge.offer_publish_with_retain(
                 KEY,
@@ -395,7 +487,7 @@ mod tests {
     async fn publish_timeout_drops_the_message_and_the_worker_continues() {
         let sink = Arc::new(BlockingSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(sink, Duration::from_millis(50), 10);
+        let bridge = TargetBridge::with_limits(sink, Duration::from_millis(50), 10, false);
         bridge.offer_publish_with_retain(
             KEY,
             &format!("meshcore/STO/{KEY}/status"),
@@ -448,7 +540,7 @@ mod tests {
     async fn retained_publish_order_matches_offer_order_under_delay() {
         let sink = Arc::new(GatedSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 10);
+        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 10, false);
         let first = format!("meshcore/STO/{KEY}/neighbors");
         let second = format!("meshcore/MMX/{KEY}/neighbors");
         bridge.offer_publish_with_retain(KEY, &first, Bytes::from_static(b"older"), true);

@@ -27,6 +27,7 @@ pub struct TargetStatus {
 #[async_trait]
 pub trait TargetSink: Send + Sync {
     fn connected(&self) -> bool;
+    fn on_publish_timeout(&self) {}
     async fn publish(&self, topic: &str, payload: Bytes, retain: bool) -> Result<(), TargetError>;
     async fn stop(&self);
 }

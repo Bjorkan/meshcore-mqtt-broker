@@ -64,17 +64,40 @@ pub(super) fn validate_healthcheck(
     Ok(HealthcheckConfig { url, timeout_ms })
 }
 
+fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        // mqtt:// is a non-special URL scheme: numeric IPv4 hosts can
+        // arrive as Domain rather than Host::Ipv4.
+        Some(url::Host::Domain(host)) => {
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }
+        None => false,
+    }
+}
+
 pub(super) fn validate_target_mqtt(
     raw: TargetMqttDocument,
 ) -> Result<TargetMqttConfig, ConfigError> {
     let url = env_string(&["target_mqtt", "url"]).unwrap_or_else(|| raw.url.trim().to_owned());
     let enabled = !url.is_empty();
+    let allow_insecure = env_bool(&["target_mqtt", "allow_insecure_transport"])?
+        .unwrap_or(raw.allow_insecure_transport);
     if enabled {
         let parsed = url::Url::parse(&url)
             .map_err(|_| ConfigError::Invalid("target_mqtt.url must be a valid URL".into()))?;
         if !matches!(parsed.scheme(), "mqtt" | "mqtts") || parsed.host_str().is_none() {
             return Err(ConfigError::Invalid(
                 "target_mqtt.url must use mqtt:// or mqtts:// with a host".into(),
+            ));
+        }
+        if parsed.scheme() == "mqtt" && !is_loopback_url(&parsed) && !allow_insecure {
+            return Err(ConfigError::Invalid(
+                "target_mqtt requires mqtts:// for remote destinations; plaintext requires allow_insecure_transport: true".into(),
             ));
         }
     }
@@ -117,6 +140,8 @@ pub(super) fn validate_target_mqtt(
         5_000
     };
     Ok(TargetMqttConfig {
+        forward_public_extensions: env_bool(&["target_mqtt", "forward_public_extensions"])?
+            .unwrap_or(raw.forward_public_extensions),
         enabled,
         url,
         username: env_quoted_string(&["target_mqtt", "username"])
@@ -136,6 +161,8 @@ pub(super) fn validate_meshcore_io(
     raw: MeshcoreIoDocument,
 ) -> Result<MeshcoreIoConfig, ConfigError> {
     let enabled = env_bool(&["meshcore_io", "enabled"])?.unwrap_or(raw.enabled);
+    let allow_insecure = env_bool(&["meshcore_io", "allow_insecure_transport"])?
+        .unwrap_or(raw.allow_insecure_transport);
     let api_url =
         env_string(&["meshcore_io", "api_url"]).unwrap_or_else(|| raw.api_url.trim().to_owned());
     if enabled || !api_url.is_empty() {
@@ -148,6 +175,11 @@ pub(super) fn validate_meshcore_io(
         {
             return Err(ConfigError::Invalid(
                 "meshcore_io.api_url must be an http(s) URL without credentials".into(),
+            ));
+        }
+        if enabled && parsed.scheme() == "http" && !is_loopback_url(&parsed) && !allow_insecure {
+            return Err(ConfigError::Invalid(
+                "meshcore_io requires https:// for remote destinations; plaintext requires allow_insecure_transport: true".into(),
             ));
         }
     }
@@ -203,12 +235,10 @@ pub(super) fn validate_meshcore_io(
             120_000,
         )? as u64,
         workers: env_bounded("workers", raw.workers, 1, 32)? as usize,
-        max_queued_uploads: env_bounded("max_queued_uploads", raw.max_queued_uploads, 1, 100_000)?
+        max_queued_uploads: env_bounded("max_queued_uploads", raw.max_queued_uploads, 1, 4_096)?
             as usize,
         attempts: env_bounded("attempts", raw.attempts, 1, 100)? as u32,
         retry_delay_ms: env_bounded("retry_delay_ms", raw.retry_delay_ms, 0, 300_000)? as u64,
-        ingress_dedup_ms: env_bounded("ingress_dedup_ms", raw.ingress_dedup_ms, 1_000, 300_000)?
-            as u64,
     })
 }
 

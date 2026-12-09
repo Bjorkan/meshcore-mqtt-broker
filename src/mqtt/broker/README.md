@@ -12,7 +12,6 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | [observer.rs](observer.rs) | `ObserverRegistry` and exact-generation lifecycle |
 | [router.rs](router.rs) | `PolicyRouter` wraps `DefaultRouter`, filters candidate relations |
 | [retained.rs](retained.rs) | `MemoryRetainStorage` implements `RetainStorage` |
-| [status_guard.rs](status_guard.rs) | Per-key timestamp ordering |
 | [notifications.rs](notifications.rs) | Denial publication and tracked delayed closes |
 | [heartbeat.rs](heartbeat.rs) | Broker-originated periodic message |
 
@@ -24,13 +23,13 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | `ClientEstablished` | After CONNACK send, check session generation and `activate` observer registry |
 | `HandshakeFailed` | Release exact generation, no restoration of older ownership |
 | `ClientSubscribeCheckAcl` | Check subscription admission |
-| `MessagePublishCheckAcl` | Check ingress authorization (including denied paths) |
-| `MessagePublish` | Canonicalize, validate freshness, offer accepted original input to integrations; handle Wills |
+| `MessagePublishCheckAcl` | Authorize ordinary ingress once, then offer accepted originals to integrations |
+| `MessagePublish` | Pure canonicalization for ordinary publishes; authorize/validate/forward Last Wills separately |
 | `RetainAuthorize` | Check exact retained destination before enqueue; never project storage |
 | `BeforeDelivery` | Mandatory final authorization and recipient projection/drop |
 | `ClientDisconnected` / `SessionTerminated` | Idempotent exact-generation `release` |
 
-`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. `transform_and_forward` returns the canonical publication with its original `RETAIN` bit; only observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
+`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. RMQTT calls `MessagePublish` before ACL. Normal publishes only canonicalize at that hook; `MessagePublishCheckAcl` checks ownership and payload before calling `forward_accepted`. Last Wills bypass ordinary ACL, so `transform_and_forward` performs equivalent validation and returns their canonical publication with its original `RETAIN` bit. Only accepted observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
 
 ## Established ownership
 
@@ -42,14 +41,22 @@ The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks 
 
 `PolicyRouter` delegates relation management to `DefaultRouter` and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so `RetainAuthorize` is a separate early check.
 
-`MemoryRetainStorage` has `Arc<Inner>` with a Tokio `Mutex<State>`. State uses a `BTreeMap` of topic to original Retain plus optional `Instant` deadline, and a `BTreeSet` of expiry keys. Expired entries are purged during storage operations. `get` scans matching entries; storage is not capped and never applies recipient redaction. `maximum_entries` tracks a high-water mark, not a capacity limit.
+`MemoryRetainStorage` has `Arc<Inner>` with a Tokio `Mutex<State>`. State uses a `BTreeMap` of topic to original Retain plus optional `Instant` deadline, and a `BTreeSet` of expiry keys. Expired entries are purged during storage operations. `get` scans matching entries; storage enforces accounted-byte budgets globally and per observer key and never applies recipient redaction. Oversized replacements leave the old value and expiry intact; clear/expiry release their charge. `maximum_entries` tracks a high-water mark, not a capacity limit.
 
 `BeforeDelivery` calls `delivery_decision` with the destination `Id` and publication source. The result is a `DeliveryDecision`: `Drop` for an unknown principal, denied topic or projection error; `Unchanged` for an authorized observer or unmatched redaction rule; `Replace` for a matched rule (possibly unchanged payload bytes, but User Properties, Response Topic and Correlation Data stripped). The vendored engine applies this gate before packet ID/inflight handling, including retransmissions. Original retained/queued input is preserved.
 
 ## Other runtime state
 
-`StatusGuard` tracks the latest accepted device timestamp per uppercase key, accepts equal values and ignores absent/unparseable timestamps. History is bounded to 50000 keys with a 48-hour receipt-age TTL with an amortized sweep during valid status processing; this is unrelated to retained message lifetime.
+Status payload timestamps are opaque. An authenticated observer can legitimately register an offline Will before it publishes online status; the older device timestamp must not suppress the Will. Consumers own application-specific freshness rules.
 
 `HeartbeatPublisher` uses a Tokio interval and system From identity. Notification tasks send bounded observer errors and may schedule an exact-generation close; they are owned and stopped on shutdown. No application state survives restart.
 
 Read [broker invariants](AGENTS.md), [wire tests](../../../tests/broker_core.rs) and [vendor verification](../../../docs/development.md#vendor-maintenance-and-release) before changing hooks or session semantics.
+
+The same retained store is shared with the status endpoint. The asynchronous snapshot purges explicit expiry before reporting aggregate usage and capacity rejections.
+
+The same RMQTT shared map limits online plus offline sessions to 4096; each session mailbox is bounded independently of the delivery queue. Direct `Id` equality is used for ownership. Observer Will Delay greater than zero is rejected at authentication and zero is immediate. One denial-close task per exact generation is sufficient. The listener disables implicit message expiry, while explicit MQTT 5 expiry remains supported. Retained quota failures produce negative MQTT 5 QoS 1/2 ACKs, or close the connection where negative ACKs are unavailable; integration offers remain independent.
+
+Retained replay admission is synchronous with the session's subscription handling, with no detached per-SUBSCRIBE tasks or reset of message expiry.
+
+A dedicated one-slot kick lane remains available when the data mailbox is full. On takeover, mailbox admission closes before the bounded backlog is drained. Inflight entries reserve their old packet IDs and resume within the new receive window.

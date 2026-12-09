@@ -11,3 +11,5 @@ layer's single registry; authentication only verifies credentials.
 - Review `jwt.rs`, `subscribers.rs` and `mod.rs` together when changing auth
   flow. Require malformed-token, boundary-time, wrong-key,
   subscriber-limit and real post-auth handshake-failure tests for MQTT 3.1.1 and MQTT 5; do not log tokens or credentials.
+
+Use Ed25519 `verify_strict` for observer JWT verification; cover weak-key rejection with a negative regression.

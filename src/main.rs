@@ -12,6 +12,7 @@ use meshcore_mqtt_broker::target_mqtt::TargetBridge;
 use rmqtt::context::ServerContext;
 use rmqtt::net::Builder;
 use rmqtt::server::MqttServer;
+use rmqtt::shared::DefaultShared;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -52,6 +53,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let (internal_reservation, internal_addr) = reserve_loopback_address()?;
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
     let scx = ServerContext::new().build().await;
+    *scx.extends.shared_mut().await =
+        Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(MAX_FRONTEND_CONNECTIONS));
     let observers = ObserverRegistry::default();
     *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
         scx.clone(),
@@ -59,7 +62,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         observers.clone(),
     ));
 
-    MemoryRetainStorage::new(scx.clone()).install().await;
+    let retained = MemoryRetainStorage::new(scx.clone());
+    retained.install().await;
     let target = TargetBridge::start(config.target_mqtt.clone(), instance_id.clone())
         .map_err(std::io::Error::other)?;
     let meshcore_io = match MeshcoreIoRuntime::start(config.meshcore_io.clone()) {
@@ -78,6 +82,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let status = StatusState::new(
         instance_id.clone(),
         handler.clone(),
+        retained,
         target.clone(),
         meshcore_io.clone(),
         config.meshcore_io.enabled,
@@ -94,6 +99,9 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         .max_packet_size(config.ws_max_payload_bytes)
         .max_topic_levels(MAX_TOPIC_LEVELS)
         .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
+        .message_expiry_interval(Duration::ZERO)
+        .session_expiry_interval(Duration::from_secs(300))
+        .max_session_expiry_interval(Duration::from_secs(300))
         .bind()?
         .ws()?;
     // Both sockets use SO_REUSEPORT, so RMQTT binds while the reservation is
@@ -194,7 +202,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         timed_shutdown("MeshCore.io", runtime.stop()).await;
     }
     if let Some(bridge) = &target {
-        timed_shutdown("target MQTT", bridge.stop()).await;
+        // The bridge owns its drain deadline and must finish abort/join cleanup.
+        bridge.stop().await;
     }
     tracing::info!("shutdown: broker stopped");
 

@@ -60,36 +60,33 @@ impl Config {
                 .unwrap_or_default(),
         })?;
 
-        // Resolve the IATA allowlist the way the legacy loader did:
-        // canonical allowed_iata beats legacy allowed_regions, and an
-        // explicit iata.allowlist_enabled (or IATA_whitelist) flag wins over
-        // the implicit enablement by presence.
+        // The allowlist is mandatory. Old enable flags are accepted solely
+        // to reject a deployment that explicitly attempts to disable it.
         let entries_name = if doc.allowed_iata.is_some() {
             "allowed_iata"
         } else {
             "allowed_regions"
         };
-        let allowlist_enabled = match env_bool(&["iata", "allowlist_enabled"])? {
-            Some(enabled) => enabled,
-            None => match doc.iata.allowlist_enabled {
-                Some(enabled) => enabled,
-                None if doc.allowed_iata.is_some() => true,
-                None => doc.iata_whitelist.unwrap_or(doc.allowed_regions.is_some()),
-            },
-        };
-        if !allowlist_enabled {
+        let enabled = env_bool(&["iata", "allowlist_enabled"])?
+            .or(doc.iata.allowlist_enabled)
+            .or_else(|| {
+                if doc.allowed_iata.is_none() {
+                    doc.iata_whitelist
+                } else {
+                    None
+                }
+            });
+        if enabled == Some(false) {
             return Err(ConfigError::Invalid(
                 "iata.allowlist_enabled must be true".into(),
             ));
         }
         let entries = doc.allowed_iata.or(doc.allowed_regions).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "{entries_name} must be a non-empty list or object when the IATA allowlist is enabled"
-            ))
+            ConfigError::Invalid(format!("{entries_name} must be a non-empty list or object"))
         })?;
         if entries.is_empty() {
             return Err(ConfigError::Invalid(format!(
-                "{entries_name} must not be empty when the IATA allowlist is enabled"
+                "{entries_name} must not be empty"
             )));
         }
 
@@ -560,6 +557,41 @@ mod tests {
     }
 
     #[test]
+    fn mandatory_allowlist_needs_no_enable_flag_and_upload_queue_is_bounded() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("expected_audience: aud")
+            .replace("iata:\n  allowlist_enabled: true\n", "");
+        let dir = write_config(&base);
+        assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+        let disabled = format!("{base}iata:\n  allowlist_enabled: false\n");
+        let dir = write_config(&disabled);
+        assert!(Config::load(dir.path().join("config.yaml")).is_err());
+        let excessive = format!("{base}meshcore_io:\n  max_queued_uploads: 4097\n");
+        let dir = write_config(&excessive);
+        assert!(Config::load(dir.path().join("config.yaml")).is_err());
+    }
+
+    #[test]
+    fn remote_plaintext_integrations_require_explicit_opt_in() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("  expected_audience: aud\n");
+        for section in [
+            "target_mqtt:\n  url: mqtt://example.invalid:1883\n",
+            "meshcore_io:\n  enabled: true\n  api_url: http://example.invalid/nodes\n",
+        ] {
+            let document = format!("{base}{section}");
+            let dir = write_config(&document);
+            assert!(Config::load(dir.path().join("config.yaml")).is_err());
+            let dir = write_config(&format!("{document}  allow_insecure_transport: true\n"));
+            assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+        }
+        let dir = write_config(&format!(
+            "{base}target_mqtt:\n  url: mqtt://127.0.0.1:1883\n"
+        ));
+        assert!(Config::load(dir.path().join("config.yaml")).is_ok());
+    }
+
+    #[test]
     fn target_tls_verification_cannot_be_disabled() {
         let _lock = ENV_LOCK.lock().unwrap();
         let document = format!(
@@ -718,7 +750,7 @@ mod tests {
             std::env::set_var(NAMES[5], "9");
             std::env::set_var(NAMES[6], "4000");
             std::env::set_var(NAMES[7], "true");
-            std::env::set_var(NAMES[8], "mqtt://env.example.com:1883");
+            std::env::set_var(NAMES[8], "mqtts://env.example.com:8883");
             std::env::set_var(NAMES[9], "'envuser'");
             std::env::set_var(NAMES[10], "5000");
         }

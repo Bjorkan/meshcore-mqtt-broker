@@ -16,10 +16,12 @@ overrides and builds the validated runtime configuration. Follow
   verification. Raw legacy options that are always denied belong in
   `document.rs`, not in validated runtime types.
 - `iata.rs` owns primary/secondary IATA normalization and friendly-name
-  validation. Do not reinterpret geographic IATA codes as MeshCore scopes. A nonempty enabled allowlist is mandatory; secondary codes are not primary ingress. Preserve explicit `test` opt-in.
+  validation. Do not reinterpret geographic IATA codes as MeshCore scopes. A nonempty allowlist is mandatory; old enable flags are compatibility-only and false remains an error. Target TLS verification is mandatory; reject false for the deprecated reject_unauthorized input. Keep the MeshCore.io upload cap within 1–4096; secondary codes are not primary ingress. Preserve explicit `test` opt-in.
 - `types.rs` owns runtime settings and redacted `Debug`. Never expose target
   credentials, subscriber passwords or MeshCore.io private keys in errors or
   logs.
 - Update config unit tests and `tests/fixtures/` together for schema changes.
   Test YAML, environment precedence, invalid input, policy compile/projection bounds, built-in equivalence, legacy alias conflicts and secret redaction. Do
   not write back to the mounted configuration or add dynamic reload state.
+
+Remote plaintext integration URLs require an explicit `allow_insecure_transport` override; localhost and literal loopback are allowed for tests. Target MQTT public-extension export is opt-in.

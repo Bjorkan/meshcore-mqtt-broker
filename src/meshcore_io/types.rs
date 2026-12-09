@@ -28,7 +28,6 @@ impl RadioParams {
 /// Only data required by the process-local queue and signed upload.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UploadJob {
-    pub retries_allowed: u32,
     pub advert_timestamp: u32,
     pub node_public_key: String,
     pub raw_packet_hex: String,
@@ -40,6 +39,7 @@ pub struct UploadJob {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PosterResult {
     Accepted,
+    DryRun,
     PermanentlyRejected(String),
     Retry(String),
 }

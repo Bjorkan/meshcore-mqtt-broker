@@ -61,7 +61,6 @@
 //! backward compatibility through protocol negotiation and feature detection.
 
 use std::collections::vec_deque::VecDeque;
-use std::convert::From as _f;
 use std::fmt;
 use std::num::NonZeroU16;
 use std::ops::{Deref, DerefMut};
@@ -72,7 +71,6 @@ use async_trait::async_trait;
 #[allow(unused_imports)]
 use bitflags::Flags;
 use bytestring::ByteString;
-use futures::channel::mpsc::unbounded;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -114,6 +112,7 @@ pub struct SessionState {
     inner: Session,
     tx: Tx,
     rx: Rx,
+    kick_rx: Rx,
     pub hook: Arc<dyn Hook>,
     pub server_topic_aliases: Option<Arc<ServerTopicAliases>>,
     pub client_topic_aliases: Option<Arc<ClientTopicAliases>>,
@@ -155,9 +154,8 @@ impl SessionState {
         log::debug!("server_topic_aliases: {server_topic_aliases:?}");
         log::debug!("client_topic_aliases: {client_topic_aliases:?}");
 
-        let (tx, rx) = unbounded();
-        let tx = SessionTx::new(
-            tx,
+        let (tx, rx, kick_rx) = SessionTx::new(
+            1024,
             #[cfg(feature = "debug")]
             session.scx.clone(),
         );
@@ -167,6 +165,7 @@ impl SessionState {
             inner: session,
             tx,
             rx,
+            kick_rx,
             hook,
             // deliver_queue_tx: None,
             server_topic_aliases,
@@ -339,7 +338,24 @@ impl SessionState {
 
         tokio::pin!(deliver_timeout_delay);
 
+        // A state-transfer message is enqueued before the session is visible
+        // in the shared map. Restore it before processing kicks or packets.
+        if let Ok(msg) = state.rx.try_recv() {
+            #[cfg(feature = "debug")]
+            state.scx.stats.debug_session_channels.dec();
+            state.process_message(sink, msg, deliver_queue_tx, flags).await?;
+        }
         loop {
+            if let Ok(msg) = state.kick_rx.try_recv() {
+                #[cfg(feature = "debug")]
+                state.scx.stats.debug_session_channels.dec();
+                state.process_message(sink, msg, deliver_queue_tx, flags).await?;
+            }
+            let resume = state.out_inflight().write().await.pop_resume();
+            if let Some(msg) = resume {
+                state.reforward(sink, msg).await?;
+                continue;
+            }
             log::debug!("{:?} tokio::select! loop", state.id);
             deliver_timeout_delay.as_mut().reset(
                 Instant::now()
@@ -357,9 +373,9 @@ impl SessionState {
                 },
 
                 _ = &mut deliver_timeout_delay => {
-                    while let Some(iflt_msg) = state.out_inflight().write().await.pop_front_timeout(){
-                        log::debug!("{:?} has timeout message in inflight: {:?}", state.id, iflt_msg);
-                        state.reforward(iflt_msg).await?;
+                    let expired = state.out_inflight().write().await.pop_front_timeout();
+                    if let Some(iflt_msg) = expired {
+                        state.reforward(sink, iflt_msg).await?;
                     }
                 },
 
@@ -375,6 +391,14 @@ impl SessionState {
                         None => {
                             return Err("Message delivery queue is closed".into())
                         }
+                    }
+                }
+
+                kick = state.kick_rx.next() => {
+                    if let Some(msg) = kick {
+                        #[cfg(feature = "debug")]
+                        state.scx.stats.debug_session_channels.dec();
+                        state.process_message(sink, msg, deliver_queue_tx, flags).await?;
                     }
                 }
 
@@ -429,98 +453,57 @@ impl SessionState {
 
         loop {
             tokio::select! {
+                biased;
+                _ = &mut session_expiry_delay => {
+                    if will_delay_interval.is_some() {
+                        if let Err(e) = self.process_last_will().await {
+                            log::error!("{:?} process last will error, {:?}", self.id, e);
+                        }
+                    }
+                    break;
+                }
+                kick = self.kick_rx.next() => {
+                    if let Some(Message::Kick(sender, _, clean_start, is_admin)) = kick {
+                        #[cfg(feature = "debug")]
+                        self.scx.stats.debug_session_channels.dec();
+                        if !sender.is_closed() {
+                            self.drain_mailbox(deliver_queue_tx, true, clean_start).await;
+                            if sender.send(()).is_ok() {
+                                flags.insert(StateFlags::Kicked);
+                                if is_admin { flags.insert(StateFlags::ByAdminKick); }
+                                if clean_start { flags.insert(StateFlags::CleanStart); }
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ = &mut will_delay_interval_delay => {
+                    if will_delay_interval.is_some() {
+                        if let Err(e) = self.process_last_will().await {
+                            log::error!("{:?} process last will error, {:?}", self.id, e);
+                        }
+                        will_delay_interval = None;
+                    }
+                    will_delay_interval_delay.as_mut().reset(Instant::now() + session_expiry_interval);
+                }
                 msg = self.rx.next() => {
-                    log::debug!("{:?} recv offline msg: {:?}", self.id, msg);
-                    if let Some(msg) = msg {
-                        match msg {
-                            Message::Forward(from, p) => {
-
-                                //hook, offline_message
-                                self.hook.offline_message(from.clone(), &p).await;
-
-                                if let Err((from, p)) = deliver_queue_tx.send((from, p)).await {
-                                    log::debug!("{:?} offline deliver_dropped, from: {:?}, {:?}", self.id, from, p);
-                                    //hook, message_dropped
-                                   self.scx.extends.hook_mgr().message_dropped(Some(self.id.clone()), from, p, Reason::MessageQueueFull).await;
-                                }
-                            },
-                            Message::Kick(sender, by_id, clean_start, is_admin) => {
-                                log::debug!("{:?} offline Kicked, send kick result, to: {:?}, clean_start: {}, is_admin: {}", self.id, by_id, clean_start, is_admin);
-                                if !sender.is_closed() {
-                                    // Drain any offline messages still queued behind this Kick
-                                    // into the deliver_queue BEFORE acking the kick: the kicker
-                                    // collects the session's offline messages via
-                                    // `to_offline_info` (which only drains `deliver_queue`)
-                                    // right after the ack, so messages published while this
-                                    // offline event loop was busy would otherwise be silently
-                                    // dropped on session transfer (reconnect while the broker
-                                    // is still draining a large offline backlog).
-                                    let mut drained = 0usize;
-                                    while let Ok(Message::Forward(from, p)) = self.rx.try_recv() {
-                                        // hook, offline_message — same as the main offline event
-                                        // loop so hook consumers (web-hook `offline_message`
-                                        // rule, sys-topic offline counters, audit plugins) do not
-                                        // miss the messages drained on kick.
-                                        self.hook.offline_message(from.clone(), &p).await;
-                                        if let Err((from, p)) = deliver_queue_tx.send((from, p)).await {
-                                            log::debug!("{:?} offline deliver_dropped, from: {:?}, {:?}", self.id, from, p);
-                                            self.scx
-                                                .extends
-                                                .hook_mgr()
-                                                .message_dropped(Some(self.id.clone()), from, p, Reason::MessageQueueFull)
-                                                .await;
-                                        } else {
-                                            drained += 1;
-                                        }
-                                    }
-                                    if drained > 0 {
-                                        log::info!("{:?} drained {drained} queued offline messages before kick", self.id);
-                                    }
-                                    if let Err(e) = sender.send(()) {
-                                        log::warn!("{:?} offline Kick send response error, to: {:?}, clean_start: {}, is_admin: {}, {:?}", self.id, by_id, clean_start, is_admin, e);
-                                    }
-                                    flags.insert(StateFlags::Kicked);
-                                    if is_admin {
-                                        flags.insert(StateFlags::ByAdminKick);
-                                    }
-                                    if clean_start {
-                                        flags.insert(StateFlags::CleanStart);
-                                    }
-                                    break
-                                }else{
-                                    log::warn!("{:?} offline Kick sender is closed, to {:?}, clean_start: {}, is_admin: {}", self.id, by_id, clean_start, is_admin);
-                                }
-                            },
-                            _ => {
-                                log::debug!("{:?} offline receive message is {:?}", self.id, msg);
+                    match msg {
+                        Some(Message::Forward(from, p)) => {
+                            #[cfg(feature = "debug")]
+                            self.scx.stats.debug_session_channels.dec();
+                            self.hook.offline_message(from.clone(), &p).await;
+                            if let Err((from, p)) = deliver_queue_tx.send((from, p)).await {
+                                self.scx.extends.hook_mgr().message_dropped(Some(self.id.clone()), from, p, Reason::MessageQueueFull).await;
                             }
                         }
-                    }else{
-                        log::warn!("{:?} offline None is received from the Rx", self.id);
-                        break;
+                        Some(other) => {
+                            #[cfg(feature = "debug")]
+                            self.scx.stats.debug_session_channels.dec();
+                            log::debug!("{:?} offline receive message is {:?}", self.id, other);
+                        }
+                        None => break,
                     }
-                },
-               _ = &mut session_expiry_delay => { //, if !session_expiry_delay.is_elapsed() => {
-                  log::debug!("{:?} session expired, will_delay_interval: {:?}", self.id, will_delay_interval);
-                  if will_delay_interval.is_some() {
-                      if let Err(e) = self.process_last_will().await {
-                          log::error!("{:?} process last will error, {:?}", self.id, e);
-                      }
-                  }
-                  break
-               },
-               _ = &mut will_delay_interval_delay => { //, if !will_delay_interval_delay.is_elapsed() => {
-                  log::debug!("{:?} will delay interval, will_delay_interval: {:?}", self.id, will_delay_interval);
-                  if will_delay_interval.is_some() {
-                      if let Err(e) = self.process_last_will().await {
-                          log::error!("{:?} process last will error, {:?}", self.id, e);
-                      }
-                      will_delay_interval = None;
-                  }
-                  will_delay_interval_delay.as_mut().reset(
-                    Instant::now() + session_expiry_interval,
-                  );
-               },
+                }
             }
         }
         log::debug!("{:?} exit offline worker", self.id);
@@ -625,8 +608,9 @@ impl SessionState {
                     is_admin
                 );
                 if !sender.is_closed() {
+                    self.drain_mailbox(deliver_queue_tx, false, clean_start).await;
                     if sender.send(()).is_err() {
-                        log::warn!("{:?} Message::Kick, send response error, sender is closed", self.id);
+                        return Err(Reason::ConnectRemoteClose);
                     }
                     flags.insert(StateFlags::Kicked);
                     if is_admin {
@@ -700,13 +684,33 @@ impl SessionState {
                 }
             }
             Message::SessionStateTransfer(offline_info, clean_start) => {
-                self.transfer_session_state(clean_start, offline_info).await?;
+                self.transfer_session_state(clean_start, offline_info, deliver_queue_tx).await?;
             }
             Message::Closed(r) => {
                 return Err(r);
             }
         }
         Ok(())
+    }
+
+    // Close admission before draining, so a busy publisher cannot prolong a
+    // kick indefinitely. Preserve accepted backlog within the existing queue.
+    async fn drain_mailbox(&mut self, queue: &MessageSender, offline: bool, clean_start: bool) {
+        self.rx.close();
+        while let Ok(msg) = self.rx.try_recv() {
+            #[cfg(feature = "debug")]
+            self.scx.stats.debug_session_channels.dec();
+            if let Message::Forward(from, publish) = msg {
+                if clean_start {
+                    self.scx.extends.hook_mgr().message_dropped(Some(self.id.clone()), from, publish, Reason::ConnectKicked(false)).await;
+                } else {
+                    if offline { self.hook.offline_message(from.clone(), &publish).await; }
+                    if let Err((from, publish)) = queue.send((from, publish)).await {
+                        self.scx.extends.hook_mgr().message_dropped(Some(self.id.clone()), from, publish, Reason::MessageQueueFull).await;
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -877,7 +881,7 @@ impl SessionState {
 
     #[inline]
     async fn will_delay_interval(&self) -> Option<Duration> {
-        self.connect_info().await.ok()?.last_will().and_then(|lw| lw.will_delay_interval())
+        self.connect_info().await.ok()?.last_will().and_then(|lw| lw.will_delay_interval()).filter(|delay| !delay.is_zero())
     }
 
     #[inline]
@@ -1111,7 +1115,16 @@ impl SessionState {
             None
         };
 
-        Self::forwards(&self.scx, from, publish, message_storage_available, message_expiry_interval).await?;
+        let qos = publish.qos;
+        if let Err(error) = Self::forwards(&self.scx, from, publish, message_storage_available, message_expiry_interval).await {
+            if matches!(error.downcast_ref::<MqttError>(), Some(MqttError::PublishAckReason(PublishAckReason::QuotaExceeded, _)))
+                && qos != QoS::AtMostOnce
+                && matches!(self.connect_info().await?.as_ref(), ConnectInfo::V5(..))
+            {
+                return Ok(PublishResult::reason_code(PublishAckReason::QuotaExceeded, Some("Retained storage quota exceeded".into()), false));
+            }
+            return Err(error);
+        }
 
         Ok(PublishResult::success())
     }
@@ -1437,25 +1450,23 @@ impl SessionState {
         if let Some(qos) = sub_ret.success() {
             #[cfg(any(feature = "retain", feature = "msgstore"))]
             {
-                //send retain messages + sent storaged messages (fire-and-forget)
+                // Run replay admission in the session task. Repeated SUBSCRIBE
+                // cannot create detached tasks or concurrent retained snapshots.
                 let scx = self.scx.clone();
                 let id = self.id.clone();
                 let sub_topic_filter = sub.topic_filter.clone();
                 let sub_shared_group = sub.opts.shared_group().cloned();
                 let retain_handling = sub.opts.retain_handling();
                 let prev_opts_is_none = sub_ret.prev_opts.is_none();
-                tokio::spawn(async move {
-                    _send_subscribe_messages(
-                        scx,
-                        id,
-                        sub_topic_filter,
-                        sub_shared_group,
-                        retain_handling,
-                        prev_opts_is_none,
-                        qos,
-                    )
-                    .await;
-                });
+                _send_subscribe_messages(
+                    scx,
+                    id,
+                    sub_topic_filter,
+                    sub_shared_group,
+                    retain_handling,
+                    prev_opts_is_none,
+                    qos,
+                ).await;
             }
             //hook, session_subscribed
             self.hook.session_subscribed(sub).await;
@@ -1469,6 +1480,7 @@ impl SessionState {
         &self,
         clear_subscriptions: bool,
         mut offline_info: OfflineInfo,
+        deliver_queue_tx: &MessageSender,
     ) -> Result<()> {
         log::debug!(
                 "{:?} transfer session state, form: {:?}, subscriptions: {}, inflight_messages: {}, offline_messages: {}, clear_subscriptions: {}",
@@ -1555,19 +1567,16 @@ impl SessionState {
             self.subscriptions_extend(restored).await?;
         }
 
-        //Send previous session unacked messages
-        //[MQTT-4.4.0-1] Reforward every inflight message regardless of status:
-        //`reforward` resends the PUBLISH for UnAck/UnReceived and the owed
-        //PUBREL (via SendRerelease) for UnComplete.
-        while let Some(msg) = offline_info.inflight_messages.pop() {
-            if let Err(e) = self.reforward(msg).await {
-                log::warn!("transfer_session_state, reforward error, {e}");
-            }
-        }
+        // Restore the original inflight packet IDs in the existing window.
+        // The run loop retransmits pending entries under the new receive limit.
+        self.out_inflight().write().await.restore(offline_info.inflight_messages);
 
-        //Send offline messages
+        // Restore the previous bounded delivery queue directly. No mailbox
+        // slots are consumed by the old backlog.
         while let Some((from, p)) = offline_info.offline_messages.pop_front() {
-            self.forward(from, p).await;
+            if let Err((from, p)) = deliver_queue_tx.send((from, p)).await {
+                self.scx.extends.hook_mgr().message_dropped(Some(self.id.clone()), from, p, Reason::MessageQueueFull).await;
+            }
         }
         Ok(())
     }
@@ -1682,35 +1691,29 @@ impl SessionState {
     }
 
     #[inline]
-    async fn reforward(&self, mut iflt_msg: OutInflightMessage) -> Result<()> {
-        match iflt_msg.status {
-            MomentStatus::UnAck => {
+    async fn reforward<Io>(&self, sink: &mut Sink<Io>, mut iflt_msg: OutInflightMessage) -> std::result::Result<(), Reason>
+    where Io: AsyncRead + AsyncWrite + Unpin,
+    {
+        let result = match iflt_msg.status {
+            MomentStatus::UnAck | MomentStatus::UnReceived => {
                 iflt_msg.publish.dup = true;
-                self.forward(iflt_msg.from, iflt_msg.publish).await;
-            }
-            MomentStatus::UnReceived => {
-                iflt_msg.publish.dup = true;
-                self.forward(iflt_msg.from, iflt_msg.publish).await;
+                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await.map_err(Into::into)
             }
             MomentStatus::UnComplete => {
-                let expiry_check_res =
-                    self.hook.message_expiry_check(iflt_msg.from.clone(), &iflt_msg.publish).await;
-
-                if expiry_check_res.is_expiry() {
-                    log::warn!(
-                        "{:?} MQTT::PublishComplete is not received, from: {:?}, message: {:?}",
-                        self.id,
-                        iflt_msg.from,
-                        iflt_msg.publish
-                    );
-                    return Ok(());
-                }
-
-                //rerelease
-                self.tx.unbounded_send(Message::SendRerelease(iflt_msg))?;
+                // The receiver already acknowledged PUBLISH with PUBREC;
+                // finish the QoS 2 handshake even if the payload has expired.
+                self.send_rerelease(sink, iflt_msg.clone()).await
+            }
+        };
+        // A transport failure during a retransmission must not lose the old
+        // packet ID/state before another reconnect.
+        if result.is_err() {
+            let mut inflight = self.out_inflight().write().await;
+            if iflt_msg.publish.packet_id.is_some_and(|id| !inflight.exist(&id.get())) {
+                inflight.push_back(iflt_msg);
             }
         }
-        Ok(())
+        result
     }
 
     #[inline]
@@ -1761,24 +1764,6 @@ impl SessionState {
             }
         };
         Ok(())
-    }
-
-    #[inline]
-    pub(crate) async fn forward(&self, from: From, p: Publish) {
-        let res = if let Err(e) = self.tx.unbounded_send(Message::Forward(from, p)) {
-            if let Message::Forward(from, p) = e.into_inner() {
-                Err((from, p, Reason::from("Send Publish message error, Tx is closed")))
-            } else {
-                Ok(())
-            }
-        } else {
-            Ok(())
-        };
-
-        if let Err((from, p, reason)) = res {
-            //hook, message_dropped
-            self.scx.extends.hook_mgr().message_dropped(Some(self.id.clone()), from, p, reason).await;
-        }
     }
 
     #[inline]
@@ -2113,7 +2098,7 @@ async fn _send_retain_messages(
         retain.publish.qos = retain.publish.qos.less_value(qos);
         retain.publish.topic = topic;
         retain.publish.packet_id = None;
-        retain.publish.create_time = Some(timestamp_millis());
+        // Preserve the original timestamp so replay cannot restart MQTT 5 expiry.
 
         log::debug!("{:?} retain.publish: {:?}", id, retain.publish);
 
@@ -2195,7 +2180,7 @@ impl RetainLoadCallback for SendRetainMessagesHandler {
 
 /// Fire-and-forget handler for sending retain + storaged messages on subscribe.
 ///
-/// Runs inside a `tokio::spawn` so the subscribe response is not blocked.
+/// Runs in the owning session task before SUBACK, with bounded enqueue.
 /// Logs errors internally — no error propagation to the caller.
 #[inline]
 #[allow(unused_variables)]

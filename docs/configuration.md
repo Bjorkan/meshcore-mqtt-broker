@@ -71,7 +71,6 @@ For example, the following configuration allows Jönköping and Stockholm as pri
 
 ```yaml
 iata:
-  allowlist_enabled: true
   allow_test_ingress: false
 allowed_iata:
   JKG:
@@ -83,15 +82,15 @@ allowed_iata:
 
 | YAML path | Type/default | Validation / meaning | Env |
 | --- | --- | --- | --- |
-| `iata.allowlist_enabled` | boolean, inferred if omitted (canonical allowlist enables it; legacy fallback may require its flag) | must be true; false fails startup | Yes |
+| `iata.allowlist_enabled` | deprecated boolean, optional | omit; allowlist always required; false fails startup | Yes |
 | `iata.allow_test_ingress` | boolean, false | permits special lowercase test ingress | Yes |
 | allowed_iata | nonempty list or mapping | required primary IATA codes; canonical source | No |
 | `allowed_iata.CODE.friendly_name` | optional string | trimmed nonempty label, at most 120 characters, no control characters | No |
 | `allowed_iata.CODE.secondary_iata` | list or CSV, [] | secondary codes mapped to primary; not accepted as primary ingress | No |
 | allowed_regions | legacy list or mapping | fallback if allowed_iata absent | No |
-| IATA_whitelist | legacy boolean | fallback flag for legacy shape | No |
+| IATA_whitelist | deprecated legacy boolean | checked only for legacy shape; false fails startup unless overridden | No |
 
-Codes normalize to uppercase three-letter ASCII identifiers. Duplicates and primary/secondary overlap fail startup; secondary_region is an alias for secondary_iata. The allowlist must not be empty. Canonical allowed_iata takes precedence over allowed_regions; an explicit environment flag or iata.allowlist_enabled wins over inferred enablement. IATA geography is not MeshCore logical scope.
+Codes normalize to uppercase three-letter ASCII identifiers. Duplicates and primary/secondary overlap fail startup; secondary_region is an alias for secondary_iata. The allowlist must not be empty. Canonical allowed_iata takes precedence over allowed_regions; deprecated environment and YAML enable flags retain their precedence only to reject explicit disabling. IATA geography is not MeshCore logical scope.
 
 ## Target MQTT
 
@@ -102,7 +101,7 @@ These settings enable forwarding to a second MQTT broker. See [Target MQTT](inte
 | `target_mqtt.url` | string, "" | empty disables; mqtt:// or mqtts:// with host |
 | `target_mqtt.username` | string, "" | nonempty value overrides URL username |
 | `target_mqtt.password` | string, "" | nonempty value overrides URL password |
-| `target_mqtt.reject_unauthorized` | boolean, true | must be true even if disabled |
+| `target_mqtt.reject_unauthorized` | deprecated boolean, true | omit; false fails startup even if disabled |
 | `target_mqtt.reconnect_period_ms` | integer, 5000 | 0–300000 when enabled; 0 disables reconnect, 1–999 normalized to 1000 |
 | `target_mqtt.connect_timeout_ms` | integer, 30000 | 1000–300000 when enabled |
 
@@ -121,10 +120,11 @@ These settings control optional uploads of verified node adverts to MeshCore.io.
 | `meshcore_io.min_reupload_seconds` | integer, 3600 | 0–86400 |
 | `meshcore_io.request_timeout_ms` | integer, 10000 | 1000–120000 |
 | `meshcore_io.workers` | integer, 1 | 1–32 |
-| `meshcore_io.max_queued_uploads` | integer, 250 | 1–100000 |
+| `meshcore_io.max_queued_uploads` | integer, 250 | 1–4096; reduce older larger values before upgrading |
 | `meshcore_io.attempts` | integer, 3 | 1–100 |
-| `meshcore_io.retry_delay_ms` | integer, 5000 | 0–300000 |
-| `meshcore_io.ingress_dedup_ms` | integer, 10000 | 1000–300000 |
+| `meshcore_io.retry_delay_ms` | integer, 5000 | 0–300000; fixed delay between HTTP attempts |
+
+Existing `meshcore_io.ingress_dedup_ms` settings and their environment override are no longer used; remove them. Deduplication is based on the verified node advert timestamp and one outstanding upload per node.
 
 ## Healthcheck
 
@@ -143,3 +143,13 @@ The broker validates the configuration before opening its listener. Read the sta
 RUST_LOG controls logging verbosity (default info); it is not a YAML field. For implementation details, see [configuration internals](../src/config/README.md).
 
 Sources: [document](../src/config/document.rs), [loader](../src/config/mod.rs), [environment](../src/config/environment.rs), [validation](../src/config/validation.rs), [example](../config.yaml).
+
+### Integration security opt-ins
+
+| YAML path | Default | Meaning |
+| --- | --- | --- |
+| `target_mqtt.forward_public_extensions` | false | opt in to all public extension topics; reserved roots remain excluded |
+| `target_mqtt.allow_insecure_transport` | false | permit remote mqtt:// instead of mqtts:// |
+| `meshcore_io.allow_insecure_transport` | false | permit remote http:// instead of https:// |
+
+All three support environment overrides. Literal loopback IP addresses and localhost are exempt from the plaintext restriction. Existing remote plaintext deployments must migrate to TLS or explicitly opt in before upgrade.

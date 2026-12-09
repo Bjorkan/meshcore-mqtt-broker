@@ -1196,11 +1196,12 @@ impl Hook for DefaultHook {
         if expiry_interval == 0 {
             return MessageExpiryCheckResult::Remaining(None);
         }
-        let remaining = timestamp_millis() - publish.create_time.unwrap_or_else(timestamp_millis);
-        if remaining < expiry_interval {
-            return MessageExpiryCheckResult::Remaining(NonZeroU32::new(
-                ((expiry_interval - remaining) / 1000) as u32,
-            ));
+        let elapsed = timestamp_millis().saturating_sub(publish.create_time.unwrap_or_else(timestamp_millis)).max(0);
+        if elapsed < expiry_interval {
+            // An unexpired fractional second must not turn into None
+            // (which would remove the MQTT expiry property entirely).
+            let seconds = ((expiry_interval - elapsed) as u64).div_ceil(1000).min(u64::from(u32::MAX));
+            return MessageExpiryCheckResult::Remaining(NonZeroU32::new(seconds as u32));
         }
         MessageExpiryCheckResult::Expiry
     }
