@@ -25,26 +25,14 @@ impl RadioParams {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// Only data required by the process-local queue and signed upload.
+#[derive(Clone, Debug, PartialEq)]
 pub struct UploadJob {
-    pub request_id: String,
     pub retries_allowed: u32,
-    pub advert_key: String,
     pub advert_timestamp: u32,
-    pub advert_type: String,
-    pub node_name: String,
     pub node_public_key: String,
     pub raw_packet_hex: String,
-    pub observer_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observer_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latitude: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub longitude: Option<f64>,
     pub radio_params: RadioParams,
-    pub enqueued_at: u64,
 }
 
 /// A fully classified upload result. The queue never reparses HTTP response

@@ -5,8 +5,8 @@ use rmqtt::types::{CodecPublish, From, Id, Publish};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 
-/// Mirrors the legacy TypeScript `heartbeat.ts`: one broker-originated
-/// QoS 0 publish to `heartbeat/` immediately at start, then every 30 s.
+/// One broker-originated QoS 0 publish to `heartbeat/` immediately at start,
+/// then every 30 s.
 pub const BROKER_HEARTBEAT_TOPIC: &str = "heartbeat/";
 pub const BROKER_HEARTBEAT_MESSAGE: &str = "Hjärtat slår";
 pub const BROKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -39,8 +39,7 @@ impl HeartbeatPublisher {
         let mut ticker = tokio::time::interval(self.interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            // The first tick completes immediately, matching the legacy
-            // publish-at-start behavior.
+            // The first tick completes immediately so a heartbeat is sent at startup.
             ticker.tick().await;
             self.publish().await;
         }

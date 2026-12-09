@@ -13,16 +13,6 @@ pub struct AllowedPublish {
     pub retain: bool,
 }
 
-pub fn authorize_publish(
-    config: &Config,
-    principal: &Principal,
-    owns_observer: bool,
-    topic: &str,
-    payload: &[u8],
-) -> Result<AllowedPublish, ObserverError> {
-    authorize_publish_with_retain(config, principal, owns_observer, topic, payload, false)
-}
-
 /// Pass the MQTT RETAIN flag through instead of choosing it from subtopic.
 pub fn authorize_publish_with_retain(
     config: &Config,
@@ -161,7 +151,7 @@ fn authorize_observer_publish(
     if subtopic == "serial/commands" {
         return Err(denied_parsed(
             Code::PublishReservedSubtopic,
-            "serial/commands is admin-only.",
+            "serial/commands requires an authorized subscriber policy.",
             &parsed,
         ));
     }

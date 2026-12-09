@@ -10,7 +10,7 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | --- | --- |
 | [hooks.rs](hooks.rs) | `MeshcoreHandler` and RMQTT Handler registration |
 | [observer.rs](observer.rs) | `ObserverRegistry` and exact-generation lifecycle |
-| [router.rs](router.rs) | `RoleRouter` wraps `DefaultRouter`, filters candidate relations |
+| [router.rs](router.rs) | `PolicyRouter` wraps `DefaultRouter`, filters candidate relations |
 | [retained.rs](retained.rs) | `MemoryRetainStorage` implements `RetainStorage` |
 | [status_guard.rs](status_guard.rs) | Per-key timestamp ordering |
 | [notifications.rs](notifications.rs) | Denial publication and tracked delayed closes |
@@ -40,7 +40,7 @@ The post-CONNACK handler currently uses the RMQTT per-client `try_lock`, checks 
 
 ## Routing, retained storage and delivery
 
-`RoleRouter` delegates relation management to `DefaultRouter` and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so `RetainAuthorize` is a separate early check.
+`PolicyRouter` delegates relation management to `DefaultRouter` and filters matching relations by the actual principal and ownership; the denied-Will sink has no matches. Relations carry exact session IDs. RMQTT retained replay bypasses ordinary router matching, so `RetainAuthorize` is a separate early check.
 
 `MemoryRetainStorage` has `Arc<Inner>` with a Tokio `Mutex<State>`. State uses a `BTreeMap` of topic to original Retain plus optional `Instant` deadline, and a `BTreeSet` of expiry keys. Expired entries are purged during storage operations. `get` scans matching entries; storage is not capped and never applies recipient redaction. `maximum_entries` tracks a high-water mark, not a capacity limit.
 

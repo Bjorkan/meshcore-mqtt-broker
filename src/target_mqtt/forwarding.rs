@@ -17,8 +17,6 @@ pub struct TargetBridge {
 }
 
 struct Inner {
-    config: TargetMqttConfig,
-    client_id: String,
     sink: Arc<dyn TargetSink>,
     dropped: AtomicU64,
     successful: AtomicU64,
@@ -42,26 +40,14 @@ impl TargetBridge {
             return Ok(None);
         }
         let sink = RumqttTarget::connect(&config, &client_id)?;
-        Ok(Some(Self::with_sink(config, client_id, sink)))
+        Ok(Some(Self::with_sink(sink)))
     }
 
-    pub fn with_sink(
-        config: TargetMqttConfig,
-        client_id: String,
-        sink: Arc<dyn TargetSink>,
-    ) -> Self {
-        Self::with_limits(
-            config,
-            client_id,
-            sink,
-            TARGET_PUBLISH_TIMEOUT,
-            TARGET_MAX_PENDING,
-        )
+    pub fn with_sink(sink: Arc<dyn TargetSink>) -> Self {
+        Self::with_limits(sink, TARGET_PUBLISH_TIMEOUT, TARGET_MAX_PENDING)
     }
 
-    pub fn with_limits(
-        config: TargetMqttConfig,
-        client_id: String,
+    fn with_limits(
         sink: Arc<dyn TargetSink>,
         publish_timeout: Duration,
         max_pending: usize,
@@ -70,8 +56,6 @@ impl TargetBridge {
         let (tx, rx) = mpsc::channel(max_pending);
         let bridge = Self {
             inner: Arc::new(Inner {
-                config,
-                client_id,
                 sink,
                 dropped: AtomicU64::new(0),
                 successful: AtomicU64::new(0),
@@ -87,10 +71,6 @@ impl TargetBridge {
         let worker = tokio::spawn(async move { worker_bridge.worker_loop(rx).await });
         *bridge.inner.worker.lock().unwrap() = Some(worker);
         bridge
-    }
-
-    pub fn offer_publish(&self, public_key: &str, topic: &str, payload: Bytes) {
-        self.offer_publish_with_retain(public_key, topic, payload, false);
     }
 
     /// Forward the exact MQTT retain flag; no implicit neighbor retention.
@@ -179,13 +159,9 @@ impl TargetBridge {
     }
 
     pub fn status(&self) -> TargetStatus {
-        let parsed = url::Url::parse(&self.inner.config.url).ok();
         TargetStatus {
             enabled: true,
             connected: self.inner.sink.connected(),
-            target_url: Some(redact_target_url(&self.inner.config.url)),
-            target_host: parsed.and_then(|url| url.host_str().map(str::to_owned)),
-            client_id: Some(self.inner.client_id.clone()),
             dropped_messages: self.inner.dropped.load(Ordering::Relaxed),
             successful_messages: self.inner.successful.load(Ordering::Relaxed),
         }
@@ -212,7 +188,7 @@ impl TargetBridge {
     }
 }
 
-pub fn should_forward_to_target(public_key: &str, topic: &str) -> bool {
+fn should_forward_to_target(public_key: &str, topic: &str) -> bool {
     let parts = topic.split('/').collect::<Vec<_>>();
     if parts.len() != 4 || parts[0] != "meshcore" {
         return false;
@@ -226,18 +202,6 @@ pub fn should_forward_to_target(public_key: &str, topic: &str) -> bool {
     )
 }
 
-pub fn redact_target_url(value: &str) -> String {
-    if let Ok(mut url) = url::Url::parse(value) {
-        if !url.username().is_empty() {
-            let _ = url.set_username("***");
-        }
-        if url.password().is_some() {
-            let _ = url.set_password(Some("***"));
-        }
-        return url.to_string();
-    }
-    value.to_owned()
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,14 +247,6 @@ mod tests {
         async fn stop(&self) {}
     }
 
-    fn config() -> TargetMqttConfig {
-        TargetMqttConfig {
-            enabled: true,
-            url: "mqtts://user:secret@example.com:8883".into(),
-            ..Default::default()
-        }
-    }
-
     async fn settle(bridge: &TargetBridge) {
         for _ in 0..100 {
             if bridge.inner.pending.load(Ordering::Acquire) == 0 {
@@ -302,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn forwarding_policy_is_exact_and_redaction_hides_credentials() {
+    fn forwarding_policy_is_exact() {
         for subtopic in ["status", "STATUS", "packets", "neighbors"] {
             assert!(should_forward_to_target(
                 KEY,
@@ -321,30 +277,44 @@ mod tests {
                 &format!("meshcore/STO/{KEY}/{subtopic}")
             ));
         }
-        let redacted = redact_target_url("mqtts://user:secret@example.com:8883");
-        assert!(!redacted.contains("user"));
-        assert!(!redacted.contains("secret"));
     }
 
     #[tokio::test]
     async fn offline_queue_and_publish_results_have_compatible_counters() {
         let sink = Arc::new(FakeSink::default());
-        let bridge = TargetBridge::with_sink(config(), "test".into(), sink.clone());
-        bridge.offer_publish(
+        let bridge = TargetBridge::with_sink(sink.clone());
+        bridge.offer_publish_with_retain(
             KEY,
             &format!("meshcore/STO/{KEY}/status"),
             Bytes::from_static(b"{}"),
+            false,
         );
-        assert_eq!(bridge.status().dropped_messages, 1);
+        assert_eq!(
+            bridge.status(),
+            TargetStatus {
+                enabled: true,
+                connected: false,
+                dropped_messages: 1,
+                successful_messages: 0,
+            }
+        );
         sink.connected.store(true, Ordering::Release);
-        bridge.offer_publish(
+        bridge.offer_publish_with_retain(
             KEY,
             &format!("meshcore/STO/{KEY}/status"),
             Bytes::from_static(b"{}"),
+            false,
         );
         settle(&bridge).await;
-        assert_eq!(bridge.status().successful_messages, 1);
-        assert_eq!(bridge.status().dropped_messages, 1);
+        assert_eq!(
+            bridge.status(),
+            TargetStatus {
+                enabled: true,
+                connected: true,
+                dropped_messages: 1,
+                successful_messages: 1,
+            }
+        );
         bridge.stop().await;
     }
 
@@ -352,7 +322,7 @@ mod tests {
     async fn retention_matches_the_incoming_flag_and_explicit_clear() {
         let sink = Arc::new(FakeSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_sink(config(), "test".into(), sink.clone());
+        let bridge = TargetBridge::with_sink(sink.clone());
         let topic = format!("meshcore/STO/{KEY}/status");
         let neighbor = format!("meshcore/STO/{KEY}/neighbors");
         bridge.offer_publish_with_retain(KEY, &topic, Bytes::from_static(b"old"), true);
@@ -376,13 +346,7 @@ mod tests {
     async fn target_does_not_generate_implicit_expiry_or_capacity_clears() {
         let sink = Arc::new(FakeSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(
-            config(),
-            "test".into(),
-            sink.clone(),
-            Duration::from_secs(1),
-            100,
-        );
+        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 100);
         for iata in ["STO", "MMX", "GOT"] {
             bridge.offer_publish_with_retain(
                 KEY,
@@ -431,17 +395,18 @@ mod tests {
     async fn publish_timeout_drops_the_message_and_the_worker_continues() {
         let sink = Arc::new(BlockingSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge =
-            TargetBridge::with_limits(config(), "test".into(), sink, Duration::from_millis(50), 10);
-        bridge.offer_publish(
+        let bridge = TargetBridge::with_limits(sink, Duration::from_millis(50), 10);
+        bridge.offer_publish_with_retain(
             KEY,
             &format!("meshcore/STO/{KEY}/status"),
             Bytes::from_static(b"{}"),
+            false,
         );
-        bridge.offer_publish(
+        bridge.offer_publish_with_retain(
             KEY,
             &format!("meshcore/STO/{KEY}/packets"),
             Bytes::from_static(b"{}"),
+            false,
         );
         settle(&bridge).await;
         assert_eq!(bridge.status().dropped_messages, 2);
@@ -483,13 +448,7 @@ mod tests {
     async fn retained_publish_order_matches_offer_order_under_delay() {
         let sink = Arc::new(GatedSink::default());
         sink.connected.store(true, Ordering::Release);
-        let bridge = TargetBridge::with_limits(
-            config(),
-            "test".into(),
-            sink.clone(),
-            Duration::from_secs(1),
-            10,
-        );
+        let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 10);
         let first = format!("meshcore/STO/{KEY}/neighbors");
         let second = format!("meshcore/MMX/{KEY}/neighbors");
         bridge.offer_publish_with_retain(KEY, &first, Bytes::from_static(b"older"), true);

@@ -96,7 +96,7 @@ async fn target_bridge_publishes_in_order_and_replays_retained_neighbors() {
 
     let status_topic = format!("meshcore/STO/{KEY}/status");
     let neighbors_topic = format!("meshcore/STO/{KEY}/neighbors");
-    bridge.offer_publish(KEY, &status_topic, Bytes::from_static(b"status"));
+    bridge.offer_publish_with_retain(KEY, &status_topic, Bytes::from_static(b"status"), false);
     bridge.offer_publish_with_retain(
         KEY,
         &neighbors_topic,
@@ -159,7 +159,7 @@ async fn target_bridge_recovers_when_the_remote_broker_comes_online() {
     .unwrap()
     .unwrap();
     let topic = format!("meshcore/STO/{KEY}/status");
-    bridge.offer_publish(KEY, &topic, Bytes::from_static(b"offline"));
+    bridge.offer_publish_with_retain(KEY, &topic, Bytes::from_static(b"offline"), false);
     assert_eq!(bridge.status().dropped_messages, 1);
     assert_eq!(bridge.status().successful_messages, 0);
 
@@ -180,7 +180,7 @@ async fn target_bridge_recovers_when_the_remote_broker_comes_online() {
     .await
     .expect("target bridge did not reconnect");
 
-    bridge.offer_publish(KEY, &topic, Bytes::from_static(b"online"));
+    bridge.offer_publish_with_retain(KEY, &topic, Bytes::from_static(b"online"), false);
     let delivered = next_publish(&mut events).await;
     assert_eq!(delivered.topic, topic);
     assert_eq!(delivered.payload.as_ref(), b"online");

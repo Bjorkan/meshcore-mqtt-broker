@@ -14,13 +14,13 @@ use std::sync::Arc;
 
 pub const DENIED_WILL_SINK_TOPIC: &str = "$meshcore/denied-will";
 
-pub struct RoleRouter {
+pub struct PolicyRouter {
     inner: DefaultRouter,
     config: Arc<Config>,
     ownership: ObserverRegistry,
 }
 
-impl RoleRouter {
+impl PolicyRouter {
     pub fn new(scx: ServerContext, config: Arc<Config>, ownership: ObserverRegistry) -> Self {
         Self {
             inner: DefaultRouter::new(Some(scx)),
@@ -31,7 +31,7 @@ impl RoleRouter {
 }
 
 #[async_trait]
-impl Router for RoleRouter {
+impl Router for PolicyRouter {
     async fn add(
         &self,
         topic_filter: &str,
@@ -122,7 +122,6 @@ impl Router for RoleRouter {
 mod tests {
     use super::*;
     use crate::config::{Projection, builtin};
-    use crate::mqtt::policy::route_allows;
 
     const KEY: &str = "4852B69364572B52EFA1B6BB3E6D0ABED4F389A1CBFBB60A9BBA2CCE649CAF0E";
 
@@ -134,22 +133,22 @@ mod tests {
     }
 
     #[test]
-    fn forward_visibility_matches_subscriber_roles() {
+    fn forward_visibility_matches_subscriber_policies() {
         let public = format!("meshcore/STO/{KEY}/packets");
         let internal = format!("meshcore/STO/{KEY}/internal/state");
         let serial = format!("meshcore/STO/{KEY}/serial/commands");
         let error = format!("meshcore/STO/{KEY}/error");
-        for role in [builtin("2"), builtin("3")] {
-            let subscriber = principal(role);
-            assert!(route_allows(&subscriber, &public));
-            assert!(!route_allows(&subscriber, &internal));
-            assert!(!route_allows(&subscriber, &serial));
-            assert!(!route_allows(&subscriber, &error));
-            assert!(!route_allows(&subscriber, "$SYS/broker/health"));
+        for policy in [builtin("2"), builtin("3")] {
+            let subscriber = principal(policy);
+            assert!(delivery_allows(&subscriber, &public, true));
+            assert!(!delivery_allows(&subscriber, &internal, true));
+            assert!(!delivery_allows(&subscriber, &serial, true));
+            assert!(!delivery_allows(&subscriber, &error, true));
+            assert!(!delivery_allows(&subscriber, "$SYS/broker/health", true));
         }
         let admin = principal(builtin("1"));
         for topic in [&public, &internal, &serial, &error] {
-            assert!(route_allows(&admin, topic));
+            assert!(delivery_allows(&admin, topic, true));
         }
     }
 
@@ -158,21 +157,25 @@ mod tests {
         let observer = Principal::Publisher {
             public_key: KEY.into(),
         };
-        assert!(route_allows(
+        assert!(delivery_allows(
             &observer,
-            &format!("meshcore/STO/{KEY}/error")
+            &format!("meshcore/STO/{KEY}/error"),
+            true
         ));
-        assert!(route_allows(
+        assert!(delivery_allows(
             &observer,
-            &format!("meshcore/STO/{KEY}/serial/commands")
+            &format!("meshcore/STO/{KEY}/serial/commands"),
+            true
         ));
-        assert!(!route_allows(
+        assert!(!delivery_allows(
             &observer,
-            &format!("meshcore/STO/{KEY}/packets")
+            &format!("meshcore/STO/{KEY}/packets"),
+            true
         ));
-        assert!(!route_allows(
+        assert!(!delivery_allows(
             &observer,
-            &format!("meshcore/STO/{}/error", "0".repeat(64))
+            &format!("meshcore/STO/{}/error", "0".repeat(64)),
+            true
         ));
     }
 
@@ -209,7 +212,7 @@ mod tests {
     }
 
     #[test]
-    fn limited_role_filters_only_exact_canonical_subtopics() {
+    fn limited_policy_filters_only_exact_canonical_subtopics() {
         let limited = builtin("3");
         let project =
             |topic: &str, data: &[u8]| match limited.projection(topic, data, false).unwrap() {

@@ -13,6 +13,7 @@ pub enum ObserverErrorCode {
     AuthInvalidPassword,
     AuthWrongAudience,
     AuthStaleToken,
+    // Reserved wire-code names; no current production emission path.
     AuthShuttingDown,
     AuthInternalError,
     SubscriberConnectionLimit,
@@ -32,6 +33,7 @@ pub enum ObserverErrorCode {
     PublishInvalidJson,
     PublishOriginMissing,
     PublishOriginMismatch,
+    // Reserved wire-code names; no current production emission path.
     PublishUnknownClient,
     PublishInternalError,
 }

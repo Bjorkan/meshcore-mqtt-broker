@@ -20,9 +20,6 @@ pub enum TargetError {
 pub struct TargetStatus {
     pub enabled: bool,
     pub connected: bool,
-    pub target_url: Option<String>,
-    pub target_host: Option<String>,
-    pub client_id: Option<String>,
     pub dropped_messages: u64,
     pub successful_messages: u64,
 }
