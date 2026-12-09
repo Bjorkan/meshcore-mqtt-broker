@@ -4,7 +4,12 @@
 
 Collect device status, packets and neighbor information from authenticated MeshCore observers. Give dashboards and tools controlled access to that data, or forward it to other services.
 
-This is the codebase behind [Meshat.se MeshCore MQTT](https://meshcore-mqtt.meshat.se). You can also run your own instance on a server or home lab using Docker. No database is required.
+You can run your own instance on a server or home lab using Docker. No database is required.
+
+## Projects using this broker
+
+- [Meshat.se](https://meshat.se/) ([MeshCore MQTT instance](https://meshcore-mqtt.meshat.se))
+- [Greater Boston Mesh](https://bostonme.sh/)
 
 ## How it works
 
