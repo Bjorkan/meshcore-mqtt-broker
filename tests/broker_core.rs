@@ -1323,14 +1323,22 @@ async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchange
         &token,
     )
     .await;
-    let mut full = connect(
+    let mut full = connect_path(
         broker.port,
+        "/mqtt",
         "payload-beacon",
         "full",
         broker.password.as_str(),
     )
     .await;
-    assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
+    full.send(Message::Binary(
+        mqtt_subscribe_qos(1, "meshcore/#", 1).into(),
+    ))
+    .await
+    .unwrap();
+    let suback = read_packet(&mut full).await;
+    assert_eq!(suback[0], 0x90);
+    assert_eq!(suback.last(), Some(&1));
     let base = format!("meshcore/STO/{key}");
     // OffbandMesh uses topic identity, Agessaman's polling protocol embeds
     // identity and application signatures. The broker leaves both intact.
@@ -1344,9 +1352,21 @@ async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchange
         ("pollkey", serde_json::json!({"origin_id":key,"v":1,"poll_key":"application-owned","sig":"application-owned"}).to_string().into_bytes()),
     ] {
         let topic = format!("{base}/{leaf}");
-        publish(&mut observer, &topic, &payload).await;
-        assert_eq!(decode_publish(&read_packet(&mut full).await), (topic.clone(), payload.clone()));
-        expected.push((topic, payload, false));
+        let retain = leaf == "pollkey";
+        let qos = if leaf == "packets" {
+            publish(&mut observer, &topic, &payload).await;
+            0
+        } else {
+            qos1_publish(&mut observer, &topic, &payload, retain).await;
+            1
+        };
+        let delivered = read_packet(&mut full).await;
+        assert_eq!((delivered[0] >> 1) & 0x03, qos);
+        assert_eq!(decode_publish(&delivered), (topic.clone(), payload.clone()));
+        if qos == 1 {
+            puback(&mut full, wire_packet_id(&delivered)).await;
+        }
+        expected.push((topic, payload, retain));
     }
     for _ in 0..100 {
         if sink.writes.lock().unwrap().len() == expected.len() {
@@ -1355,6 +1375,20 @@ async fn real_observer_packet_and_public_polling_envelopes_pass_through_unchange
         sleep(Duration::from_millis(2)).await;
     }
     assert_eq!(*sink.writes.lock().unwrap(), expected);
+
+    let mut late = connect(
+        broker.port,
+        "payload-beacon-late",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    assert_eq!(subscribe(&mut late, 1, "meshcore/#").await, 0);
+    let retained = read_packet(&mut late).await;
+    assert_eq!(retained[0] & 0x01, 0x01);
+    let (topic, payload, _) = expected.last().unwrap();
+    assert_eq!(decode_publish(&retained), (topic.clone(), payload.clone()));
+    assert_no_packet(&mut late).await;
     target.stop().await;
 }
 
