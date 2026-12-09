@@ -25,6 +25,12 @@ The bridge defaults to forwarding exact status, packets and neighbors topics (ca
 
 After restarting with the integration enabled, check target.connected and the droppedMessages/successfulMessages counters in [status](operations.md#health-and-status).
 
+### Beacon and Observer Poll
+
+Connect Beacon directly to the broker over `wss://<broker-host>/mqtt` through a TLS reverse proxy. Use a dedicated Beacon account with the built-in FULL_ACCESS policy (policy `2`), as described in the [subscriber policy guide](policies.md). Beacon subscribes to `meshcore/#`; do not redact fields in signed polling messages. If Beacon connects to a separate Target MQTT broker instead, set `target_mqtt.forward_public_extensions: true` on this broker so the poll topics are forwarded.
+
+The broker passes application signatures through unchanged. Beacon Server [v2.3.4](https://github.com/MeshCore-Beacon/beacon-server/releases/tag/v2.3.4) does not verify the v2 signatures on `polling` and `telemetry` from the [Observer Poll firmware](https://github.com/agessaman/MeshCore/tree/observer-firmware-poll) at commit [`f40e9e3`](https://github.com/agessaman/MeshCore/commit/f40e9e3). The [upstream Beacon fix](https://github.com/MeshCore-Beacon/beacon-server/commit/a2b81b8c092a21d6ca9c834244b7597331690940) adds support for those messages. Use a Beacon build containing that fix for this poll firmware, and verify poller registration and a fresh telemetry reading in staging before upgrading production. MQTT connectivity alone does not confirm that Beacon accepted either message.
+
 ## MeshCore.io
 
 Enable this integration if you want to share cryptographically verified repeater, room and sensor adverts with the public MeshCore.io map. First use dry-run mode so you can inspect the behavior without uploading to the public service.
