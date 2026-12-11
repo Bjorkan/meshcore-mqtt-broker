@@ -10,17 +10,16 @@ pub(super) const FIRMWARE_NEIGHBORS_JSON_BUFFER_BYTES: usize = 10_240;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AllowedPublish {
     pub topic: String,
-    pub retain: bool,
 }
 
-/// Pass the MQTT RETAIN flag through instead of choosing it from subtopic.
-pub fn authorize_publish_with_retain(
+/// Authorize a publication independently of the incoming MQTT RETAIN flag.
+/// RETAIN is normalized by the broker adapter, not by policy.
+pub fn authorize_publish(
     config: &Config,
     principal: &Principal,
     owns_observer: bool,
     topic: &str,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     // Bound recursive trie processing before any publish is routed or
     // retained. This covers ordinary publishes, Last Wills (which share this
@@ -35,7 +34,7 @@ pub fn authorize_publish_with_retain(
     }
     match principal {
         Principal::Subscriber { policy, .. } => {
-            let allowed = authorize_command_publish(config, topic, payload, retain)?;
+            let allowed = authorize_command_publish(config, topic, payload)?;
             if policy.can_publish(&allowed.topic) {
                 Ok(allowed)
             } else {
@@ -47,7 +46,7 @@ pub fn authorize_publish_with_retain(
             }
         }
         Principal::Publisher { public_key } => {
-            authorize_observer_publish(config, public_key, owns_observer, topic, payload, retain)
+            authorize_observer_publish(config, public_key, owns_observer, topic, payload)
         }
     }
 }
@@ -56,7 +55,6 @@ fn authorize_command_publish(
     config: &Config,
     topic: &str,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     let parsed = parse_meshcore_topic(topic).ok_or_else(|| {
         denied(
@@ -87,7 +85,6 @@ fn authorize_command_publish(
     }
     Ok(AllowedPublish {
         topic: normalized_topic(&parsed),
-        retain,
     })
 }
 
@@ -97,7 +94,6 @@ fn authorize_observer_publish(
     owns_observer: bool,
     topic: &str,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     if !topic.starts_with("meshcore/") {
         return Err(denied(
@@ -173,7 +169,7 @@ fn authorize_observer_publish(
         ));
     }
     if subtopic == "serial/responses" {
-        return authorize_serial_response(&parsed, payload, retain);
+        return authorize_serial_response(&parsed, payload);
     }
 
     let json_limit = if subtopic == "neighbors" {
@@ -194,14 +190,9 @@ fn authorize_observer_publish(
             &parsed,
         ));
     }
-    // Empty retained payload clears this topic; ownership and topic ACL
-    // are checked before this point, so origin_id is not required for clear.
-    if !(retain && payload.is_empty()) {
-        validate_json_origin(payload, public_key, &parsed)?;
-    }
+    validate_json_origin(payload, public_key, &parsed)?;
     Ok(AllowedPublish {
         topic: normalized_topic(&parsed),
-        retain,
     })
 }
 
@@ -262,14 +253,7 @@ fn validate_iata(config: &Config, parsed: &MeshcoreTopic) -> Result<(), Observer
 fn authorize_serial_response(
     parsed: &MeshcoreTopic,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
-    if payload.is_empty() && retain {
-        return Ok(AllowedPublish {
-            topic: normalized_topic(parsed),
-            retain: true,
-        });
-    }
     if payload.len() > SERIAL_MAX_BYTES {
         return Err(denied_parsed(
             Code::PublishPayloadTooLarge,
@@ -298,7 +282,6 @@ fn authorize_serial_response(
     }
     Ok(AllowedPublish {
         topic: normalized_topic(parsed),
-        retain,
     })
 }
 

@@ -71,7 +71,7 @@ Leading wildcards do not match topics beginning with $. Subscribe explicitly to 
 
 **A successful subscription is not proof of access.** SUBACK is the broker's acknowledgement of a subscription request. A subscriber with a nonempty read grant may request any ordinary valid filter, including # or an inaccessible exact topic; only concrete authorized messages arrive. A publish-only policy cannot subscribe. Public extension subtopics match public wildcard grants. For protected roots (serial, internal and error), the matching policy filter must explicitly name the fourth topic level, except for policy 1. For example, meshcore/JKG/# does not grant serial responses. Classification is ASCII-insensitive but matching is case-sensitive. Error delivery is broker-source-only. Deprecated raw and the denied-Will sink are inaccessible to every account.
 
-Publish grants cannot grant arbitrary telemetry: only serial commands to allowed primary IATAs, at most 4096 bytes, with matching case-sensitive grant. The built-in admin grant uses lowercase serial/commands; mixed-case variants are intentionally not authorized by it. Retained commands may execute again on reconnect. An authorized empty retained publish clears that exact topic.
+Publish grants cannot grant arbitrary telemetry: only serial commands to allowed primary IATAs, at most 4096 bytes, with matching case-sensitive grant. The built-in admin grant uses lowercase serial/commands; mixed-case variants are intentionally not authorized by it. Retained messages are disabled, so commands are never replayed from retained storage. Empty commands follow the same validation regardless of RETAIN; ordinary MQTT session queues and retransmissions still apply.
 
 ## Redaction
 
@@ -95,7 +95,7 @@ The rule neighbors[*].snr produces the following recipient copy:
 {"neighbors": [{"name": "Node A"}]}
 ```
 
-Segments contain ASCII letters, digits, underscore or hyphen, optionally ending in [*]. No arbitrary JSONPath, indices, regex or expressions. Field keys and MeshCore subtopic matching for redaction are ASCII-insensitive. Missing fields are allowed. Malformed JSON, duplicate keys, non-object JSON, incompatible path shapes or exceeded traversal budget drop that recipient copy; an authorized empty retained clear still passes.
+Segments contain ASCII letters, digits, underscore or hyphen, optionally ending in [*]. No arbitrary JSONPath, indices, regex or expressions. Field keys and MeshCore subtopic matching for redaction are ASCII-insensitive. Missing fields are allowed. Malformed JSON, duplicate keys, non-object JSON, incompatible path shapes or exceeded traversal budget drop that recipient copy. Incoming RETAIN does not change payload validation.
 
 For matching redaction rules, MQTT 5 User Properties, Response Topic and Correlation Data are also stripped even if selected fields are absent. Stored payload and original integration input remain unchanged. Other properties and payload fields remain. This is field removal, not comprehensive data-loss prevention: raw packet bytes and extension payloads can contain sensitive data. Omit entire topics when necessary.
 

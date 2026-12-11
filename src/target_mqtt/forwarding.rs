@@ -89,13 +89,15 @@ impl TargetBridge {
         bridge
     }
 
-    /// Forward the exact MQTT retain flag; no implicit neighbor retention.
+    /// Forward a publish toward Target MQTT. Retained messages are disabled:
+    /// the bridge always sends `retain=false`, regardless of the caller's flag.
+    /// Existing retained values on the remote broker are not cleared.
     pub fn offer_publish_with_retain(
         &self,
         public_key: &str,
         topic: &str,
         payload: Bytes,
-        retained: bool,
+        _retained: bool,
     ) {
         if !should_forward_to_target(public_key, topic, self.inner.forward_public_extensions) {
             return;
@@ -113,10 +115,11 @@ impl TargetBridge {
             return;
         }
         self.inner.pending.fetch_add(1, Ordering::AcqRel);
+        // Retained messages are disabled: never persist on the remote broker.
         let message = ForwardMessage {
             topic: topic.to_owned(),
             payload,
-            retained,
+            retained: false,
         };
         if tx.try_send(message).is_err() {
             self.inner.pending.fetch_sub(1, Ordering::AcqRel);
@@ -411,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_matches_the_incoming_flag_and_explicit_clear() {
+    async fn retention_is_always_dropped_including_for_empty_payload() {
         let sink = Arc::new(FakeSink::default());
         sink.connected.store(true, Ordering::Release);
         let bridge = TargetBridge::with_sink(sink.clone());
@@ -425,10 +428,7 @@ mod tests {
         {
             let writes = sink.writes.lock().unwrap();
             assert_eq!(writes.len(), 4);
-            assert_eq!(
-                writes.iter().map(|row| row.2).collect::<Vec<_>>(),
-                [true, false, false, true]
-            );
+            assert!(writes.iter().all(|row| !row.2));
             assert!(writes[3].1.is_empty());
         }
         bridge.stop().await;
@@ -455,7 +455,7 @@ mod tests {
             assert!(
                 writes
                     .iter()
-                    .all(|(_, payload, retain)| *retain && !payload.is_empty())
+                    .all(|(_, payload, retain)| !retain && !payload.is_empty())
             );
         }
         bridge.stop().await;
@@ -537,7 +537,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_publish_order_matches_offer_order_under_delay() {
+    async fn publish_order_matches_offer_order_under_delay_without_retain() {
         let sink = Arc::new(GatedSink::default());
         sink.connected.store(true, Ordering::Release);
         let bridge = TargetBridge::with_limits(sink.clone(), Duration::from_secs(1), 10, false);
@@ -558,7 +558,7 @@ mod tests {
                 .map(|(topic, _, _)| topic.as_str())
                 .collect::<Vec<_>>();
             assert_eq!(topics, [first.as_str(), second.as_str()]);
-            assert!(writes.iter().all(|(_, _, retain)| *retain));
+            assert!(writes.iter().all(|(_, _, retain)| !retain));
         }
         assert_eq!(bridge.status().successful_messages, 2);
         bridge.stop().await;

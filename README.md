@@ -29,7 +29,7 @@ flowchart LR
 - **Observer authentication:** Firmware-generated, signed MeshCore credentials identify publishers.
 - **Subscriber policies:** Each account has a policy that controls topic access and can redact payload fields.
 - **Optional forwarding:** Send allowed telemetry to another MQTT broker or upload verified node adverts to MeshCore.io. The external services manage their own retention separately.
-- **Local state:** Sessions and retained messages live in memory and are cleared on restart. Configuration is read at startup.
+- **Local state:** Sessions live in memory and are cleared on restart. Incoming MQTT RETAIN is ignored; retained messages are never stored. Configuration is read at startup.
 
 ## Documentation
 

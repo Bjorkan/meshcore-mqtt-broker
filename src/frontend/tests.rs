@@ -114,7 +114,7 @@ async fn status_endpoint_uses_the_documented_stateless_contract() {
     assert_eq!(body["observers"], 0);
     assert_eq!(body["retained"]["entries"], 0);
     assert_eq!(body["retained"]["accountedBytes"], 0);
-    assert_eq!(body["retained"]["maxAccountedBytes"], 64 * 1024 * 1024);
+    assert_eq!(body["retained"]["maxAccountedBytes"], 0);
     assert_eq!(body["retained"]["capacityRejections"], 0);
     assert_eq!(body["target"]["enabled"], false);
     assert_eq!(body["meshcoreIo"]["completedUploads"], 0);

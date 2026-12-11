@@ -183,12 +183,7 @@ impl AccessPolicy {
         })
     }
 
-    pub(crate) fn projection(
-        &self,
-        topic: &str,
-        payload: &[u8],
-        clear: bool,
-    ) -> Result<Projection, ()> {
+    pub(crate) fn projection(&self, topic: &str, payload: &[u8]) -> Result<Projection, ()> {
         if self.redact.is_empty() {
             return Ok(Projection::Unchanged);
         }
@@ -203,9 +198,6 @@ impl AccessPolicy {
             .peekable();
         if rules.peek().is_none() {
             return Ok(Projection::Unchanged);
-        }
-        if clear && payload.is_empty() {
-            return Ok(Projection::Filtered(None));
         }
         let super::redaction::UniqueJson(mut value) =
             serde_json::from_slice(payload).map_err(|_| ())?;
@@ -315,7 +307,7 @@ mod tests {
     fn projection_validates_union_before_removal_and_preserves_bytes() {
         let def: Definition = yaml_serde::from_str("subscribe: ['#']\npublish: []\nredact:\n  meshcore/+/+/Items: ['groups[*].items[*].snr', 'stats']\n  meshcore/ABC/#: [stats.detail]").unwrap();
         let p = def.compile("test").unwrap();
-        let project = |body: &[u8]| p.projection("meshcore/ABC/K/iTeMs", body, false);
+        let project = |body: &[u8]| p.projection("meshcore/ABC/K/iTeMs", body);
         let Projection::Filtered(Some(data)) = project(
             br#"{"STATS":{},"stats":{"detail":2},"GROUPS":[{"items":[{"snr":2,"SNR":1,"id":5}]}]}"#,
         )
@@ -340,13 +332,10 @@ mod tests {
         }
         assert_eq!(project(b" { } "), Ok(Projection::Filtered(None)));
         assert_eq!(
-            p.projection("meshcore/abc/K/other", b"opaque", false),
+            p.projection("meshcore/abc/K/other", b"opaque"),
             Ok(Projection::Unchanged)
         );
-        assert_eq!(
-            p.projection("meshcore/ABC/K/Items", b"", true),
-            Ok(Projection::Filtered(None))
-        );
+        assert!(p.projection("meshcore/ABC/K/Items", b"").is_err());
     }
 
     #[test]
@@ -411,7 +400,7 @@ mod tests {
         .unwrap();
         for (count, ok) in [(MAX_VISITS / 2 - 2, true), (MAX_VISITS / 2 - 1, false)] {
             let bytes = serde_json::to_vec(&json!({"arr":vec![json!({});count]})).unwrap();
-            assert_eq!(p.projection("a", &bytes, false).is_ok(), ok);
+            assert_eq!(p.projection("a", &bytes).is_ok(), ok);
         }
     }
 }

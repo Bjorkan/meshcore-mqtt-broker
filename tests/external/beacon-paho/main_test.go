@@ -40,3 +40,20 @@ func TestCollectRequiresExactPayloadAndRetainFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestExpectNoReplayRejectsOwnFixture(t *testing.T) {
+	messages := make(chan delivery, 2)
+	messages <- delivery{topic: "unrelated/status", retained: true}
+	messages <- delivery{topic: "fixture/status"}
+	if err := expectNoReplay(messages, make(chan error), "fixture/", time.Second); err == nil {
+		t.Fatal("old fixture delivery must fail even if its RETAIN flag is false")
+	}
+}
+
+func TestExpectNoReplayAllowsUnrelatedMessages(t *testing.T) {
+	messages := make(chan delivery, 1)
+	messages <- delivery{topic: "unrelated/status"}
+	if err := expectNoReplay(messages, make(chan error), "fixture/", 10*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+}

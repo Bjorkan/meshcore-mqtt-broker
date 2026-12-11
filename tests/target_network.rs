@@ -54,7 +54,7 @@ async fn start_target_broker(port: u16) -> JoinHandle<rmqtt::net::Result<()>> {
 }
 
 #[tokio::test]
-async fn target_bridge_publishes_in_order_and_replays_retained_neighbors() {
+async fn target_bridge_publishes_in_order_without_retained_replay() {
     let port = {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         listener.local_addr().unwrap().port()
@@ -125,16 +125,20 @@ async fn target_bridge_publishes_in_order_and_replays_retained_neighbors() {
         (second.topic, second.payload.as_ref()),
         (neighbors_topic.clone(), b"neighbors".as_slice())
     );
+    assert!(!second.retain);
 
+    // Retained messages are disabled: the remote broker persists nothing,
+    // so late subscribers receive no replay.
     let late_options = MqttOptions::new("target-test-late", Ipv4Addr::LOCALHOST.to_string(), port);
     let (late, mut late_events) = AsyncClient::new(late_options, 10);
     late.subscribe(&neighbors_topic, QoS::AtMostOnce)
         .await
         .unwrap();
-    let replay = next_publish(&mut late_events).await;
-    assert_eq!(replay.topic, neighbors_topic);
-    assert_eq!(replay.payload.as_ref(), b"neighbors");
-    assert!(replay.retain);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), next_publish(&mut late_events))
+            .await
+            .is_err()
+    );
 
     bridge.stop().await;
     broker.abort();

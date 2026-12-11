@@ -5,7 +5,7 @@ mod topics;
 
 pub use delivery::delivery_allows;
 pub(crate) use delivery::recipient_allows;
-pub use publish::{AllowedPublish, authorize_publish_with_retain};
+pub use publish::{AllowedPublish, authorize_publish};
 pub use subscribe::authorize_subscribe;
 pub use topics::{MeshcoreTopic, parse_meshcore_topic};
 
@@ -93,13 +93,12 @@ mod tests {
     #[test]
     fn iata_is_case_insensitive_and_topics_are_canonicalized() {
         for (iata, expected) in [("sto", "STO"), ("StO", "STO")] {
-            let allowed = authorize_publish_with_retain(
+            let allowed = authorize_publish(
                 &config(),
                 &publisher(),
                 true,
                 &format!("meshcore/{iata}/{}/packets", KEY.to_ascii_lowercase()),
                 &body(),
-                false,
             )
             .unwrap();
             assert_eq!(allowed.topic, format!("meshcore/{expected}/{KEY}/packets"));
@@ -107,69 +106,36 @@ mod tests {
     }
 
     #[test]
-    fn publish_retain_flag_is_preserved_for_all_authorized_topics() {
-        for subtopic in [
-            "neighbors",
-            "NEIGHBORS",
-            "packets",
-            "status",
-            "vendor/extension",
-            "vendor/neighbors",
-            "neighbors/extra",
-        ] {
-            for retain in [false, true] {
-                let allowed = authorize_publish_with_retain(
+    fn publish_policy_rejects_empty_observer_payloads() {
+        for subtopic in ["status", "packets", "neighbors", "serial/responses"] {
+            assert!(
+                authorize_publish(
                     &config(),
                     &publisher(),
                     true,
                     &format!("meshcore/STO/{KEY}/{subtopic}"),
-                    &body(),
-                    retain,
+                    b"",
                 )
-                .unwrap();
-                assert_eq!(allowed.retain, retain, "{subtopic}");
-            }
+                .is_err(),
+                "{subtopic}"
+            );
         }
-        let cleared = authorize_publish_with_retain(
-            &config(),
-            &publisher(),
-            true,
-            &format!("meshcore/STO/{KEY}/status"),
-            b"",
-            true,
-        )
-        .unwrap();
-        assert!(cleared.retain);
-        assert!(
-            authorize_publish_with_retain(
-                &config(),
-                &publisher(),
-                true,
-                &format!("meshcore/STO/{KEY}/status"),
-                b"",
-                false,
-            )
-            .is_err()
-        );
     }
 
     #[test]
     fn packet_identity_may_be_implicit_but_never_conflicting() {
         let topic = format!("meshcore/STO/{KEY}/packets");
         let body = br#"{"origin":"observer","type":"PACKET","direction":"rx","raw":"0200","SNR":"9.0","RSSI":"-90"}"#;
-        assert!(
-            authorize_publish_with_retain(&config(), &publisher(), true, &topic, body, false)
-                .is_ok()
-        );
+        assert!(authorize_publish(&config(), &publisher(), true, &topic, body).is_ok());
         assert_eq!(
-            authorize_publish_with_retain(&config(), &publisher(), false, &topic, body, false)
+            authorize_publish(&config(), &publisher(), false, &topic, body)
                 .unwrap_err()
                 .code,
             Code::PublishStaleConnection
         );
         let other_topic = format!("meshcore/STO/{OTHER_KEY}/packets");
         assert_eq!(
-            authorize_publish_with_retain(&config(), &publisher(), true, &other_topic, body, false)
+            authorize_publish(&config(), &publisher(), true, &other_topic, body)
                 .unwrap_err()
                 .code,
             Code::PublishKeyMismatch
@@ -182,13 +148,12 @@ mod tests {
         ] {
             let payload = serde_json::json!({"origin_id": value, "raw": "0200"});
             assert!(
-                authorize_publish_with_retain(
+                authorize_publish(
                     &config(),
                     &publisher(),
                     true,
                     &topic,
                     payload.to_string().as_bytes(),
-                    false
                 )
                 .is_err()
             );
@@ -203,7 +168,7 @@ mod tests {
         ] {
             let topic = format!("meshcore/STO/{KEY}/{leaf}");
             assert_eq!(
-                authorize_publish_with_retain(&config(), &publisher(), true, &topic, b"{}", false)
+                authorize_publish(&config(), &publisher(), true, &topic, b"{}")
                     .unwrap_err()
                     .code,
                 Code::PublishOriginMissing
@@ -216,26 +181,24 @@ mod tests {
         let lowercase_status = format!("meshcore/sto/{}/status", KEY.to_ascii_lowercase());
         let expected_topic = format!("meshcore/STO/{KEY}/status");
 
-        let invalid_json = authorize_publish_with_retain(
+        let invalid_json = authorize_publish(
             &config(),
             &publisher(),
             true,
             &lowercase_status,
             b"not json",
-            false,
         )
         .unwrap_err();
         assert_eq!(invalid_json.code, Code::PublishInvalidJson);
         assert_eq!(invalid_json.iata.as_deref(), Some("STO"));
         assert_eq!(invalid_json.topic.as_deref(), Some(expected_topic.as_str()));
 
-        let origin_missing = authorize_publish_with_retain(
+        let origin_missing = authorize_publish(
             &config(),
             &publisher(),
             true,
             &lowercase_status,
             br#"{"no":"origin"}"#,
-            false,
         )
         .unwrap_err();
         assert_eq!(origin_missing.code, Code::PublishOriginMissing);
@@ -245,13 +208,12 @@ mod tests {
             Some(expected_topic.as_str())
         );
 
-        let origin_mismatch = authorize_publish_with_retain(
+        let origin_mismatch = authorize_publish(
             &config(),
             &publisher(),
             true,
             &lowercase_status,
             format!(r#"{{"origin_id":"{OTHER_KEY}"}}"#).as_bytes(),
-            false,
         )
         .unwrap_err();
         assert_eq!(origin_mismatch.code, Code::PublishOriginMismatch);
@@ -261,13 +223,12 @@ mod tests {
             Some(expected_topic.as_str())
         );
 
-        let reserved = authorize_publish_with_retain(
+        let reserved = authorize_publish(
             &config(),
             &publisher(),
             true,
             &format!("meshcore/sto/{}/error", KEY.to_ascii_lowercase()),
             &body(),
-            false,
         )
         .unwrap_err();
         assert_eq!(reserved.code, Code::PublishReservedSubtopic);
@@ -277,13 +238,12 @@ mod tests {
             Some(format!("meshcore/STO/{KEY}/error").as_str())
         );
 
-        let secondary = authorize_publish_with_retain(
+        let secondary = authorize_publish(
             &config(),
             &publisher(),
             true,
             &format!("meshcore/arn/{}/packets", KEY.to_ascii_lowercase()),
             &body(),
-            false,
         )
         .unwrap_err();
         assert_eq!(secondary.code, Code::PublishSecondaryIata);
@@ -341,24 +301,16 @@ mod tests {
             ),
         ];
         for (topic, code) in cases {
-            let error = authorize_publish_with_retain(
-                &config(),
-                &publisher(),
-                true,
-                &topic,
-                &body(),
-                false,
-            )
-            .unwrap_err();
+            let error =
+                authorize_publish(&config(), &publisher(), true, &topic, &body()).unwrap_err();
             assert_eq!(error.code, code, "{topic}");
         }
-        let stale = authorize_publish_with_retain(
+        let stale = authorize_publish(
             &config(),
             &publisher(),
             false,
             &format!("meshcore/STO/{KEY}/packets"),
             &body(),
-            false,
         )
         .unwrap_err();
         assert_eq!(stale.code, Code::PublishStaleConnection);
@@ -520,24 +472,22 @@ mod tests {
             "x".repeat(8_500)
         );
         assert!(
-            authorize_publish_with_retain(
+            authorize_publish(
                 &config(),
                 &publisher(),
                 true,
                 &format!("meshcore/STO/{KEY}/neighbors"),
                 payload.as_bytes(),
-                false,
             )
             .is_ok()
         );
         assert_eq!(
-            authorize_publish_with_retain(
+            authorize_publish(
                 &config(),
                 &publisher(),
                 true,
                 &format!("meshcore/STO/{KEY}/packets"),
                 payload.as_bytes(),
-                false,
             )
             .unwrap_err()
             .code,
@@ -584,21 +534,8 @@ mod tests {
         }
         // Publish authorization rejects deep topics on every path, including
         // Last Wills which share this decision.
-        assert!(
-            authorize_publish_with_retain(
-                &config(),
-                &publisher(),
-                true,
-                &deep_topic,
-                &body(),
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            authorize_publish_with_retain(&config(), &admin, true, &deep_topic, b"x", false)
-                .is_err()
-        );
+        assert!(authorize_publish(&config(), &publisher(), true, &deep_topic, &body()).is_err());
+        assert!(authorize_publish(&config(), &admin, true, &deep_topic, b"x").is_err());
         // The final delivery gate also refuses deep topics.
         assert!(!delivery_allows(&admin, &deep_topic, true));
         assert!(!delivery_allows(&admin, &deep_topic, true));
@@ -613,13 +550,12 @@ mod tests {
         };
         let key_lower = KEY.to_ascii_lowercase();
         // Existing IATA and public-key normalization still works.
-        let allowed = authorize_publish_with_retain(
+        let allowed = authorize_publish(
             &config(),
             &admin,
             true,
             &format!("meshcore/sto/{key_lower}/serial/commands"),
             b"a.b.c",
-            false,
         )
         .unwrap();
         assert_eq!(allowed.topic, format!("meshcore/STO/{KEY}/serial/commands"));
@@ -630,15 +566,8 @@ mod tests {
             format!("meshcore/STO/{KEY}/Serial/Commands"),
             format!("meshcore/STO/{KEY}/serial/COMMANDS"),
         ] {
-            let error = authorize_publish_with_retain(
-                &config(),
-                &admin,
-                true,
-                &denied_topic,
-                b"a.b.c",
-                false,
-            )
-            .unwrap_err();
+            let error =
+                authorize_publish(&config(), &admin, true, &denied_topic, b"a.b.c").unwrap_err();
             assert_eq!(error.code, Code::PublishReservedSubtopic, "{denied_topic}");
         }
         // A regional command policy cannot publish outside its IATA, and
@@ -646,13 +575,12 @@ mod tests {
         // Commands stay within the allowed IATA set even for administrators
         // (the test config allows only STO).
         assert!(
-            authorize_publish_with_retain(
+            authorize_publish(
                 &config(),
                 &admin,
                 true,
                 &format!("meshcore/GOT/{KEY}/serial/commands"),
                 b"a.b.c",
-                false
             )
             .is_err()
         );
@@ -662,13 +590,12 @@ mod tests {
                 policy: builtin(id),
             };
             assert!(
-                authorize_publish_with_retain(
+                authorize_publish(
                     &config(),
                     &reader,
                     true,
                     &format!("meshcore/STO/{KEY}/serial/commands"),
                     b"a.b.c",
-                    false
                 )
                 .is_err(),
                 "{name}"
@@ -694,13 +621,12 @@ mod tests {
             let exact = format!("{prefix}{padding}{suffix}");
             assert_eq!(exact.len(), limit);
             assert!(
-                authorize_publish_with_retain(
+                authorize_publish(
                     &config,
                     &publisher(),
                     true,
                     &format!("meshcore/STO/{KEY}/{subtopic}"),
                     exact.as_bytes(),
-                    false,
                 )
                 .is_ok(),
                 "{subtopic} exact boundary"
@@ -708,13 +634,12 @@ mod tests {
             let too_large = exact.replacen(suffix, &format!("x{suffix}"), 1);
             assert_eq!(too_large.len(), limit + 1);
             assert_eq!(
-                authorize_publish_with_retain(
+                authorize_publish(
                     &config,
                     &publisher(),
                     true,
                     &format!("meshcore/STO/{KEY}/{subtopic}"),
                     too_large.as_bytes(),
-                    false,
                 )
                 .unwrap_err()
                 .code,
@@ -725,25 +650,23 @@ mod tests {
         let exact_serial = format!("{}.b.c", "a".repeat(SERIAL_MAX_BYTES - 4));
         assert_eq!(exact_serial.len(), SERIAL_MAX_BYTES);
         assert!(
-            authorize_publish_with_retain(
+            authorize_publish(
                 &config,
                 &publisher(),
                 true,
                 &format!("meshcore/STO/{KEY}/serial/responses"),
                 exact_serial.as_bytes(),
-                false,
             )
             .is_ok()
         );
         let too_large_serial = format!("a{exact_serial}");
         assert_eq!(
-            authorize_publish_with_retain(
+            authorize_publish(
                 &config,
                 &publisher(),
                 true,
                 &format!("meshcore/STO/{KEY}/serial/responses"),
                 too_large_serial.as_bytes(),
-                false,
             )
             .unwrap_err()
             .code,

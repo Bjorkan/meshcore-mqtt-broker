@@ -30,9 +30,9 @@ The loader resolves the mandatory allowlist, listener settings and supported ove
 
 `can_receive` checks a concrete topic and requires literal fourth-level matching for protected roots unless policy 1. `can_publish` matches the canonical concrete command topic. These methods are not substitutes for the broker's namespace, source and ownership checks.
 
-`AccessPolicy::projection` folds MeshCore subtopics and field keys for ASCII-insensitive redaction matching. If any rule matches, `UniqueJson` parses the payload and rejects duplicate keys, then all selected paths are validated against the original shape before removal. This two-pass approach avoids order-dependent results for overlapping selectors. Missing fields are allowed; incompatible shapes or budget exhaustion return `Err(())`. `Projection::Unchanged` means no matching rule, `Projection::Filtered(None)` means matching rule without payload-byte replacement (including retained clear), and `Projection::Filtered(Some(bytes))` carries replacement JSON. The adapter strips selected MQTT 5 properties even for `Filtered(None)`.
+`AccessPolicy::projection` folds MeshCore subtopics and field keys for ASCII-insensitive redaction matching. If any rule matches, `UniqueJson` parses the payload and rejects duplicate keys, then all selected paths are validated against the original shape before removal. This two-pass approach avoids order-dependent results for overlapping selectors. Missing fields are allowed; incompatible shapes or budget exhaustion return `Err(())`. `Projection::Unchanged` means no matching rule, `Projection::Filtered(None)` means matching rule without payload-byte replacement, and `Projection::Filtered(Some(bytes))` carries replacement JSON. The adapter strips selected MQTT 5 properties even for `Filtered(None)`.
 
-Resource bounds are checked before compiling filters and during traversal; see the [policy limits](../../docs/policies.md#limits). The projection never mutates retained storage.
+Resource bounds are checked before compiling filters and during traversal; see the [policy limits](../../docs/policies.md#limits). The projection never mutates original queued messages or integration input.
 
 Tests are in mod.rs, policies.rs and the broker wire suite. Follow [AGENTS.md](AGENTS.md) for schema and secret-handling invariants.
 

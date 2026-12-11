@@ -38,7 +38,7 @@ func main() {
 		audience  = flag.String("audience", "integration", "observer JWT audience")
 		iata      = flag.String("iata", "STO", "allowed IATA code")
 		timeout   = flag.Duration("timeout", 10*time.Second, "operation timeout")
-		passive   = flag.Bool("passive", false, "only observe live and retained telemetry across reconnect; never publish")
+		passive   = flag.Bool("passive", false, "only observe non-retained telemetry across reconnect; never publish")
 		advert    = flag.Bool("advert", false, "publish synthetic signed advert and radio status to an isolated broker")
 	)
 	flag.Parse()
@@ -61,10 +61,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "beacon-paho integration failed:", err)
 		os.Exit(1)
 	}
-	fmt.Println("Beacon/Paho observer, QoS, reconnect and retained replay checks passed")
+	fmt.Println("Beacon/Paho observer, QoS, reconnect and no-retained-replay checks passed")
 }
 
-func run(brokerURL, subscriber, password, audience, iata string, timeout time.Duration) (resultErr error) {
+func run(brokerURL, subscriber, password, audience, iata string, timeout time.Duration) error {
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -98,13 +98,6 @@ func run(brokerURL, subscriber, password, audience, iata string, timeout time.Du
 		"packets":   fmt.Sprintf(`{"origin_id":"%s","raw":"0200","RSSI":-90}`, publicKey),
 		"neighbors": fmt.Sprintf(`{"origin_id":"%s","neighbors":[{"id":"node","SNR":9}]}`, publicKey),
 	}
-	defer func() {
-		for subtopic := range topics {
-			if err := waitToken(observer.Publish(prefix+subtopic, 1, true, []byte{}), timeout); err != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("clear retained %s: %w", subtopic, err))
-			}
-		}
-	}()
 	for _, subtopic := range []string{"status", "packets", "neighbors"} {
 		qos := byte(0)
 		if subtopic == "status" {
@@ -128,11 +121,39 @@ func run(brokerURL, subscriber, password, audience, iata string, timeout time.Du
 	if err := waitToken(beacon.Subscribe("meshcore/#", 1, nil), timeout); err != nil {
 		return fmt.Errorf("resubscribe Beacon to meshcore/#: %w", err)
 	}
-	if _, err := collect(replayed, errorsSeen, prefix, topics, true, timeout); err != nil {
-		return fmt.Errorf("retained replay: %w", err)
+	// The new clean session must receive no old fixture publications.
+	if err := expectNoReplay(replayed, errorsSeen, prefix, timeout); err != nil {
+		return err
+	}
+	// Verify the new subscription really is live and not simply broken.
+	for _, subtopic := range []string{"status", "packets", "neighbors"} {
+		if err := waitToken(observer.Publish(prefix+subtopic, 1, false, topics[subtopic]), timeout); err != nil {
+			return fmt.Errorf("publish after reconnect %s: %w", subtopic, err)
+		}
+	}
+	if _, err := collect(replayed, errorsSeen, prefix, topics, false, timeout); err != nil {
+		return fmt.Errorf("live delivery after reconnect: %w", err)
 	}
 
 	return nil
+}
+
+func expectNoReplay(messages <-chan delivery, failures <-chan error, prefix string, timeout time.Duration) error {
+	// Bound the quiet period even when the caller uses a long operation timeout.
+	timer := time.NewTimer(min(timeout, time.Second))
+	defer timer.Stop()
+	for {
+		select {
+		case message := <-messages:
+			if strings.HasPrefix(message.topic, prefix) {
+				return fmt.Errorf("unexpected replay of %s", message.topic)
+			}
+		case err := <-failures:
+			return err
+		case <-timer.C:
+			return nil
+		}
+	}
 }
 
 func observerToken(privateKey ed25519.PrivateKey, publicKey, audience string, now time.Time) (string, error) {
@@ -267,8 +288,11 @@ func observe(url, username, password string, timeout time.Duration) error {
 					return err
 				case <-timer.C:
 					fmt.Printf("passive connection %d: live=%v retained=%v\n", attempt+1, live, retained)
-					if len(live) == 0 || len(retained) == 0 {
-						return errors.New("did not observe both live and retained telemetry")
+					if len(retained) != 0 {
+						return errors.New("unexpected retained telemetry")
+					}
+					if len(live) == 0 {
+						return errors.New("did not observe live telemetry")
 					}
 					return nil
 				}

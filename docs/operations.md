@@ -20,7 +20,7 @@ Example response (illustrative, integrations disabled):
   "retained": {
     "entries": 0,
     "accountedBytes": 0,
-    "maxAccountedBytes": 67108864,
+    "maxAccountedBytes": 0,
     "capacityRejections": 0
   },
   "target": {"enabled": false},
@@ -49,9 +49,9 @@ Example response (illustrative, integrations disabled):
 | instanceId | generated per startup; change indicates restart |
 | uptimeMs | elapsed milliseconds since status state initialization |
 | observers | number of keys registered as established owners, not all MQTT clients |
-| retained.entries, retained.accountedBytes | current retained usage, after expiry purge; accounted bytes are not process RSS |
-| retained.maxAccountedBytes | global accounted-byte budget |
-| retained.capacityRejections | retained writes rejected at global or observer quota |
+| retained.entries, retained.accountedBytes | always zero; retained storage is disabled |
+| retained.maxAccountedBytes | always zero; no retained storage budget |
+| retained.capacityRejections | always zero; no retained quota |
 | `target.enabled` | outbound bridge enabled |
 | `target.connected` | target connection state (when enabled) |
 | `target.successfulMessages` | successful outgoing QoS 0 write callbacks, not durable remote receipt |
@@ -85,8 +85,8 @@ Use docker compose ps, docker compose logs --tail=100, docker compose logs -f, a
 | Status update rejected | observer ownership, IATA, JSON identity or size limits |
 | Target disconnected or drops rise | URL, credentials, DNS, CA/hostname, remote availability, FIFO pressure |
 | MeshCore.io jobs retry/drop | valid ADVERT, radio status, capacity, endpoint response and signing |
-| Retained data disappeared | authorized clear, expiry or restart; remote retention independent |
-| Memory growth | retained topic count, payload limits, concurrent sessions and ingress pressure |
+| Retained data disappeared | local retained storage is disabled; remote retention is independent |
+| Memory growth | payload limits, concurrent sessions and ingress pressure |
 
 Useful maintenance commands (see [upgrade and rollback](deployment.md#upgrades-and-rollback) before changing an image):
 
@@ -130,7 +130,7 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `PUBLISH_SERIAL_RESPONSE_INVALID` | three nonempty base64url-shaped parts required |
 | `PUBLISH_PAYLOAD_TOO_LARGE` | reduce payload within configured/topic limits |
 | `PUBLISH_INVALID_JSON` | send valid JSON object |
-| `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except exact packets topic and retained clear |
+| `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except exact packets topic |
 | `PUBLISH_ORIGIN_MISMATCH` | origin_id must match authenticated key |
 | `PUBLISH_UNKNOWN_CLIENT` | authenticate first (ACL rejection reason for unknown identity) |
 | `PUBLISH_INTERNAL_ERROR` | reserved compatibility code; not currently emitted |
@@ -141,8 +141,8 @@ Some enum variants are reserved or used only in particular paths. Listing a code
 
 Save sanitized logs, exact image/commit, status snapshot and reproducible client steps before restart. Follow [rollback](deployment.md#upgrades-and-rollback). Rotate compromised credentials by editing configuration and restarting; revoke access in external services independently. Report security issues privately per [SECURITY.md](../SECURITY.md). RAM-only messages cannot be recovered.
 
-Retained capacity is bounded by the limits in [the MQTT protocol guide](protocol.md#retention-and-delivery). Watch the `retained storage quota exceeded` warnings (aggregated at powers of two). A rejected replacement preserves the previous retained value. Explicit retained clears and MQTT 5 expiry release quota; restart resets all state. Optional integration exports remain independent of local retention.
+Retained storage is disabled; all retained counters remain zero. Incoming RETAIN does not affect validation or routing. MQTT 5 explicit expiry still applies to ordinary MQTT delivery.
 
 Session state is retained for at most five minutes after disconnect. Delayed observer Wills are not supported; configure immediate Wills. The broker deduplicates scheduled denial closes per connection generation.
 
-The 4096 total-session limit includes offline sessions. RMQTT's per-session mailbox is bounded to 1024 buffered entries plus one sender slot. At saturation, messages may be dropped and a new connection refused; reduce fan-out/publish rates and check slow consumers. MQTT 5 QoS 1/2 retained quota failures are negative acknowledgements (0x97); other versions or QoS 0 disconnect on quota failure.
+The 4096 total-session limit includes offline sessions. RMQTT's per-session mailbox is bounded to 1024 buffered entries plus one sender slot. At saturation, messages may be dropped and a new connection refused; reduce fan-out/publish rates and check slow consumers.

@@ -6,7 +6,7 @@ use crate::meshcore_io::MeshcoreIoRuntime;
 use crate::mqtt::auth::{AuthService, Principal, principal_from_username};
 use crate::mqtt::errors::ObserverError;
 use crate::mqtt::policy::{
-    authorize_publish_with_retain, authorize_subscribe, normalized_topic, parse_meshcore_topic,
+    authorize_publish, authorize_subscribe, normalized_topic, parse_meshcore_topic,
     recipient_allows,
 };
 use crate::target_mqtt::TargetBridge;
@@ -92,18 +92,19 @@ impl MeshcoreHandler {
         generation: &rmqtt::types::Id,
         publish: &Publish,
     ) -> Result<Publish, ObserverError> {
-        let allowed = authorize_publish_with_retain(
+        let allowed = authorize_publish(
             &self.config,
             principal,
             owns_observer,
             publish.topic.as_ref(),
             publish.payload.as_ref(),
-            publish.retain,
         )?;
 
         let mut changed = publish.clone();
         changed.topic = allowed.topic.into();
-        changed.retain = allowed.retain;
+        // RETAIN is a protocol compatibility input only, never a delivery flag.
+        changed.retain = false;
+        changed.retained_clear = false;
 
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)
@@ -188,11 +189,7 @@ impl MeshcoreHandler {
         let Principal::Subscriber { policy, .. } = principal else {
             return DeliveryDecision::Unchanged;
         };
-        match policy.projection(
-            topic,
-            &publish.payload,
-            publish.retained_clear || publish.retain,
-        ) {
+        match policy.projection(topic, &publish.payload) {
             Err(()) => DeliveryDecision::Drop,
             Ok(Projection::Unchanged) => DeliveryDecision::Unchanged,
             Ok(Projection::Filtered(payload)) => {
@@ -333,13 +330,12 @@ impl Handler for MeshcoreHandler {
                     }
                     _ => true,
                 };
-                match authorize_publish_with_retain(
+                match authorize_publish(
                     &self.config,
                     &principal,
                     owns,
                     publish.topic.as_ref(),
                     publish.payload.as_ref(),
-                    publish.retain,
                 ) {
                     Ok(_) => {
                         // RMQTT invokes MessagePublish before ACL. Only this
@@ -395,19 +391,18 @@ impl Handler for MeshcoreHandler {
                 }
             }
             Parameter::MessagePublish(Some(_), _, publish) => {
-                // This hook precedes ACL and is only a canonicalizer for
-                // ordinary publishes. No ownership decision
-                // or integration side effect is allowed here. An unparseable
-                // topic is left intact for the ACL to reject with its code.
+                // Normalize RETAIN before ACL and routing, including MQTT 5 RAP.
+                // No ownership decision or integration side effect is allowed here.
+                // Leave an unparseable topic intact for ACL to reject with its code.
+                let mut changed = (*publish).clone();
+                changed.retain = false;
+                changed.retained_clear = false;
                 if topic_levels(publish.topic.as_ref()) <= MAX_TOPIC_LEVELS
                     && let Some(parsed) = parse_meshcore_topic(publish.topic.as_ref())
                 {
-                    let mut changed = (*publish).clone();
                     changed.topic = normalized_topic(&parsed).into();
-                    (false, Some(HookResult::Publish(changed)))
-                } else {
-                    (false, None)
                 }
+                (false, Some(HookResult::Publish(changed)))
             }
             Parameter::BeforeDelivery(session, from, publish) => {
                 let decision = self.delivery_decision(&session.id, from, publish);
