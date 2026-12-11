@@ -126,9 +126,7 @@ mod tests {
     fn packet_identity_may_be_implicit_but_never_conflicting() {
         let topic = format!("meshcore/STO/{KEY}/packets");
         let body = br#"{"origin":"observer","type":"PACKET","direction":"rx","raw":"0200","SNR":"9.0","RSSI":"-90"}"#;
-        assert!(
-            authorize_publish(&config(), &publisher(), true, &topic, body).is_ok()
-        );
+        assert!(authorize_publish(&config(), &publisher(), true, &topic, body).is_ok());
         assert_eq!(
             authorize_publish(&config(), &publisher(), false, &topic, body)
                 .unwrap_err()
@@ -303,8 +301,8 @@ mod tests {
             ),
         ];
         for (topic, code) in cases {
-            let error = authorize_publish(&config(), &publisher(), true, &topic, &body())
-            .unwrap_err();
+            let error =
+                authorize_publish(&config(), &publisher(), true, &topic, &body()).unwrap_err();
             assert_eq!(error.code, code, "{topic}");
         }
         let stale = authorize_publish(
@@ -536,12 +534,8 @@ mod tests {
         }
         // Publish authorization rejects deep topics on every path, including
         // Last Wills which share this decision.
-        assert!(
-            authorize_publish(&config(), &publisher(), true, &deep_topic, &body()).is_err()
-        );
-        assert!(
-            authorize_publish(&config(), &admin, true, &deep_topic, b"x").is_err()
-        );
+        assert!(authorize_publish(&config(), &publisher(), true, &deep_topic, &body()).is_err());
+        assert!(authorize_publish(&config(), &admin, true, &deep_topic, b"x").is_err());
         // The final delivery gate also refuses deep topics.
         assert!(!delivery_allows(&admin, &deep_topic, true));
         assert!(!delivery_allows(&admin, &deep_topic, true));
@@ -572,8 +566,8 @@ mod tests {
             format!("meshcore/STO/{KEY}/Serial/Commands"),
             format!("meshcore/STO/{KEY}/serial/COMMANDS"),
         ] {
-            let error = authorize_publish(&config(), &admin, true, &denied_topic, b"a.b.c")
-            .unwrap_err();
+            let error =
+                authorize_publish(&config(), &admin, true, &denied_topic, b"a.b.c").unwrap_err();
             assert_eq!(error.code, Code::PublishReservedSubtopic, "{denied_topic}");
         }
         // A regional command policy cannot publish outside its IATA, and

@@ -2034,7 +2034,10 @@ async fn mqtt5_will_retain_flag_is_ignored_even_with_rap() {
     let payload = format!(r#"{{"origin_id":"{key}","state":"offline"}}"#);
     let mut subscriber =
         observer_connect_v5(broker.port, "will-rap", "full", broker.password.as_str()).await;
-    assert_eq!(protocol_subscribe(&mut subscriber, &topic, true, 0x08).await, 0);
+    assert_eq!(
+        protocol_subscribe(&mut subscriber, &topic, true, 0x08).await,
+        0
+    );
     for retain in [false, true] {
         let mut observer = websocket_path(broker.port, "/mqtt").await;
         observer
@@ -2062,8 +2065,13 @@ async fn mqtt5_will_retain_flag_is_ignored_even_with_rap() {
         let (properties, offset) = decode_remaining(&body);
         assert_eq!(&body[properties + offset..], payload.as_bytes());
     }
-    let mut late =
-        observer_connect_v5(broker.port, "will-rap-late", "full", broker.password.as_str()).await;
+    let mut late = observer_connect_v5(
+        broker.port,
+        "will-rap-late",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
     assert_eq!(protocol_subscribe(&mut late, &topic, true, 0x08).await, 0);
     assert_no_packet(&mut late).await;
 }
@@ -2078,7 +2086,10 @@ async fn mqtt5_qos2_publish_retain_flag_is_ignored_even_with_rap() {
         observer_connect_v5(broker.port, "qos2-source", &format!("v1_{key}"), &token).await;
     let mut subscriber =
         observer_connect_v5(broker.port, "qos2-rap", "full", broker.password.as_str()).await;
-    assert_eq!(protocol_subscribe(&mut subscriber, &topic, true, 0x0a).await, 2);
+    assert_eq!(
+        protocol_subscribe(&mut subscriber, &topic, true, 0x0a).await,
+        2
+    );
     for (id, retain) in [(1u16, false), (2, true)] {
         let mut body = Vec::new();
         put_utf8(&mut body, &topic);
@@ -2097,7 +2108,9 @@ async fn mqtt5_qos2_publish_retain_flag_is_ignored_even_with_rap() {
         assert_eq!(&rec[1 + offset..3 + offset], &id.to_be_bytes());
         assert_eq!(rec.get(3 + offset).copied().unwrap_or(0), 0);
         observer
-            .send(Message::Binary(packet(0x62, id.to_be_bytes().to_vec()).into()))
+            .send(Message::Binary(
+                packet(0x62, id.to_be_bytes().to_vec()).into(),
+            ))
             .await
             .unwrap();
         let comp = read_packet(&mut observer).await;
