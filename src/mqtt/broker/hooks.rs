@@ -98,7 +98,7 @@ impl MeshcoreHandler {
             owns_observer,
             publish.topic.as_ref(),
             publish.payload.as_ref(),
-            publish.retain,
+            false,
         )?;
 
         let mut changed = publish.clone();
@@ -106,6 +106,7 @@ impl MeshcoreHandler {
         // Retained messages are disabled: drop the incoming RETAIN flag even
         // if policy ever returned true, so nothing is stored or replayed.
         changed.retain = false;
+        changed.retained_clear = false;
 
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)
@@ -397,19 +398,18 @@ impl Handler for MeshcoreHandler {
                 }
             }
             Parameter::MessagePublish(Some(_), _, publish) => {
-                // This hook precedes ACL and is only a canonicalizer for
-                // ordinary publishes. No ownership decision
-                // or integration side effect is allowed here. An unparseable
-                // topic is left intact for the ACL to reject with its code.
+                // Normalize RETAIN before ACL and routing, including MQTT 5 RAP.
+                // No ownership decision or integration side effect is allowed here.
+                // Leave an unparseable topic intact for ACL to reject with its code.
+                let mut changed = (*publish).clone();
+                changed.retain = false;
+                changed.retained_clear = false;
                 if topic_levels(publish.topic.as_ref()) <= MAX_TOPIC_LEVELS
                     && let Some(parsed) = parse_meshcore_topic(publish.topic.as_ref())
                 {
-                    let mut changed = (*publish).clone();
                     changed.topic = normalized_topic(&parsed).into();
-                    (false, Some(HookResult::Publish(changed)))
-                } else {
-                    (false, None)
                 }
+                (false, Some(HookResult::Publish(changed)))
             }
             Parameter::BeforeDelivery(session, from, publish) => {
                 let decision = self.delivery_decision(&session.id, from, publish);

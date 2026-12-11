@@ -1,5 +1,5 @@
 //! Disabled MQTT retained-message store: retained messages are not kept.
-//! Every publish is delivered live only, so late subscribers receive nothing.
+//! No retained replay is possible; normal MQTT session delivery is unchanged.
 //! The store implements the RMQTT interface but keeps no entries.
 use async_trait::async_trait;
 use rmqtt::context::ServerContext;

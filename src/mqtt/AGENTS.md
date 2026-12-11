@@ -15,4 +15,4 @@ Follow `src/AGENTS.md`; wire-level tests remain under `tests/`.
 - Keep dependencies directed from broker adapters toward auth/policy. Auth and
   pure policy must not depend on RMQTT session/router implementation details.
 - Any cross-directory MQTT change requires the real wire tests in
-  `tests/broker_core.rs`, including both MQTT versions for handshake/session changes, takeover, policy-filtered retained replay and retransmission.
+  `tests/broker_core.rs`, including both MQTT versions for handshake/session changes, takeover, no retained replay, policy-filtered live delivery and retransmission.

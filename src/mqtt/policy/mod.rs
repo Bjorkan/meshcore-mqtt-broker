@@ -130,27 +130,22 @@ mod tests {
                 assert!(!allowed.retain, "{subtopic} retain={retain}");
             }
         }
-        let cleared = authorize_publish_with_retain(
-            &config(),
-            &publisher(),
-            true,
-            &format!("meshcore/STO/{KEY}/status"),
-            b"",
-            true,
-        )
-        .unwrap();
-        assert!(!cleared.retain);
-        assert!(
-            authorize_publish_with_retain(
-                &config(),
-                &publisher(),
-                true,
-                &format!("meshcore/STO/{KEY}/status"),
-                b"",
-                false,
-            )
-            .is_err()
-        );
+        for subtopic in ["status", "packets", "neighbors", "serial/responses"] {
+            for retain in [false, true] {
+                assert!(
+                    authorize_publish_with_retain(
+                        &config(),
+                        &publisher(),
+                        true,
+                        &format!("meshcore/STO/{KEY}/{subtopic}"),
+                        b"",
+                        retain,
+                    )
+                    .is_err(),
+                    "{subtopic} retain={retain}"
+                );
+            }
+        }
     }
 
     #[test]

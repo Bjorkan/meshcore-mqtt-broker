@@ -13,20 +13,16 @@ pub struct AllowedPublish {
     pub retain: bool,
 }
 
-/// Pass the MQTT RETAIN flag through instead of choosing it from subtopic.
-///
-/// Retained messages are disabled: the incoming RETAIN flag is dropped and
-/// every authorized publish is returned with `retain: false`, so RMQTT never
-/// stores a retained value and Target MQTT never forwards one. An incoming
-/// retained clear (RETAIN=1 with empty payload) is accepted as a no-op clear
-/// without requiring `origin_id`.
+/// Authorize a publication independently of the incoming MQTT RETAIN flag.
+/// All accepted publications have `retain: false`; empty payloads follow the
+/// same validation rules regardless of the incoming flag.
 pub fn authorize_publish_with_retain(
     config: &Config,
     principal: &Principal,
     owns_observer: bool,
     topic: &str,
     payload: &[u8],
-    retain: bool,
+    _retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     // Bound recursive trie processing before any publish is routed or
     // retained. This covers ordinary publishes, Last Wills (which share this
@@ -41,7 +37,7 @@ pub fn authorize_publish_with_retain(
     }
     match principal {
         Principal::Subscriber { policy, .. } => {
-            let allowed = authorize_command_publish(config, topic, payload, retain)?;
+            let allowed = authorize_command_publish(config, topic, payload)?;
             if policy.can_publish(&allowed.topic) {
                 Ok(allowed)
             } else {
@@ -53,7 +49,7 @@ pub fn authorize_publish_with_retain(
             }
         }
         Principal::Publisher { public_key } => {
-            authorize_observer_publish(config, public_key, owns_observer, topic, payload, retain)
+            authorize_observer_publish(config, public_key, owns_observer, topic, payload)
         }
     }
 }
@@ -62,7 +58,6 @@ fn authorize_command_publish(
     config: &Config,
     topic: &str,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     let parsed = parse_meshcore_topic(topic).ok_or_else(|| {
         denied(
@@ -91,9 +86,6 @@ fn authorize_command_publish(
             topic,
         ));
     }
-    // Retained messages are disabled: drop the incoming RETAIN flag so the
-    // command is delivered live only and never stored or forwarded as retained.
-    let _ = retain;
     Ok(AllowedPublish {
         topic: normalized_topic(&parsed),
         retain: false,
@@ -106,7 +98,6 @@ fn authorize_observer_publish(
     owns_observer: bool,
     topic: &str,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
     if !topic.starts_with("meshcore/") {
         return Err(denied(
@@ -182,7 +173,7 @@ fn authorize_observer_publish(
         ));
     }
     if subtopic == "serial/responses" {
-        return authorize_serial_response(&parsed, payload, retain);
+        return authorize_serial_response(&parsed, payload);
     }
 
     let json_limit = if subtopic == "neighbors" {
@@ -202,15 +193,6 @@ fn authorize_observer_publish(
             ),
             &parsed,
         ));
-    }
-    // Retained messages are disabled: an incoming retained clear is accepted
-    // as a no-op without requiring origin_id, and every authorized publish
-    // is returned with retain:false so nothing is stored or forwarded.
-    if retain && payload.is_empty() {
-        return Ok(AllowedPublish {
-            topic: normalized_topic(&parsed),
-            retain: false,
-        });
     }
     validate_json_origin(payload, public_key, &parsed)?;
     Ok(AllowedPublish {
@@ -276,15 +258,7 @@ fn validate_iata(config: &Config, parsed: &MeshcoreTopic) -> Result<(), Observer
 fn authorize_serial_response(
     parsed: &MeshcoreTopic,
     payload: &[u8],
-    retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
-    // Retained clear accepted as a no-op; never stored.
-    if payload.is_empty() && retain {
-        return Ok(AllowedPublish {
-            topic: normalized_topic(parsed),
-            retain: false,
-        });
-    }
     if payload.len() > SERIAL_MAX_BYTES {
         return Err(denied_parsed(
             Code::PublishPayloadTooLarge,

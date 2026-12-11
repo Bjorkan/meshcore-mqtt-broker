@@ -29,7 +29,7 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | `BeforeDelivery` | Mandatory final authorization and recipient projection/drop |
 | `ClientDisconnected` / `SessionTerminated` | Idempotent exact-generation `release` |
 
-`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. RMQTT calls `MessagePublish` before ACL. Normal publishes only canonicalize at that hook; `MessagePublishCheckAcl` checks ownership and payload before calling `forward_accepted`. Last Wills bypass ordinary ACL, so `transform_and_forward` performs equivalent validation and returns their canonical publication with `RETAIN` always dropped to false. Only accepted observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
+`MeshcoreHandler` shares `Arc<Config>`, `AuthService`, `ServerContext`, `ObserverRegistry` and optional integration handles. `register` installs the hooks before listener startup. RMQTT calls `MessagePublish` before ACL. Normal publishes canonicalize and clear RETAIN at that hook; `MessagePublishCheckAcl` checks ownership and payload before calling `forward_accepted`. Last Wills bypass ordinary ACL, so `transform_and_forward` performs equivalent validation and returns their canonical publication with `RETAIN` always dropped to false. Only accepted observer input reaches the integration offer paths, and test ingress is excluded from MeshCore.io. Denied Wills are redirected to the inaccessible sink.
 
 ## Established ownership
 

@@ -386,11 +386,12 @@ async fn observer_connect_v5(port: u16, client_id: &str, username: &str, token: 
     socket
 }
 
-async fn retained_qos1_v5(
+async fn qos1_v5_with_retain(
     socket: &mut Socket,
     topic: &str,
     payload: &[u8],
     expiry: Option<u32>,
+    retain: bool,
 ) -> u8 {
     let mut body = Vec::new();
     put_utf8(&mut body, topic);
@@ -403,7 +404,9 @@ async fn retained_qos1_v5(
     }
     body.extend_from_slice(payload);
     socket
-        .send(Message::Binary(packet(0x33, body).into()))
+        .send(Message::Binary(
+            packet(if retain { 0x33 } else { 0x32 }, body).into(),
+        ))
         .await
         .unwrap();
     let ack = read_packet(socket).await;
@@ -1116,7 +1119,7 @@ async fn legacy_wire_matrix_covers_auth_qos0_denial_and_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_neighbors_are_filtered_per_policy_without_mutating_stored_payload() {
+async fn retained_neighbors_are_delivered_live_without_replay() {
     // Retained messages are disabled: publishes with RETAIN=1 are delivered
     // live only and never replayed to late subscribers.
     let broker = start_broker().await;
@@ -1161,8 +1164,7 @@ async fn retained_neighbors_are_filtered_per_policy_without_mutating_stored_payl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn nonretained_updates_do_not_replace_retained_status_and_explicit_clear_removes_it() {
-    // Retained messages are disabled: nothing is stored, clears are no-ops.
+async fn status_is_not_replayed_regardless_of_retain_flag() {
     let broker = start_broker().await;
     let (public_key, token) = observer_identity();
     let topic = format!("meshcore/STO/{public_key}/status");
@@ -1180,8 +1182,12 @@ async fn nonretained_updates_do_not_replace_retained_status_and_explicit_clear_r
     assert_eq!(subscribe(&mut late, 1, &topic).await, 0);
     assert_no_packet(&mut late).await;
 
-    // A zero-length retained clear is accepted but stores nothing.
-    publish_with_retain(&mut observer, &topic, b"", true).await;
+    // A normal update is also never stored for a new subscriber.
+    publish_with_retain(&mut observer, &topic, first.as_bytes(), false).await;
+    assert_eq!(
+        decode_publish(&read_packet(&mut late).await).1,
+        first.as_bytes()
+    );
     sleep(Duration::from_millis(30)).await;
     let mut after_clear = connect(
         broker.port,
@@ -1457,7 +1463,7 @@ async fn error_notifications_route_through_subscriptions_with_role_visibility() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
+async fn retained_store_stays_empty_across_broker_restart() {
     // Retained messages are disabled: publishes are live-only and a fresh
     // broker trivially has an empty retained store.
     let broker = start_broker().await;
@@ -1485,7 +1491,7 @@ async fn retained_messages_do_not_expire_implicitly_and_reset_on_new_broker() {
 }
 
 #[tokio::test]
-async fn mqtt5_retained_expiry_is_explicit_on_the_wire() {
+async fn mqtt5_retained_publish_without_expiry_is_not_replayed() {
     // Retained messages are disabled: MQTT 5 publishes with RETAIN=1 are
     // delivered live only, nothing is stored, and there is nothing to expire.
     let broker = start_broker().await;
@@ -1495,7 +1501,7 @@ async fn mqtt5_retained_expiry_is_explicit_on_the_wire() {
     let persistent = format!("meshcore/STO/{key}/status");
     let payload = format!(r#"{{"origin_id":"{key}"}}"#);
     assert_eq!(
-        retained_qos1_v5(&mut socket, &persistent, payload.as_bytes(), None).await,
+        qos1_v5_with_retain(&mut socket, &persistent, payload.as_bytes(), None, true).await,
         0
     );
     assert_eq!(broker.scx.extends.retain().await.count().await, 0);
@@ -1506,7 +1512,7 @@ async fn mqtt5_retained_expiry_is_explicit_on_the_wire() {
 }
 
 #[tokio::test]
-async fn mqtt5_retained_replay_preserves_remaining_expiry_property() {
+async fn mqtt5_retained_publish_with_expiry_is_not_replayed() {
     // Retained messages are disabled: no replay, so no remaining-expiry
     // property is ever attached.
     let broker = start_broker().await;
@@ -1521,7 +1527,7 @@ async fn mqtt5_retained_replay_preserves_remaining_expiry_property() {
     let topic = format!("meshcore/STO/{key}/status");
     let payload = format!(r#"{{"origin_id":"{key}"}}"#);
     assert_eq!(
-        retained_qos1_v5(&mut publisher, &topic, payload.as_bytes(), Some(20)).await,
+        qos1_v5_with_retain(&mut publisher, &topic, payload.as_bytes(), Some(20), true).await,
         0
     );
     let mut subscriber = persistent_connect(
@@ -1543,7 +1549,7 @@ async fn mqtt5_retained_replay_preserves_remaining_expiry_property() {
 }
 
 #[tokio::test]
-async fn retained_quota_rejects_mqtt5_without_disconnect_and_recovers_after_clear() {
+async fn mqtt5_large_retained_publish_is_not_stored_and_empty_payload_is_denied() {
     // Retained messages are disabled: there is no quota to exhaust. Large
     // retained publishes are accepted live and store nothing.
     let broker = start_broker().await;
@@ -1553,10 +1559,15 @@ async fn retained_quota_rejects_mqtt5_without_disconnect_and_recovers_after_clea
     let topic = format!("meshcore/STO/{key}/telemetry/fill0000");
     let payload = format!(r#"{{"origin_id":"{key}","data":"{}"}}"#, "x".repeat(7800));
     assert_eq!(
-        retained_qos1_v5(&mut socket, &topic, payload.as_bytes(), None).await,
+        qos1_v5_with_retain(&mut socket, &topic, payload.as_bytes(), None, true).await,
         0
     );
-    assert_eq!(retained_qos1_v5(&mut socket, &topic, b"", None).await, 0);
+    for retain in [false, true] {
+        assert_eq!(
+            qos1_v5_with_retain(&mut socket, &topic, b"", None, retain).await,
+            0x87
+        );
+    }
     assert_eq!(broker.scx.extends.retain().await.count().await, 0);
 }
 
@@ -2183,7 +2194,8 @@ async fn mqtt5_recipient_projection_strips_publisher_properties_on_live_and_repl
     .await;
     let topic = format!("meshcore/STO/{key}/PACKETS");
     for socket in [&mut limited, &mut full] {
-        assert_eq!(protocol_subscribe(socket, "#", true, 0).await, 0);
+        // MQTT 5 subscription option bit 3 = Retain As Published.
+        assert_eq!(protocol_subscribe(socket, "#", true, 0x08).await, 0);
     }
     let mut props = vec![2, 0, 0, 0, 60, 0x26]; // Message Expiry Interval and User Property
     put_utf8(&mut props, "annotation");
@@ -2203,6 +2215,7 @@ async fn mqtt5_recipient_projection_strips_publisher_properties_on_live_and_repl
         .await
         .unwrap();
     let full_pkt = read_packet(&mut full).await;
+    assert_eq!(full_pkt[0] & 1, 0);
     let (_, body) = decode_publish(&full_pkt);
     let (n, i) = decode_remaining(&body);
     assert_eq!(&body[n + i..], payload.as_bytes());
@@ -2316,7 +2329,7 @@ async fn scoped_subscriber_wills_enforce_command_acl_before_retention() {
 }
 
 #[tokio::test]
-async fn malformed_retained_projection_is_dropped_and_full_value_survives() {
+async fn malformed_retained_projection_is_dropped_without_replay() {
     // Retained messages are disabled: live delivery still applies
     // recipient-specific projection, but nothing is replayed late.
     let broker = start_broker_with_heartbeat(None).await;
@@ -2863,7 +2876,7 @@ fn topic_filter_str(filter: &rmqtt::types::TopicFilter) -> &str {
 }
 
 #[tokio::test]
-async fn unauthorized_retained_never_reaches_the_delivery_queue() {
+async fn retained_store_drops_direct_injection_and_wire_publishes() {
     // Retained messages are disabled: direct store injection stores nothing
     // and late subscribers receive nothing.
     let broker = start_small_queue_broker().await;

@@ -77,22 +77,23 @@ Concrete telemetry names are `meshcore/<IATA>/<PUBLIC_KEY>/<subtopic>`. The name
 | `heartbeat/` | broker | UTF-8 "Hjärtat slår", QoS 0, non-retained, immediately at start then every 30 seconds |
 | `$SYS and $SYS/...` | broker/system | only permitted subscribers; no client publication |
 
-The default JSON payload limit is 8192 bytes (mqtt.json_publish_max_bytes); neighbors messages allow at least 10240 bytes. The separate complete WebSocket message and MQTT packet limit defaults to 65536 bytes. An authorized empty retained payload clears stored data without needing origin_id. Device timestamps are opaque application data. The broker does not order status by a device clock or retain timestamp history. An authorized offline Last Will generated at connection time must still be delivered after newer online updates.
+The default JSON payload limit is 8192 bytes (mqtt.json_publish_max_bytes); neighbors messages allow at least 10240 bytes. The separate complete WebSocket message and MQTT packet limit defaults to 65536 bytes. Device timestamps are opaque application data. The broker does not order status by a device clock or retain timestamp history. An authorized offline Last Will generated at connection time must still be delivered after newer online updates.
 
 Observers may subscribe to own error and serial/commands routes; serial requires permitted IATA and ownership. Delivery is restricted to exact authorized error and commands subtopics even where broader observer subscription filters were admitted. A stale observer can receive its own error notification, but not serial commands. See [subscriber policies](policies.md) for other clients.
 
 ## Retention and delivery
 
-Retained messages are disabled. The broker drops the incoming MQTT RETAIN
-flag on every authorized publish and Last Will: everything is delivered live
-only, nothing is stored, and late subscribers receive no replay. An incoming
-retained clear (RETAIN=1 with an empty payload) is accepted as a no-op without
-requiring `origin_id`. The retained store reports zero entries and zero bytes.
-Target MQTT is always forwarded with retain=false, so the remote broker never
-persists a retained value either. Last Wills obey the same authorization,
-payload and integration rules; denied Wills are neither delivered nor stored.
+Retained messages are disabled. The broker accepts MQTT RETAIN=1 at the
+protocol layer but treats every PUBLISH and Last Will as RETAIN=0 before
+validation and routing, including empty payloads. No retained values are
+stored or replayed; the store reports zero entries and zero bytes. MQTT 5
+Retain As Published does not change this. Target MQTT always forwards with
+RETAIN=0 and does not clear existing retained values on the remote broker.
+Last Wills obey the same authorization, payload and integration rules.
+Ordinary MQTT session queues, QoS retransmissions and explicit MQTT 5 Message
+Expiry Interval remain supported.
 
-The broker checks every outgoing publication against the actual recipient's permissions, including live traffic, retained replay, queued messages and retransmission. Earlier routing checks reduce unnecessary work but do not replace that final authorization. Shared subscriptions are disabled. Subscriber SUBACK does not guarantee visibility. Limits: 32 topic levels including empty, 128 unique subscriptions per session.
+The broker checks every outgoing publication against the actual recipient's permissions, including live traffic, queued messages and retransmission. Earlier routing checks reduce unnecessary work but do not replace that final authorization. Shared subscriptions are disabled. Subscriber SUBACK does not guarantee visibility. Limits: 32 topic levels including empty, 128 unique subscriptions per session.
 
 ## Denials
 
@@ -116,8 +117,8 @@ These pinned sources describe the observed wire contract, not a claim that every
 
 Offline session expiry is limited to five minutes for MQTT 3.1.1 and MQTT 5 (a shorter MQTT 5 request is honored). MQTT messages do not receive an implicit expiry interval. Observers must use immediate Last Wills; a nonzero MQTT 5 Will Delay is rejected at CONNECT rather than silently losing a delayed Will after ownership is released.
 
-The broker limits total online and offline MQTT sessions to 4096. Each session has a bounded internal mailbox before RMQTT's bounded delivery queue. Overload can drop subscriber delivery or refuse new sessions. An over-budget retained write yields MQTT 5 QoS 1/2 Quota Exceeded (0x97); MQTT 3.1.1 and QoS 0 have no negative publish acknowledgement and the connection is closed. Prior retained state remains unchanged. Optional integrations consume ACL-accepted originals independently, even if local retained storage rejects a write.
+The broker limits total online and offline MQTT sessions to 4096. Each session has a bounded internal mailbox before RMQTT's bounded delivery queue. Overload can drop subscriber delivery or refuse new sessions. Optional integrations consume ACL-accepted publications independently.
 
-Retained replay uses the original publication timestamp, including remaining MQTT 5 expiry. Replay admission is serialized in the owning session task; a large retained snapshot may delay SUBACK and remains subject to bounded delivery capacity. Observer JWTs and ADVERTs use strict Ed25519 verification, rejecting weak keys.
+Observer JWTs and ADVERTs use strict Ed25519 verification, rejecting weak keys.
 
 The broker reserves one kick slot independently of data traffic. Resumed inflight messages preserve packet IDs and are retransmitted within the new connection's receive limit. A kick timeout does not remove a live session from the shared map.

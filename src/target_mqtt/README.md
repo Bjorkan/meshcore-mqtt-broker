@@ -18,7 +18,7 @@ The optional bridge forwards accepted observer telemetry to an independent broke
 
 The worker calls publish with a five-second timeout; successful outgoing writes increment success, failures increment dropped. A write callback is not a remote acknowledgement (QoS 0).
 
-`TargetStatus` contains only the four fields used by the HTTP status response: enabled, connected, dropped messages and successful messages. `TargetBridge` retains no redundant destination URL, client ID or credential-bearing configuration after constructing its sink. Publish callers pass retain explicitly, but the bridge always forwards false so the remote broker never persists retained values.
+`TargetStatus` contains only the four fields used by the HTTP status response: enabled, connected, dropped messages and successful messages. `TargetBridge` retains no redundant destination URL, client ID or credential-bearing configuration after constructing its sink. Publish callers pass retain explicitly, but the bridge always forwards false so this bridge never creates retained values. Existing remote retained values are not cleared.
 
 ## Completion tracking
 

@@ -90,8 +90,8 @@ impl TargetBridge {
     }
 
     /// Forward a publish toward Target MQTT. Retained messages are disabled:
-    /// callers always pass `retained=false` so the remote broker never
-    /// persists a retained value; no implicit neighbor retention.
+    /// the bridge always sends `retain=false`, regardless of the caller's flag.
+    /// Existing retained values on the remote broker are not cleared.
     pub fn offer_publish_with_retain(
         &self,
         public_key: &str,
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_is_always_dropped_and_explicit_clear_is_a_noop() {
+    async fn retention_is_always_dropped_including_for_empty_payload() {
         let sink = Arc::new(FakeSink::default());
         sink.connected.store(true, Ordering::Release);
         let bridge = TargetBridge::with_sink(sink.clone());
