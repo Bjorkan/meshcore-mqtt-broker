@@ -36,7 +36,7 @@ Use cargo-deny version pinned by [dependency-security.yml](../.github/workflows/
 
 ## Tests
 
-Unit tests cover config, policy filters/projection, JWT verification and integration logic. [broker_core.rs](../tests/broker_core.rs) exercises MQTT over WebSocket, both versions for generation/session-sensitive paths, retained delivery, Wills, cross-account isolation and resource bounds. [target_network.rs](../tests/target_network.rs) covers outbound MQTT network behavior. Preserve negative tests and deterministic race synchronization. Final wire filtering alone does not prove pre-enqueue filtering; invalid passwords do not prove post-auth cleanup.
+Unit tests cover config, policy filters/projection, JWT verification and integration logic. [broker_core.rs](../tests/broker_core.rs) exercises MQTT over WebSocket, both versions for generation/session-sensitive paths, RETAIN normalization, absence of retained replay, Wills, cross-account isolation and resource bounds. [target_network.rs](../tests/target_network.rs) covers outbound MQTT network behavior. Preserve negative tests and deterministic race synchronization. Final wire filtering alone does not prove pre-enqueue filtering; invalid passwords do not prove post-auth cleanup.
 
 ## Vendor maintenance and release
 

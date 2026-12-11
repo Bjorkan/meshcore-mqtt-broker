@@ -87,7 +87,9 @@ Retained messages are disabled. The broker accepts MQTT RETAIN=1 at the
 protocol layer but treats every PUBLISH and Last Will as RETAIN=0 before
 validation and routing, including empty payloads. No retained values are
 stored or replayed; the store reports zero entries and zero bytes. MQTT 5
-Retain As Published does not change this. Target MQTT always forwards with
+Retain As Published does not change this. For compatibility, MQTT 5 CONNACK
+advertises Retain Available so clients can still connect with Will Retain=1.
+This deliberately differs from standard MQTT retained-message semantics. Target MQTT always forwards with
 RETAIN=0 and does not clear existing retained values on the remote broker.
 Last Wills obey the same authorization, payload and integration rules.
 Ordinary MQTT session queues, QoS retransmissions and explicit MQTT 5 Message

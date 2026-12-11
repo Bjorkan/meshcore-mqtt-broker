@@ -12,7 +12,7 @@ JWTs, signing keys, target-MQTT passwords or sensitive configuration.
 
 Give each account only the access it needs. Public wildcard grants include public observer extension topics; use explicit, narrow grants for private serial, internal and error topics. Redaction removes configured JSON fields and three publisher-controlled MQTT 5 properties from the recipient copy. It does not remove all sensitive information, including data embedded in raw radio packets. Review [outbound integrations](docs/integrations.md) separately, because they consume original accepted observer data.
 
-Restrict command grants to intended operators. A retained serial command may execute again after reconnect; send a non-retained command unless replay is intended. An authorized empty retained publish clears that topic.
+Restrict command grants to intended operators. The broker ignores incoming RETAIN, so commands are never replayed from retained storage. Normal MQTT session queues and QoS retransmissions can still deliver commands after reconnect. Empty payloads follow the ordinary authorization and validation rules.
 
 The broker verifies the destination session on every outbound PUBLISH. Session takeover under another authenticated username discards subscriptions and all queued and inflight state. Clients still need distinct client IDs to avoid disconnecting each other.
 
@@ -29,14 +29,12 @@ The broker verifies the destination session on every outbound PUBLISH. Session t
 - Protect the read-only `config.yaml` and use unique, strong subscriber and
   optional Target MQTT credentials. No application state or instance ID is
   written to the config file; there is no durable broker data volume.
-- MQTT sessions, wills, observer ownership, integration queues and retained
-  messages live only in RAM. **Retained messages have no 10,000-topic limit
-  and no implicit 48-hour TTL.** They remain until replaced, explicitly
-  cleared, expired via an MQTT 5 Message Expiry Interval, or process restart.
-  Plan and monitor memory/resource usage accordingly.
-- A separate Target MQTT broker can retain forwarded messages persistently
-  after this broker restarts. Review its credentials, retention policy and
-  topic access independently.
+- MQTT sessions, wills, observer ownership and integration queues live only
+  in RAM. Retained storage is disabled; incoming RETAIN is ignored.
+  Plan and monitor session and queue resource usage accordingly.
+- Target MQTT always sends RETAIN=0. Existing retained values on a separate
+  Target broker may persist independently. Review its credentials, retention
+  policy and topic access; clear stale values there if needed.
 - Outgoing `mqtts://` Target connections validate both certificate
   chains and hostnames. The minimal `scratch` runtime ships
   Debian's CA bundle at `/etc/ssl/certs/ca-certificates.crt` and points

@@ -8,7 +8,7 @@ credentials or services.
 
 | Check | Boundary | Command |
 | --- | --- | --- |
-| Beacon/Paho | Actual Eclipse Paho Go client, firmware-style Ed25519 observer, `/mqtt`, QoS 0/1, reconnect and retained replay | `tests/external/run-local-beacon-paho.sh` |
+| Beacon/Paho | Actual Eclipse Paho Go client, firmware-style Ed25519 observer, `/mqtt`, QoS 0/1, reconnect and absence of retained replay | `tests/external/run-local-beacon-paho.sh` |
 | Target MQTT TLS | Built nonroot `scratch` image, synthetic TLS MQTT server, positive CA/hostname and negative CA/hostname cases | `tests/external/run-target-tls.sh` |
 | MeshCore.io | Real loopback HTTP requests, signed-body verification, 400/408/429/5xx classification, recovery and in-flight shutdown | `cargo test --locked meshcore_io` |
 | Deployment WSS | Exact deployed image, isolated broker, actual Traefik TLS endpoint, synthetic Paho/observer traffic | `bash tests/external/run-deployment-wss.sh IMAGE HOSTNAME NETWORK` |

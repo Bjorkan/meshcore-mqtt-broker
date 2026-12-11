@@ -213,7 +213,7 @@ mod tests {
     fn limited_policy_filters_only_exact_canonical_subtopics() {
         let limited = builtin("3");
         let project =
-            |topic: &str, data: &[u8]| match limited.projection(topic, data, false).unwrap() {
+            |topic: &str, data: &[u8]| match limited.projection(topic, data).unwrap() {
                 Projection::Unchanged => None,
                 Projection::Filtered(bytes) => bytes,
             };

@@ -2026,6 +2026,115 @@ async fn same_identity_resumes_and_cross_identity_discards_all_protocol_state() 
 }
 
 #[tokio::test]
+async fn mqtt5_will_retain_flag_is_ignored_even_with_rap() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let payload = format!(r#"{{"origin_id":"{key}","state":"offline"}}"#);
+    let mut subscriber =
+        observer_connect_v5(broker.port, "will-rap", "full", broker.password.as_str()).await;
+    assert_eq!(protocol_subscribe(&mut subscriber, &topic, true, 0x08).await, 0);
+    for retain in [false, true] {
+        let mut observer = websocket_path(broker.port, "/mqtt").await;
+        observer
+            .send(Message::Binary(
+                mqtt_connect_v5_with_will(
+                    if retain { "will-retain" } else { "will-plain" },
+                    &username,
+                    &token,
+                    &topic,
+                    payload.as_bytes(),
+                    retain,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let ack = read_packet(&mut observer).await;
+        assert_eq!(ack[0], 0x20);
+        assert_eq!(ack[3], 0);
+        drop(observer);
+        let wire = read_packet(&mut subscriber).await;
+        assert_eq!(wire[0], 0x30);
+        let (actual, body) = decode_publish(&wire);
+        assert_eq!(actual, topic);
+        let (properties, offset) = decode_remaining(&body);
+        assert_eq!(&body[properties + offset..], payload.as_bytes());
+    }
+    let mut late =
+        observer_connect_v5(broker.port, "will-rap-late", "full", broker.password.as_str()).await;
+    assert_eq!(protocol_subscribe(&mut late, &topic, true, 0x08).await, 0);
+    assert_no_packet(&mut late).await;
+}
+
+#[tokio::test]
+async fn mqtt5_qos2_publish_retain_flag_is_ignored_even_with_rap() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let (key, token) = observer_identity();
+    let topic = format!("meshcore/STO/{key}/status");
+    let payload = format!(r#"{{"origin_id":"{key}"}}"#);
+    let mut observer =
+        observer_connect_v5(broker.port, "qos2-source", &format!("v1_{key}"), &token).await;
+    let mut subscriber =
+        observer_connect_v5(broker.port, "qos2-rap", "full", broker.password.as_str()).await;
+    assert_eq!(protocol_subscribe(&mut subscriber, &topic, true, 0x0a).await, 2);
+    for (id, retain) in [(1u16, false), (2, true)] {
+        let mut body = Vec::new();
+        put_utf8(&mut body, &topic);
+        body.extend(id.to_be_bytes());
+        body.push(0); // no MQTT 5 properties
+        body.extend_from_slice(payload.as_bytes());
+        observer
+            .send(Message::Binary(
+                packet(if retain { 0x35 } else { 0x34 }, body).into(),
+            ))
+            .await
+            .unwrap();
+        let rec = read_packet(&mut observer).await;
+        assert_eq!(rec[0], 0x50);
+        let (_, offset) = decode_remaining(&rec[1..]);
+        assert_eq!(&rec[1 + offset..3 + offset], &id.to_be_bytes());
+        assert_eq!(rec.get(3 + offset).copied().unwrap_or(0), 0);
+        observer
+            .send(Message::Binary(packet(0x62, id.to_be_bytes().to_vec()).into()))
+            .await
+            .unwrap();
+        let comp = read_packet(&mut observer).await;
+        assert_eq!(comp[0], 0x70);
+        let (_, offset) = decode_remaining(&comp[1..]);
+        assert_eq!(&comp[1 + offset..3 + offset], &id.to_be_bytes());
+        assert_eq!(comp.get(3 + offset).copied().unwrap_or(0), 0);
+
+        let wire = read_packet(&mut subscriber).await;
+        assert_eq!(wire[0], 0x34);
+        let dest_id = wire_packet_id(&wire);
+        let (actual, body) = decode_publish(&wire);
+        assert_eq!(actual, topic);
+        let (properties, offset) = decode_remaining(&body);
+        assert_eq!(&body[properties + offset..], payload.as_bytes());
+        subscriber
+            .send(Message::Binary(
+                packet(0x50, dest_id.to_be_bytes().to_vec()).into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut subscriber).await[0], 0x62);
+        subscriber
+            .send(Message::Binary(
+                packet(0x70, dest_id.to_be_bytes().to_vec()).into(),
+            ))
+            .await
+            .unwrap();
+    }
+    assert_no_packet(&mut subscriber).await;
+    let mut late =
+        observer_connect_v5(broker.port, "qos2-late", "full", broker.password.as_str()).await;
+    assert_eq!(protocol_subscribe(&mut late, &topic, true, 0x0a).await, 2);
+    assert_no_packet(&mut late).await;
+}
+
+#[tokio::test]
 async fn mqtt5_resume_honors_reduced_receive_maximum() {
     use rmqtt::codec::types::QoS;
     use rmqtt::types::From;

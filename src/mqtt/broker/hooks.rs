@@ -6,7 +6,7 @@ use crate::meshcore_io::MeshcoreIoRuntime;
 use crate::mqtt::auth::{AuthService, Principal, principal_from_username};
 use crate::mqtt::errors::ObserverError;
 use crate::mqtt::policy::{
-    authorize_publish_with_retain, authorize_subscribe, normalized_topic, parse_meshcore_topic,
+    authorize_publish, authorize_subscribe, normalized_topic, parse_meshcore_topic,
     recipient_allows,
 };
 use crate::target_mqtt::TargetBridge;
@@ -92,19 +92,17 @@ impl MeshcoreHandler {
         generation: &rmqtt::types::Id,
         publish: &Publish,
     ) -> Result<Publish, ObserverError> {
-        let allowed = authorize_publish_with_retain(
+        let allowed = authorize_publish(
             &self.config,
             principal,
             owns_observer,
             publish.topic.as_ref(),
             publish.payload.as_ref(),
-            false,
         )?;
 
         let mut changed = publish.clone();
         changed.topic = allowed.topic.into();
-        // Retained messages are disabled: drop the incoming RETAIN flag even
-        // if policy ever returned true, so nothing is stored or replayed.
+        // RETAIN is a protocol compatibility input only, never a delivery flag.
         changed.retain = false;
         changed.retained_clear = false;
 
@@ -191,11 +189,7 @@ impl MeshcoreHandler {
         let Principal::Subscriber { policy, .. } = principal else {
             return DeliveryDecision::Unchanged;
         };
-        match policy.projection(
-            topic,
-            &publish.payload,
-            publish.retained_clear || publish.retain,
-        ) {
+        match policy.projection(topic, &publish.payload) {
             Err(()) => DeliveryDecision::Drop,
             Ok(Projection::Unchanged) => DeliveryDecision::Unchanged,
             Ok(Projection::Filtered(payload)) => {
@@ -336,13 +330,12 @@ impl Handler for MeshcoreHandler {
                     }
                     _ => true,
                 };
-                match authorize_publish_with_retain(
+                match authorize_publish(
                     &self.config,
                     &principal,
                     owns,
                     publish.topic.as_ref(),
                     publish.payload.as_ref(),
-                    publish.retain,
                 ) {
                     Ok(_) => {
                         // RMQTT invokes MessagePublish before ACL. Only this
