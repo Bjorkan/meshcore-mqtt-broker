@@ -119,7 +119,7 @@ Verify real WSS CONNECT/SUBSCRIBE with read-only subscriber, heartbeat, permitte
 
 Save previous private config and exact image reference. Review release security reports, [configuration requirements](configuration.md), [policy compatibility](policies.md) and [protocol behavior](protocol.md). Change image to desired verified tag/digest, pull and recreate, then repeat preflight. If verification fails restore previous compatible configuration and pinned image and recreate.
 
-Every restart clears local sessions, retained messages, ownership, status history and integration queues/counters. Clients reconnect/resubscribe and observers republish state. Remote target retention is independent; rollback does not clear remote retained data. Avoid retained commands unless replay is intended.
+Retained messages are disabled, so every publish is live-only. Every restart clears local sessions, ownership, status history and integration queues/counters. Clients reconnect/resubscribe and observers republish state. Remote target retention is independent; rollback does not clear remote retained data. Commands never replay.
 
 Monitor memory, CPU, proxy connections, restarts and integration drops. Retained storage rejects over-quota writes without eviction and has no implicit TTL; monitor quota rejection warnings and process RSS. Do not advertise HA or durable delivery as supported. Example uses 30-second stop grace period and bounded JSON-file logs. See [operations](operations.md) and [security](../SECURITY.md).
 

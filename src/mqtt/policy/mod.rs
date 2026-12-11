@@ -107,7 +107,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_retain_flag_is_preserved_for_all_authorized_topics() {
+    fn publish_retain_flag_is_dropped_for_all_authorized_topics() {
         for subtopic in [
             "neighbors",
             "NEIGHBORS",
@@ -127,7 +127,7 @@ mod tests {
                     retain,
                 )
                 .unwrap();
-                assert_eq!(allowed.retain, retain, "{subtopic}");
+                assert!(!allowed.retain, "{subtopic} retain={retain}");
             }
         }
         let cleared = authorize_publish_with_retain(
@@ -139,7 +139,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert!(cleared.retain);
+        assert!(!cleared.retain);
         assert!(
             authorize_publish_with_retain(
                 &config(),

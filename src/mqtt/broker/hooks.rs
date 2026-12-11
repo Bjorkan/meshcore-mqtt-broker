@@ -103,7 +103,9 @@ impl MeshcoreHandler {
 
         let mut changed = publish.clone();
         changed.topic = allowed.topic.into();
-        changed.retain = allowed.retain;
+        // Retained messages are disabled: drop the incoming RETAIN flag even
+        // if policy ever returned true, so nothing is stored or replayed.
+        changed.retain = false;
 
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)

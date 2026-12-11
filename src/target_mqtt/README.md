@@ -14,11 +14,11 @@ The optional bridge forwards accepted observer telemetry to an independent broke
 
 `TargetBridge::start` returns None when disabled. Otherwise `RumqttTarget::connect` constructs rumqttc MQTT options, native TLS for mqtts, separately resolved credentials and a background eventloop. `TargetBridge` shares `Arc<Inner>` with a sink, atomics, queue and worker handle. `TargetSink` is the seam for deterministic test doubles.
 
-`offer_publish_with_retain` checks the observer-key binding and public-topic boundary (default exact status/packets/neighbors, matching leaf case-insensitively while preserving topic; explicit opt-in for public extensions; reserved roots always excluded), readiness and queue capacity. A `ForwardMessage` owns topic, Bytes payload and original retain flag. The bounded Tokio mpsc FIFO (1000 pending in production) is drained by one `worker_loop`, preserving channel enqueue order. No worker waits in the MQTT ingress hook for the remote network.
+`offer_publish_with_retain` checks the observer-key binding and public-topic boundary (default exact status/packets/neighbors, matching leaf case-insensitively while preserving topic; explicit opt-in for public extensions; reserved roots always excluded), readiness and queue capacity. A `ForwardMessage` owns topic, Bytes payload and a retain flag that is always false. The bounded Tokio mpsc FIFO (1000 pending in production) is drained by one `worker_loop`, preserving channel enqueue order. No worker waits in the MQTT ingress hook for the remote network.
 
 The worker calls publish with a five-second timeout; successful outgoing writes increment success, failures increment dropped. A write callback is not a remote acknowledgement (QoS 0).
 
-`TargetStatus` contains only the four fields used by the HTTP status response: enabled, connected, dropped messages and successful messages. `TargetBridge` retains no redundant destination URL, client ID or credential-bearing configuration after constructing its sink. All publish callers pass the original retain bit explicitly.
+`TargetStatus` contains only the four fields used by the HTTP status response: enabled, connected, dropped messages and successful messages. `TargetBridge` retains no redundant destination URL, client ID or credential-bearing configuration after constructing its sink. Publish callers pass retain explicitly, but the bridge always forwards false so the remote broker never persists retained values.
 
 ## Completion tracking
 

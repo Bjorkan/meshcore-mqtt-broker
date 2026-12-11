@@ -14,6 +14,12 @@ pub struct AllowedPublish {
 }
 
 /// Pass the MQTT RETAIN flag through instead of choosing it from subtopic.
+///
+/// Retained messages are disabled: the incoming RETAIN flag is dropped and
+/// every authorized publish is returned with `retain: false`, so RMQTT never
+/// stores a retained value and Target MQTT never forwards one. An incoming
+/// retained clear (RETAIN=1 with empty payload) is accepted as a no-op clear
+/// without requiring `origin_id`.
 pub fn authorize_publish_with_retain(
     config: &Config,
     principal: &Principal,
@@ -85,9 +91,12 @@ fn authorize_command_publish(
             topic,
         ));
     }
+    // Retained messages are disabled: drop the incoming RETAIN flag so the
+    // command is delivered live only and never stored or forwarded as retained.
+    let _ = retain;
     Ok(AllowedPublish {
         topic: normalized_topic(&parsed),
-        retain,
+        retain: false,
     })
 }
 
@@ -194,14 +203,19 @@ fn authorize_observer_publish(
             &parsed,
         ));
     }
-    // Empty retained payload clears this topic; ownership and topic ACL
-    // are checked before this point, so origin_id is not required for clear.
-    if !(retain && payload.is_empty()) {
-        validate_json_origin(payload, public_key, &parsed)?;
+    // Retained messages are disabled: an incoming retained clear is accepted
+    // as a no-op without requiring origin_id, and every authorized publish
+    // is returned with retain:false so nothing is stored or forwarded.
+    if retain && payload.is_empty() {
+        return Ok(AllowedPublish {
+            topic: normalized_topic(&parsed),
+            retain: false,
+        });
     }
+    validate_json_origin(payload, public_key, &parsed)?;
     Ok(AllowedPublish {
         topic: normalized_topic(&parsed),
-        retain,
+        retain: false,
     })
 }
 
@@ -264,10 +278,11 @@ fn authorize_serial_response(
     payload: &[u8],
     retain: bool,
 ) -> Result<AllowedPublish, ObserverError> {
+    // Retained clear accepted as a no-op; never stored.
     if payload.is_empty() && retain {
         return Ok(AllowedPublish {
             topic: normalized_topic(parsed),
-            retain: true,
+            retain: false,
         });
     }
     if payload.len() > SERIAL_MAX_BYTES {
@@ -298,7 +313,7 @@ fn authorize_serial_response(
     }
     Ok(AllowedPublish {
         topic: normalized_topic(parsed),
-        retain,
+        retain: false,
     })
 }
 

@@ -83,15 +83,14 @@ Observers may subscribe to own error and serial/commands routes; serial requires
 
 ## Retention and delivery
 
-A retained message is the last stored value for a topic. It can be delivered to a client when it subscribes, even if the original publisher is offline.
-
-| Incoming publish | Effect on stored value |
-| --- | --- |
-| RETAIN=1, nonempty payload | Store or replace |
-| RETAIN=0 | Leave any existing value unchanged |
-| RETAIN=1, empty payload | Clear |
-
-The broker honors an explicit MQTT 5 Message Expiry Interval. Otherwise there is no automatic 48-hour expiry. The RAM-only retained store has two byte budgets (64 MiB accounted bytes globally; 4 MiB per observer key across IATAs). When a retained write exceeds a quota, the store returns an error to RMQTT without evicting or changing existing values. Clears and expiry release capacity. Accounting includes serialized metadata and payload plus a fixed per-entry overhead, so it also bounds the number of entries without separate topic-count limits. It is not a measured RSS limit. The independent integrations receive ACL-accepted originals before local storage and do not share these quotas. All retained data is lost on restart. Last Wills (messages sent on unexpected disconnection) obey the same authorization, payload and integration rules; denied Wills are neither delivered nor retained. Retained commands may execute again after reconnect.
+Retained messages are disabled. The broker drops the incoming MQTT RETAIN
+flag on every authorized publish and Last Will: everything is delivered live
+only, nothing is stored, and late subscribers receive no replay. An incoming
+retained clear (RETAIN=1 with an empty payload) is accepted as a no-op without
+requiring `origin_id`. The retained store reports zero entries and zero bytes.
+Target MQTT is always forwarded with retain=false, so the remote broker never
+persists a retained value either. Last Wills obey the same authorization,
+payload and integration rules; denied Wills are neither delivered nor stored.
 
 The broker checks every outgoing publication against the actual recipient's permissions, including live traffic, retained replay, queued messages and retransmission. Earlier routing checks reduce unnecessary work but do not replace that final authorization. Shared subscriptions are disabled. Subscriber SUBACK does not guarantee visibility. Limits: 32 topic levels including empty, 128 unique subscriptions per session.
 
