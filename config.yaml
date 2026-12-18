@@ -16,6 +16,10 @@ mqtt:
   ws_max_payload_bytes: 65536
   json_publish_max_bytes: 8192
 
+ingress:
+  mode: observe  # off, observe (debug diagnostics), enforce
+  max_connections_per_ip: 100
+
 broker:
   name: Broker
 

@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 #[derive(Deserialize)]
 pub(super) struct Document {
+    #[serde(default)]
+    pub(super) ingress: super::IngressConfig,
     pub(super) mqtt: Mqtt,
     #[serde(default)]
     pub(super) broker: Broker,

@@ -47,6 +47,7 @@ pub fn topic_levels(topic: &str) -> usize {
 
 #[derive(Clone)]
 pub struct Config {
+    pub ingress: super::IngressConfig,
     pub listener: SocketAddr,
     pub trusted_proxies: Vec<IpNetwork>,
     pub ws_max_payload_bytes: u32,

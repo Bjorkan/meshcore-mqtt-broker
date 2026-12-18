@@ -30,3 +30,5 @@ For a trusted TCP peer, `forwarded_source` parses all `X-Forwarded-For` values a
 `StatusState` shares the handler and optional integration handles; `body()` produces a fresh snapshot with uptime and instance ID. It is not a readiness test of every integration. `run_healthcheck` uses reqwest with configured timeout, requires HTTP 200 and verifies status=ok and storage=stateless. `shutdown_signal` waits for Ctrl-C or Unix SIGTERM.
 
 See [frontend invariants](AGENTS.md) before changing proxy trust, buffering or admission.
+
+Reserve ingress capacity for the effective client address before opening a loopback WebSocket. Keep its permit through transport close. HTTP status remains outside this quota.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{Config, HealthcheckConfig};
+use crate::ingress::Ingress;
 use crate::mqtt::broker::ObserverRegistry;
 use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};
 use rmqtt::context::ServerContext;
@@ -20,6 +21,7 @@ async fn status_state() -> StatusState {
         broker_name: "test".into(),
         expected_audience: "test".into(),
         token_max_age_seconds: 0,
+        ingress: Default::default(),
         max_iat_ahead_seconds: 0,
         token_max_lifetime_seconds: 604_800,
         subscribers: HashMap::new(),
@@ -95,6 +97,7 @@ async fn status_endpoint_uses_the_documented_stateless_contract() {
             status,
             65_536,
             Arc::from([]),
+            Ingress::new(Default::default()),
         )
         .await
         .unwrap();
@@ -154,6 +157,7 @@ async fn websocket_requests_are_forwarded_to_the_internal_rmqtt_listener() {
             status,
             65_536,
             Arc::from(["127.0.0.1".parse().unwrap()]),
+            Ingress::new(Default::default()),
         )
         .await
         .unwrap();
@@ -228,7 +232,15 @@ async fn proxy_frames(frames: Vec<u8>, limit: usize) -> (Vec<u8>, io::Result<()>
     let status = status_state().await;
     let proxy = tokio::spawn(async move {
         let (stream, _) = frontend.accept().await.unwrap();
-        handle_frontend_connection(stream, internal_address, status, limit, Arc::from([])).await
+        handle_frontend_connection(
+            stream,
+            internal_address,
+            status,
+            limit,
+            Arc::from([]),
+            Ingress::new(Default::default()),
+        )
+        .await
     });
     let mut client = TcpStream::connect(frontend_address).await.unwrap();
     client
@@ -266,4 +278,37 @@ async fn websocket_message_limit_counts_composite_and_fragmented_payloads() {
     let (forwarded, error) = proxy_frames(oversized, LIMIT).await;
     assert_eq!(forwarded, first);
     assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[tokio::test]
+async fn trusted_upgrade_checks_the_effective_address_before_connecting() {
+    let gate = Ingress::new(crate::config::IngressConfig {
+        mode: crate::config::IngressMode::Enforce,
+        max_connections_per_ip: 1,
+    });
+    let _first = gate.admit("192.0.2.1".parse().unwrap()).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    client
+        .write_all(
+            b"GET /mqtt HTTP/1.1\r\nUpgrade: websocket\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    handle_frontend_connection(
+        stream,
+        "127.0.0.1:1".parse().unwrap(),
+        status_state().await,
+        65536,
+        Arc::from(["127.0.0.1".parse().unwrap()]),
+        gate,
+    )
+    .await
+    .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 429"));
 }
