@@ -1,4 +1,5 @@
 //! Process-local admission for the external WebSocket listener.
+mod failures;
 mod keys;
 mod publish;
 use crate::config::{IngressConfig, IngressMode};
@@ -19,6 +20,8 @@ fn group(ip: IpAddr) -> IpAddr {
 pub struct Ingress(Arc<State>);
 struct State {
     config: IngressConfig,
+    stopping: std::sync::atomic::AtomicBool,
+    failures: Mutex<failures::Failures>,
     history: Mutex<keys::History>,
     publish: Mutex<publish::Budgets>,
     sockets: Mutex<HashMap<IpAddr, u32>>,
@@ -50,6 +53,8 @@ impl Ingress {
     pub fn new(config: IngressConfig) -> Self {
         Self(Arc::new(State {
             config,
+            stopping: false.into(),
+            failures: Mutex::default(),
             history: Mutex::default(),
             publish: Mutex::default(),
             sockets: Mutex::default(),
@@ -57,6 +62,9 @@ impl Ingress {
     }
 
     pub(crate) fn admit(&self, ip: IpAddr) -> Option<Permit> {
+        if self.held(ip, std::time::Instant::now()) {
+            return None;
+        }
         let config = &self.0.config;
         if config.mode == IngressMode::Off || config.max_connections_per_ip == 0 {
             // Off skips quota state entirely; a zero limit has nothing to count.

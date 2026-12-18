@@ -120,7 +120,11 @@ where
         ));
     }
 
-    let mut c = sink.recv_connect(sink.cfg.handshake_timeout).await.map_err(|e| {
+    let received = sink.recv_connect(sink.cfg.handshake_timeout).await;
+    if received.is_err() {
+        scx.extends.hook_mgr().connect_abandoned(sink.remote_addr).await;
+    }
+    let mut c = received.map_err(|e| {
         if invalid_client_id(&e) {
             // [MQTT-3.1.3-6] An empty ClientId with CleanSession = 0 must be
             // rejected with CONNACK return code 0x02 (Identifier Rejected).
