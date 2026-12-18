@@ -66,6 +66,8 @@ pub struct IpNetwork {
 
 #[derive(Debug, thiserror::Error)]
 pub enum IpNetworkParseError {
+    #[error("trusted proxy prefix must be a positive decimal length")]
+    InvalidTrustRange,
     #[error("invalid IP address {value:?}")]
     InvalidAddress {
         value: String,
@@ -83,6 +85,20 @@ pub enum IpNetworkParseError {
 }
 
 impl IpNetwork {
+    pub(super) fn trusted_proxy(raw: &str) -> Result<Self, IpNetworkParseError> {
+        if raw
+            .split_once('/')
+            .is_some_and(|(_, p)| !p.trim().bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(IpNetworkParseError::InvalidTrustRange);
+        }
+        let network: Self = raw.parse()?;
+        if network.prefix_len == 0 {
+            return Err(IpNetworkParseError::InvalidTrustRange);
+        }
+        Ok(network)
+    }
+
     pub fn contains(&self, candidate: IpAddr) -> bool {
         match (self.address, candidate) {
             (IpAddr::V4(network), IpAddr::V4(candidate)) => {

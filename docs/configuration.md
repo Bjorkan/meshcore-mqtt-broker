@@ -39,7 +39,7 @@ Defaults below are parser defaults rather than merely template values. Required 
 | --- | --- | --- | --- |
 | `mqtt.host` | string, required | resolvable host; IPv4 preferred | Yes |
 | `mqtt.ws_port` | integer, required | 0–65535; use fixed nonzero port in deployment | Yes |
-| `mqtt.trusted_proxies` | list or CSV, [] | IPv4/IPv6 addresses or CIDRs; env CSV | Yes |
+| `mqtt.trusted_proxies` | list or CSV, [] | IPv4/IPv6 addresses or CIDRs with positive decimal prefixes (1–32 or 1–128). Universal /0 ranges fail startup. Environment accepts CSV. | Yes |
 | `mqtt.ws_max_payload_bytes` | positive integer, 65536 | complete WebSocket message and MQTT packet; up to u32 max | Yes |
 | `mqtt.json_publish_max_bytes` | positive integer, 8192 | JSON byte limit; neighbors messages allow at least 10240 bytes; env up to i64 max | Yes |
 | `broker.name` | string | instance ID prefix; Broker if section present and key omitted; empty if section absent | Yes |

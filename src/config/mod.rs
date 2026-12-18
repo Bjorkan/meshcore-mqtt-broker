@@ -115,7 +115,7 @@ impl Config {
         let trusted_proxies = trusted_proxy_values
             .into_iter()
             .map(|value| {
-                value.parse::<IpNetwork>().map_err(|error| {
+                IpNetwork::trusted_proxy(&value).map_err(|error| {
                     ConfigError::Invalid(format!(
                         "Configuration value mqtt.trusted_proxies contains {value:?}: {error}"
                     ))
@@ -513,6 +513,36 @@ mod tests {
             let error = Config::load(dir.path().join("config.yaml")).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
         }
+    }
+
+    #[test]
+    fn universal_and_malformed_trust_ranges_fail_startup() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("  expected_audience: aud\n");
+        for entry in [
+            "0.0.0.0/0",
+            "10.0.0.1/00",
+            "::/0",
+            "::1/+1",
+            "10.0.0.1/",
+            "::/129",
+        ] {
+            for input in [format!("['{entry}']"), format!("'127.0.0.1,{entry}'")] {
+                let doc = base.replace(
+                    "  host: 127.0.0.1",
+                    &format!("  host: 127.0.0.1\n  trusted_proxies: {input}"),
+                );
+                let dir = write_config(&doc);
+                assert!(
+                    Config::load(dir.path().join("config.yaml"))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("trusted_proxies"),
+                    "{input}"
+                );
+            }
+        }
+        assert!("::/0".parse::<IpNetwork>().is_ok());
     }
 
     #[test]

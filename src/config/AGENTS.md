@@ -25,3 +25,5 @@ overrides and builds the validated runtime configuration. Follow
   not write back to the mounted configuration or add dynamic reload state.
 
 Remote plaintext integration URLs require an explicit `allow_insecure_transport` override; localhost and literal loopback are allowed for tests. Target MQTT public-extension export is opt-in.
+
+Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Generic network parsing remains independent of the trust restriction.
