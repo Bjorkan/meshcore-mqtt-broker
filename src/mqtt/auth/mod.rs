@@ -7,7 +7,7 @@ use jwt::verify_token;
 use std::sync::Arc;
 use subscribers::SubscriberConnections;
 
-const MAX_FUTURE_IAT_SKEW_SECONDS: i64 = 300;
+const MAX_TOKEN_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Principal {
@@ -85,6 +85,12 @@ impl AuthService {
                 "Missing auth token: password must be a signed JWT for this public key.",
             ));
         }
+        if password.len() > MAX_TOKEN_BYTES {
+            return Err(ObserverError::new(
+                Code::AuthInvalidToken,
+                "Observer token exceeds 4096 bytes.",
+            ));
+        }
         let token = std::str::from_utf8(password)
             .map_err(|_| ObserverError::new(Code::AuthInvalidToken, "Auth token must be UTF-8."))?;
         let claims = verify_token(token, &public_key, now)?;
@@ -100,7 +106,13 @@ impl AuthService {
                 ),
             ));
         }
-        let stale = claims.iat > now.saturating_add(MAX_FUTURE_IAT_SKEW_SECONDS)
+        let ahead = self.config.max_iat_ahead_seconds;
+        let lifetime = self.config.token_max_lifetime_seconds;
+        let stale = ahead > 0 && claims.iat > now && claims.iat.abs_diff(now) > ahead
+            || lifetime > 0
+                && claims
+                    .exp
+                    .is_some_and(|exp| exp.abs_diff(claims.iat) > lifetime)
             || self.config.token_max_age_seconds > 0
                 && now.saturating_sub(claims.iat) > self.config.token_max_age_seconds;
         if stale {
@@ -150,6 +162,8 @@ mod tests {
             broker_name: "test".into(),
             expected_audience: "aud".into(),
             token_max_age_seconds: 0,
+            max_iat_ahead_seconds: 0,
+            token_max_lifetime_seconds: 604_800,
             subscribers: HashMap::from([(
                 "viewer".into(),
                 Subscriber {
@@ -339,9 +353,43 @@ mod tests {
     }
 
     #[test]
+    fn token_lifetime_and_skew_are_independent() {
+        for (iat, exp, ahead, allowed) in [
+            (0, None, 0, false),
+            (1000, Some(999), 0, false),
+            (1000, Some(1000), 0, true),
+            (1000, Some(605800), 0, true),
+            (1000, Some(605801), 0, false),
+            (1300, None, 300, true),
+            (1301, None, 300, false),
+            (1301, None, 0, true),
+        ] {
+            let mut cfg = (*config()).clone();
+            cfg.max_iat_ahead_seconds = ahead;
+            let (key, token) = observer_token_with_claims(iat, exp);
+            let result = AuthService::new(Arc::new(cfg)).authenticate(
+                "test",
+                &format!("v1_{key}"),
+                token.as_bytes(),
+                1000,
+            );
+            assert_eq!(result.is_ok(), allowed, "iat={iat}, exp={exp:?}");
+        }
+        let (key, _) = observer_token(1000);
+        let auth = AuthService::new(config());
+        for len in [4096, 4097] {
+            let err = auth
+                .authenticate("test", &format!("v1_{key}"), &vec![0xff; len], 1000)
+                .unwrap_err();
+            assert_eq!(err.message.contains("4096"), len > 4096);
+        }
+    }
+
+    #[test]
     fn token_time_boundaries_never_overflow_and_apply_clock_policy() {
         let mut bounded = (*config()).clone();
         bounded.token_max_age_seconds = 60;
+        bounded.max_iat_ahead_seconds = 300;
         let auth = AuthService::new(Arc::new(bounded));
 
         let (key, token) = observer_token_with_claims(i64::MIN, None);

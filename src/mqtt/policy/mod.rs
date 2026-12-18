@@ -50,6 +50,8 @@ mod tests {
             broker_name: "test".into(),
             expected_audience: "".into(),
             token_max_age_seconds: 0,
+            max_iat_ahead_seconds: 0,
+            token_max_lifetime_seconds: 604_800,
             subscribers: HashMap::from([
                 (
                     "admin".into(),

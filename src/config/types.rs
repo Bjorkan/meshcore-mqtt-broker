@@ -54,6 +54,8 @@ pub struct Config {
     pub broker_name: String,
     pub expected_audience: String,
     pub token_max_age_seconds: i64,
+    pub max_iat_ahead_seconds: u64,
+    pub token_max_lifetime_seconds: u64,
     pub subscribers: HashMap<String, Subscriber>,
     pub allowed_iata: HashSet<String>,
     pub secondary_iata: HashMap<String, String>,
