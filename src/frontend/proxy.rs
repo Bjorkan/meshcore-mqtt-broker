@@ -6,6 +6,7 @@ pub(super) fn forwarded_source(
     transport_peer: SocketAddr,
     trusted_proxies: &[IpNetwork],
 ) -> SocketAddr {
+    let transport_peer = SocketAddr::new(transport_peer.ip().to_canonical(), transport_peer.port());
     if !is_trusted_proxy(transport_peer.ip(), trusted_proxies) {
         return transport_peer;
     }
@@ -32,7 +33,7 @@ pub(super) fn forwarded_source(
         if !is_trusted_proxy(source, trusted_proxies) {
             break;
         }
-        source = candidate;
+        source = candidate.to_canonical();
     }
     SocketAddr::new(source, transport_peer.port())
 }

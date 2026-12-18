@@ -20,7 +20,14 @@ impl Bucket {
     }
 }
 
-#[derive(Default)]
+impl<K> Default for Buckets<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            last_prune: None,
+        }
+    }
+}
 struct Buckets<K> {
     entries: HashMap<K, Bucket>,
     last_prune: Option<Instant>,
@@ -28,6 +35,7 @@ struct Buckets<K> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
+    Address,
     Key,
 }
 
@@ -89,11 +97,12 @@ impl<K: Eq + Hash + Clone> Buckets<K> {
 
 #[derive(Default)]
 pub(super) struct Budgets {
+    addresses: Buckets<std::net::IpAddr>,
     keys: Buckets<[u8; 32]>,
 }
 
 impl Ingress {
-    pub(crate) fn spend_publish(&self, key: &str, now: Instant) -> bool {
+    pub(crate) fn spend_publish(&self, ip: std::net::IpAddr, key: &str, now: Instant) -> bool {
         let c = &self.0.config;
         if c.mode == IngressMode::Off {
             return true;
@@ -104,14 +113,26 @@ impl Ingress {
         }
         let result = {
             let mut budgets = self.0.publish.lock().expect("publication budgets");
-            budgets.keys.spend(
-                bytes,
-                c.publish_rate_per_key,
-                c.publish_burst_per_key,
-                65_536,
-                now,
-                Refusal::Key,
-            )
+            budgets
+                .addresses
+                .spend(
+                    super::group(ip),
+                    c.publish_rate_per_ip,
+                    c.publish_burst_per_ip,
+                    16_384,
+                    now,
+                    Refusal::Address,
+                )
+                .and_then(|()| {
+                    budgets.keys.spend(
+                        bytes,
+                        c.publish_rate_per_key,
+                        c.publish_burst_per_key,
+                        65_536,
+                        now,
+                        Refusal::Key,
+                    )
+                })
         };
         if let Err(reason) = result {
             tracing::debug!(?reason,mode=?c.mode,"publish quota reached");
@@ -124,6 +145,22 @@ impl Ingress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn address_is_spent_first_even_when_key_is_empty() {
+        let t = Instant::now();
+        let ingress = Ingress::new(crate::config::IngressConfig {
+            mode: IngressMode::Enforce,
+            publish_burst_per_ip: 2,
+            publish_burst_per_key: 1,
+            ..Default::default()
+        });
+        let send = |ip: &str, k: &str| ingress.spend_publish(ip.parse().unwrap(), &k.repeat(64), t);
+        assert!(send("2001:db8::1", "a"));
+        assert!(!send("2001:db8::2", "a"));
+        assert!(!send("2001:db8::3", "b"));
+        assert!(send("2001:db8:1::1", "b"));
+        assert!(!send("192.0.2.1", "b"));
+    }
     #[test]
     fn fractional_credit_capacity_and_idle_pruning() {
         let t = Instant::now();

@@ -140,3 +140,5 @@ Before promotion:
 Promote only after all applicable checks have evidence. Roll back on ACL violations, unexpected data export, memory growth, repeated process crashes or unaccepted data loss. For a public service, restrict unauthenticated status access to trusted monitoring clients at the proxy.
 
 The broker now has a total 4096-session limit including offline state, a bounded RMQTT session mailbox and a five-minute maximum offline lifetime. Include slow subscribers and offline-session churn in the load test; record memory at steady state. A count bound is not a measured RSS limit.
+
+Replace universal trusted proxy ranges with explicit controlled peers before upgrading. IPv4-mapped IPv6 addresses use their IPv4 identity. Check the largest shared gateway and reconnect burst before enforcing publication quotas.

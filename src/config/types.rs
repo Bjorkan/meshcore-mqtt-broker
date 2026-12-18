@@ -109,6 +109,17 @@ impl IpNetwork {
         if strict && network.is_universal() {
             return Err(IpNetworkParseError::InvalidTrustRange);
         }
+        if let IpAddr::V6(v6) = network.address
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            if network.prefix_len <= 96 {
+                return Err(IpNetworkParseError::InvalidTrustRange);
+            }
+            return Ok(Self {
+                address: v4.into(),
+                prefix_len: network.prefix_len - 96,
+            });
+        }
         Ok(network)
     }
 
