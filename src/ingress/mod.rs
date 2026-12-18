@@ -1,4 +1,5 @@
 //! Process-local admission for the external WebSocket listener.
+mod publish;
 use crate::config::{IngressConfig, IngressMode};
 use std::{
     collections::HashMap,
@@ -17,6 +18,7 @@ fn group(ip: IpAddr) -> IpAddr {
 pub struct Ingress(Arc<State>);
 struct State {
     config: IngressConfig,
+    publish: Mutex<publish::Budgets>,
     sockets: Mutex<HashMap<IpAddr, u32>>,
 }
 
@@ -46,6 +48,7 @@ impl Ingress {
     pub fn new(config: IngressConfig) -> Self {
         Self(Arc::new(State {
             config,
+            publish: Mutex::default(),
             sockets: Mutex::default(),
         }))
     }
@@ -85,6 +88,7 @@ mod tests {
         let gate = Ingress::new(IngressConfig {
             mode: IngressMode::Enforce,
             max_connections_per_ip: 1,
+            ..Default::default()
         });
         let admit = |s: &str| gate.admit(s.parse().unwrap());
         let a = admit("2001:db8::1").unwrap();

@@ -162,3 +162,5 @@ All three support environment overrides. Literal loopback IP addresses and local
 The optional ingress section defaults to mode `observe`. Use `off` to disable quotas or `enforce` for refusals. Observation records would-be refusals at debug level. Use MESHCORE_INGRESS_ followed by the uppercase setting name to override YAML.
 
 `max_connections_per_ip` defaults to 100 (0 disables, maximum 4096). All WebSocket upgrades share the effective IPv4 or IPv6 /64 cap until close, including pending handshakes. Excess upgrades receive HTTP 429. The global 4096 slots still cover all HTTP and WebSocket traffic. Verify trusted proxy settings before enforcement.
+
+Under ingress, publish_rate_per_key (50 messages/s, 0 disables) and publish_burst_per_key (1000 messages, positive) govern each public key across connections and regions. Up to 65,536 keys are tracked. Fully refilled idle entries expire during use. Enforcement rejects new state when full.

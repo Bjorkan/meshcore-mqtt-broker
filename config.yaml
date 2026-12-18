@@ -19,6 +19,8 @@ mqtt:
 ingress:
   mode: observe  # off, observe (debug diagnostics), enforce
   max_connections_per_ip: 100
+  publish_rate_per_key: 50
+  publish_burst_per_key: 1000
 
 broker:
   name: Broker
