@@ -25,6 +25,12 @@ pub fn authorize_publish(
     // retained. This covers ordinary publishes, Last Wills (which share this
     // decision) and topic-alias-resolved names, which reach this check after
     // the codec resolves the alias to its concrete topic.
+    if !crate::config::valid_topic_text(topic) {
+        return Err(ObserverError::new(
+            Code::PublishBadTopicShape,
+            "Topic must be 1–256 UTF-8 bytes without control characters.",
+        ));
+    }
     if topic_levels(topic) > MAX_TOPIC_LEVELS {
         return Err(denied(
             Code::PublishBadTopicShape,

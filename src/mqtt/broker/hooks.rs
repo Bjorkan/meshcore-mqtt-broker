@@ -298,7 +298,7 @@ impl Handler for MeshcoreHandler {
                         )),
                     ),
                     Err(error) => {
-                        tracing::warn!(client = %session.id, code = %error.code, topic = %subscribe.topic_filter, "subscription denied");
+                        tracing::warn!(client = %session.id, code = %error.code, topic = ?subscribe.topic_filter, "subscription denied");
                         self.notifications.notify(session, &principal, &error).await;
                         if error.close {
                             // Close the observer socket when
@@ -347,7 +347,7 @@ impl Handler for MeshcoreHandler {
                         )
                     }
                     Err(error) => {
-                        tracing::warn!(client = %session.id, code = %error.code, topic = %publish.topic, "publish denied");
+                        tracing::warn!(client = %session.id, code = %error.code, topic = ?publish.topic, "publish denied");
                         self.notifications.notify(session, &principal, &error).await;
                         if error.close {
                             self.notifications.close_after_flush(session.id.clone());
@@ -381,7 +381,7 @@ impl Handler for MeshcoreHandler {
                 match self.transform_and_forward(&principal, owns, &from.id, publish) {
                     Ok(changed) => (false, Some(HookResult::Publish(changed))),
                     Err(error) => {
-                        tracing::warn!(client = %from.id, code = %error.code, topic = %publish.topic, "last will denied");
+                        tracing::warn!(client = %from.id, code = %error.code, topic = ?publish.topic, "last will denied");
                         let mut denied = (*publish).clone();
                         denied.topic = DENIED_WILL_SINK_TOPIC.into();
                         denied.payload = Bytes::new();
@@ -397,7 +397,8 @@ impl Handler for MeshcoreHandler {
                 let mut changed = (*publish).clone();
                 changed.retain = false;
                 changed.retained_clear = false;
-                if topic_levels(publish.topic.as_ref()) <= MAX_TOPIC_LEVELS
+                if crate::config::valid_topic_text(publish.topic.as_ref())
+                    && topic_levels(publish.topic.as_ref()) <= MAX_TOPIC_LEVELS
                     && let Some(parsed) = parse_meshcore_topic(publish.topic.as_ref())
                 {
                     changed.topic = normalized_topic(&parsed).into();

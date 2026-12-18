@@ -27,6 +27,12 @@ pub enum ConfigError {
 /// expose unbounded trie recursion. Deep inputs are rejected, never
 /// truncated or rewritten.
 pub const MAX_TOPIC_LEVELS: usize = 32;
+pub const MAX_TOPIC_BYTES: usize = 256;
+
+/// Shared by policy compilation, wire admission and concrete delivery.
+pub(crate) fn valid_topic_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_TOPIC_BYTES && !value.chars().any(char::is_control)
+}
 
 /// Maximum unique subscriptions per session. Resubscribing to an already
 /// held filter updates its options without consuming additional capacity;

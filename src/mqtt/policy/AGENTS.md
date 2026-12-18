@@ -13,3 +13,5 @@ SUBSCRIBE and concrete delivery authorization. It must not own RMQTT sessions or
 - Topic/parser changes require allowed, denied, malformed and normalized tests
   plus named-policy wire tests, protected roots, system topics and live/retransmitted delivery and absence of retained replay. Never add a default-allow path for an unknown
   topic shape.
+
+Topic names and subscription filters, including configured policy filters, are limited to 256 UTF-8 bytes. Control characters are rejected before normalization. The same rules apply to Last Wills and resolved MQTT 5 aliases.

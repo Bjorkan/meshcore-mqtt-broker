@@ -6,6 +6,9 @@ pub struct MeshcoreTopic {
 }
 
 pub fn parse_meshcore_topic(topic: &str) -> Option<MeshcoreTopic> {
+    if !crate::config::valid_topic_text(topic) {
+        return None;
+    }
     let parts = topic.split('/').collect::<Vec<_>>();
     if parts.len() < 4
         || parts[0] != "meshcore"
