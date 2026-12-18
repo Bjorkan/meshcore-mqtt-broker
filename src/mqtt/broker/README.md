@@ -64,3 +64,5 @@ A dedicated one-slot kick lane remains available when the data mailbox is full. 
 Charge observer PUBLISH and Wills once, before payload validation and integration offers. Reconnects do not reset credit. Exhaustion in enforce mode rejects the publication and closes the sender. An over-budget Will is suppressed. Subscriber commands and outbound delivery are exempt.
 
 Use the RMQTT generation’s effective PROXY address for the shared IP publication budget. Apply it before observer credit, including on Wills.
+
+Check registration before verification and recheck after Will Delay policy. Never reserve a key on a credential failure or activate ownership here.

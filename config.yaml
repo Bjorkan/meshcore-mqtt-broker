@@ -19,6 +19,7 @@ mqtt:
 ingress:
   mode: observe  # off, observe (debug diagnostics), enforce
   max_connections_per_ip: 100
+  new_keys_per_ip_per_hour: 20
   publish_rate_per_ip: 50
   publish_burst_per_ip: 5000
   publish_rate_per_key: 50

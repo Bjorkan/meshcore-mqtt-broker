@@ -15,3 +15,5 @@ layer's single registry; authentication only verifies credentials.
 Use Ed25519 `verify_strict` for observer JWT verification; cover weak-key rejection with a negative regression.
 
 Observer tokens are limited to 4096 bytes. Require positive integer iat and optional integer exp at least iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. A token without exp has no age cutoff unless token_max_age_seconds is positive.
+
+Use observer_key for candidate lookups only. Successful authentication is required before committing an admission.
