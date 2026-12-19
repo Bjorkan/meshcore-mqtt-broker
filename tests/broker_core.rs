@@ -2981,15 +2981,21 @@ async fn persistent_session_restoration_enforces_over_limit_state() {
     );
     assert!(!relations.iter().any(|r| topic_filter_str(&r.topic) == deep));
     // The final delivery gate stays active: the deep filter is still denied
-    // at admission, while a held filter keeps working.
+    // at admission, while a held filter keeps working. Restoration may drop
+    // any three of the 131 valid filters, so re-subscribe one it kept; a
+    // fixed name such as restore/0 would be a 129th filter when dropped.
+    let held = filters
+        .iter()
+        .map(|f: &rmqtt::types::TopicFilter| {
+            <rmqtt::types::TopicFilter as AsRef<str>>::as_ref(f).to_owned()
+        })
+        .next()
+        .expect("restoration keeps 128 filters");
     assert_eq!(
         protocol_subscribe(&mut resumed, &deep, false, 0).await,
         0x80
     );
-    assert_eq!(
-        protocol_subscribe(&mut resumed, "restore/0", false, 0).await,
-        0
-    );
+    assert_eq!(protocol_subscribe(&mut resumed, &held, false, 0).await, 0);
     drop(resumed);
 }
 
