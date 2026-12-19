@@ -110,6 +110,27 @@ async fn start_configured(
     max_sessions: usize,
     ingress: meshcore_mqtt_broker::config::IngressConfig,
 ) -> Broker {
+    start_listener(
+        heartbeat_interval,
+        target,
+        meshcore_io,
+        mqueue_len,
+        max_sessions,
+        ingress,
+        false,
+    )
+    .await
+}
+
+async fn start_listener(
+    heartbeat_interval: Option<Duration>,
+    target: Option<TargetBridge>,
+    meshcore_io: Option<MeshcoreIoRuntime>,
+    mqueue_len: Option<usize>,
+    max_sessions: usize,
+    ingress: meshcore_mqtt_broker::config::IngressConfig,
+    proxy: bool,
+) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -164,6 +185,7 @@ async fn start_configured(
         .map(|interval| HeartbeatPublisher::with_interval(scx.clone(), interval).spawn_task());
     let mut builder = Builder::new()
         .name("integration/ws")
+        .proxy_protocol(proxy)
         .laddr(config.listener)
         .allow_anonymous(false)
         .max_packet_size(config.ws_max_payload_bytes)
@@ -4535,4 +4557,73 @@ async fn observer_budget_is_shared_across_iatas_and_sessions() {
     publish(&mut next, &format!("meshcore/GOT/{key}/packets"), b"{}").await;
     assert_socket_closed(&mut next, "exhausted observer").await;
     assert_no_packet(&mut sub).await;
+}
+
+async fn forwarded_socket(
+    broker: &Broker,
+    source: &'static str,
+    trusted: bool,
+    tasks: &mut tokio::task::JoinSet<std::io::Result<()>>,
+) -> Socket {
+    use meshcore_mqtt_broker::frontend::{StatusState, handle_frontend_connection};
+    let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = tcp.local_addr().unwrap().port();
+    let upstream = (Ipv4Addr::LOCALHOST, broker.port).into();
+    let status = StatusState::new(
+        "frontend".to_owned(),
+        broker.handler.clone(),
+        MemoryRetainStorage::new(broker.scx.clone()),
+        None,
+        None,
+        false,
+    );
+    let ingress = broker.handler.ingress();
+    let proxies = if trusted {
+        vec!["127.0.0.1".parse().unwrap()]
+    } else {
+        vec![]
+    };
+    tasks.spawn(async move {
+        let (stream, _) = tcp.accept().await?;
+        handle_frontend_connection(stream, upstream, status, 65536, proxies.into(), ingress).await
+    });
+    let mut req = format!("ws://127.0.0.1:{port}/mqtt")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
+    req.headers_mut()
+        .insert("X-Forwarded-For", HeaderValue::from_static(source));
+    connect_async(req).await.unwrap().0
+}
+
+#[tokio::test]
+async fn frontend_proxy_address_governs_real_publish_acl() {
+    for trusted in [true, false] {
+        let mut tasks = tokio::task::JoinSet::new();
+        let limits = meshcore_mqtt_broker::config::IngressConfig {
+            mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+            publish_rate_per_ip: 1,
+            publish_burst_per_ip: 1,
+            ..Default::default()
+        };
+        let broker = start_listener(None, None, None, None, 4096, limits, true).await;
+        for (seed, ip) in [(1, "192.0.2.1"), (2, "::ffff:192.0.2.1"), (3, "192.0.2.2")] {
+            let (key, token) = observer_with_seed(seed);
+            let mut s = forwarded_socket(&broker, ip, trusted, &mut tasks).await;
+            let connect = mqtt_connect(&format!("ip-{seed}"), &format!("v1_{key}"), &token);
+            s.send(Message::Binary(connect.into())).await.unwrap();
+            assert_eq!(read_packet(&mut s).await, [0x20, 2, 0, 0]);
+            let topic = format!("meshcore/STO/{key}/packets");
+            if seed == 1 || (seed == 3 && trusted) {
+                qos1_publish(&mut s, &topic, b"{}", false).await;
+            } else {
+                publish(&mut s, &topic, b"{}").await;
+                assert_socket_closed(&mut s, "shared address").await;
+            }
+        }
+        tasks.shutdown().await;
+    }
 }

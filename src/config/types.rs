@@ -109,6 +109,23 @@ impl IpNetwork {
         if strict && network.is_universal() {
             return Err(IpNetworkParseError::InvalidTrustRange);
         }
+        if let IpAddr::V6(v6) = network.address
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            // Peers are matched by IPv4 identity, so a mapped range becomes
+            // the IPv4 range it covers. /96 covers all of IPv4: universal.
+            match network.prefix_len {
+                0..=96 if strict => return Err(IpNetworkParseError::InvalidTrustRange),
+                // Wider than the mapped space: keep the IPv6 range as before.
+                0..96 => return Ok(network),
+                len => {
+                    return Ok(Self {
+                        address: v4.into(),
+                        prefix_len: len - 96,
+                    });
+                }
+            }
+        }
         Ok(network)
     }
 
@@ -354,5 +371,27 @@ mod tests {
                 maximum: 32
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod trusted_proxy_tests {
+    use super::IpNetwork;
+
+    #[test]
+    fn mapped_ranges_use_ipv4_identity_and_universal_ones_need_opt_in() {
+        let lenient = |raw| IpNetwork::trusted_proxy(raw, false).unwrap();
+        let narrow = lenient("::ffff:10.0.0.0/104");
+        assert!(narrow.contains("10.1.2.3".parse().unwrap()));
+        assert!(!narrow.contains("11.0.0.1".parse().unwrap()));
+        let all_v4 = lenient("::ffff:0:0/96");
+        assert!(all_v4.is_universal());
+        assert!(all_v4.contains("198.51.100.7".parse().unwrap()));
+        // Wider than the mapped space stays an IPv6 range, as before.
+        assert!(!lenient("::ffff:0:0/80").contains("198.51.100.7".parse().unwrap()));
+        for raw in ["::ffff:0:0/96", "::ffff:0:0/80", "0.0.0.0/0", "::/0"] {
+            assert!(IpNetwork::trusted_proxy(raw, true).is_err(), "{raw}");
+        }
+        assert!(IpNetwork::trusted_proxy("::ffff:10.0.0.0/104", true).is_ok());
     }
 }

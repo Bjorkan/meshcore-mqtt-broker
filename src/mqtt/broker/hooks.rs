@@ -100,14 +100,22 @@ impl MeshcoreHandler {
     ) -> Result<Publish, ObserverError> {
         if let Principal::Publisher { public_key } = principal
             && owns_observer
-            && !self
-                .ingress
-                .spend_publish(public_key, std::time::Instant::now())
         {
-            return Err(ObserverError::new(
-                crate::mqtt::errors::ObserverErrorCode::PublishRateLimited,
-                "Observer publication budget exhausted.",
-            ));
+            let addr = generation.remote_addr.ok_or_else(|| {
+                ObserverError::new(
+                    crate::mqtt::errors::ObserverErrorCode::PublishInternalError,
+                    "Client address unavailable.",
+                )
+            })?;
+            if !self
+                .ingress
+                .spend_publish(addr.ip(), public_key, std::time::Instant::now())
+            {
+                return Err(ObserverError::new(
+                    crate::mqtt::errors::ObserverErrorCode::PublishRateLimited,
+                    "Observer publication budget exhausted.",
+                ));
+            }
         }
         let allowed = authorize_publish(
             &self.config,
