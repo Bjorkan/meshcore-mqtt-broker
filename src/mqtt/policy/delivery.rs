@@ -24,7 +24,7 @@ fn allows(
     is_owner: bool,
     source: Option<(&Config, bool)>,
 ) -> bool {
-    if topic.len() > usize::from(u16::MAX)
+    if !crate::config::valid_topic_text(topic)
         || topic.contains(['+', '#', '\0'])
         || topic.split('/').count() > MAX_TOPIC_LEVELS
     {

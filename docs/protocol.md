@@ -124,3 +124,5 @@ The broker limits total online and offline MQTT sessions to 4096. Each session h
 Observer JWTs and ADVERTs use strict Ed25519 verification, rejecting weak keys.
 
 The broker reserves one kick slot independently of data traffic. Resumed inflight messages preserve packet IDs and are retransmitted within the new connection's receive limit. A kick timeout does not remove a live session from the shared map.
+
+Topic names and subscription filters, including configured policy filters, are limited to 256 UTF-8 bytes. Control characters are rejected before normalization. The same rules apply to Last Wills and resolved MQTT 5 aliases.

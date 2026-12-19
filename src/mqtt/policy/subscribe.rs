@@ -13,6 +13,12 @@ pub fn authorize_subscribe(
     // Bound recursive trie processing before any subscription is admitted.
     // The RMQTT listener enforces the same bound; this check keeps the
     // authorization decision independent of listener configuration.
+    if !crate::config::valid_topic_text(topic) {
+        return Err(ObserverError::new(
+            Code::PublishReservedSubtopic,
+            "Topic must be 1–256 UTF-8 bytes without control characters.",
+        ));
+    }
     if topic_levels(topic) > MAX_TOPIC_LEVELS {
         return Err(denied(
             Code::PublishReservedSubtopic,

@@ -113,3 +113,5 @@ For matching redaction rules, MQTT 5 User Properties, Response Topic and Correla
 Traversal counts one unit per visited object plus one per key on each validation/removal pass. Updating a held subscription does not consume extra capacity.
 
 See [protocol](protocol.md), [configuration](configuration.md), [security](../SECURITY.md), [compiler](../src/config/policies.rs) and [delivery rules](../src/mqtt/policy/delivery.rs).
+
+Topic names and subscription filters, including configured policy filters, are limited to 256 UTF-8 bytes. Control characters are rejected before normalization. The same rules apply to Last Wills and resolved MQTT 5 aliases.

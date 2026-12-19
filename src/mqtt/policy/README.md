@@ -29,3 +29,5 @@ This module contains synchronous decisions. It receives `Config`, `Principal`, a
 Compiled `AccessPolicy` and `Projection` are owned by [config](../../config/README.md). Payload redaction is applied by the broker adapter only after recipient authorization. Errors drop the recipient copy rather than falling back to original bytes.
 
 See [policy invariants](AGENTS.md) and [broker tests](../../../tests/broker_core.rs) for malformed input, canonicalization, reserved topics, wildcards, no retained delivery, and isolation.
+
+Topic names and subscription filters, including configured policy filters, are limited to 256 UTF-8 bytes. Control characters are rejected before normalization. The same rules apply to Last Wills and resolved MQTT 5 aliases.
