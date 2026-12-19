@@ -17,6 +17,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Session {
     revoked: bool,
+    pub(super) subscriber: bool,
 }
 /// Authenticated generations. `revoked` counts entries whose flag is set,
 /// so the per-delivery check can skip the shared lock when nothing is
@@ -36,7 +37,14 @@ pub(super) type Sessions = Arc<SessionTable>;
 
 impl MeshcoreHandler {
     pub(super) fn blocked_login(&self, ip: IpAddr, key: Option<&str>, rules: &Rules) -> bool {
-        rules.ip(ip) || rules.key(key)
+        if rules.ip(ip) {
+            return true;
+        }
+        if rules.key(key) {
+            self.ingress.stats().update(|e| e.blocked += 1);
+            return true;
+        }
+        false
     }
     fn key_blocked(&self, id: &Id, rules: &Rules) -> bool {
         if !rules.has_keys() {
@@ -79,6 +87,9 @@ impl MeshcoreHandler {
                     && (id.remote_addr.is_some_and(|a| rules.ip(a.ip()))
                         || self.key_blocked(id, rules))
                 {
+                    if !id.remote_addr.is_some_and(|a| rules.ip(a.ip())) {
+                        self.ingress.stats().update(|e| e.blocked += 1);
+                    }
                     s.revoked = true;
                     self.sessions.revoked.fetch_add(1, Ordering::Release);
                 }

@@ -52,6 +52,7 @@ pub async fn handle_frontend_connection(
         let source = forwarded_source(request, transport_peer, &trusted_proxies);
         let mut rules = ingress.changes();
         if rules.borrow().ip(source.ip()) {
+            ingress.stats().update(|e| e.blocked += 1);
             return write_response(&mut client, "403 Forbidden", b"", &[]).await;
         }
         let Some(_permit) = ingress.admit(source.ip()) else {
@@ -64,13 +65,22 @@ pub async fn handle_frontend_connection(
                 .await?;
             upstream.write_all(&header).await?;
             let (response, upstream_trailing) = read_header(&mut upstream).await?;
+            let upgraded = response.starts_with(b"HTTP/1.1 101 ");
+            let _socket = upgraded.then(|| ingress.stats().socket());
             client.write_all(&response).await?;
             client.write_all(&upstream_trailing).await?;
-            proxy_websocket(client, upstream, client_trailing, ws_max_payload_bytes).await
+            proxy_websocket(
+                client,
+                upstream,
+                client_trailing,
+                ws_max_payload_bytes,
+                crate::stats::Output::new(status.handler.clone(), source),
+            )
+            .await
         };
         return tokio::select! {
             biased;
-            _=rules.wait_for(|r|r.ip(source.ip()))=>Ok(()),
+            _=rules.wait_for(|r|r.ip(source.ip()))=>{ingress.stats().update(|e|e.blocked+=1);Ok(())},
             result=transport=>result
         };
     }

@@ -53,6 +53,8 @@ pub struct Config {
     pub ws_max_payload_bytes: u32,
     pub json_publish_max_bytes: usize,
     pub broker_name: String,
+    /// Print the per-minute [STATS] line and sample what only it reports.
+    pub stats_log: bool,
     pub expected_audience: String,
     pub token_max_age_seconds: i64,
     pub max_iat_ahead_seconds: u64,
@@ -341,6 +343,7 @@ impl fmt::Debug for Config {
             .field("ws_max_payload_bytes", &self.ws_max_payload_bytes)
             .field("json_publish_max_bytes", &self.json_publish_max_bytes)
             .field("broker_name", &self.broker_name)
+            .field("stats_log", &self.stats_log)
             .field("expected_audience", &self.expected_audience)
             .field("token_max_age_seconds", &self.token_max_age_seconds)
             .field("subscribers", &self.subscribers)

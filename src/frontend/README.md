@@ -34,3 +34,5 @@ See [frontend invariants](AGENTS.md) before changing proxy trust, buffering or a
 Reserve ingress capacity for the effective client address before opening a loopback WebSocket. Keep its permit through transport close. HTTP status remains outside this quota.
 
 Subscribe to blocklist updates before admission. Race each transport against address revocation, including sockets still waiting for CONNECT.
+
+Count one socket per successful HTTP 101 upgrade through transport drop. Measure pending encoded bytes including the next write, and preserve streaming backpressure and the existing status schema.

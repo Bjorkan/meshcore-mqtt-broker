@@ -25,12 +25,15 @@ impl<K> Default for Buckets<K> {
         Self {
             entries: HashMap::new(),
             last_prune: None,
+            evicted: 0,
         }
     }
 }
 struct Buckets<K> {
     entries: HashMap<K, Bucket>,
     last_prune: Option<Instant>,
+    /// Evictions at capacity since the caller last took this count.
+    evicted: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +78,7 @@ impl<K: Eq + Hash + Clone> Buckets<K> {
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&idlest);
+                self.evicted += 1;
             }
             tracing::debug!(
                 limit,
@@ -111,9 +115,9 @@ impl Ingress {
         if hex::decode_to_slice(key, &mut bytes).is_err() {
             return false;
         }
-        let result = {
+        let (result, evicted) = {
             let mut budgets = self.0.publish.lock().expect("publication budgets");
-            budgets
+            let result = budgets
                 .addresses
                 .spend(
                     super::group(ip),
@@ -132,9 +136,22 @@ impl Ingress {
                         now,
                         Refusal::Key,
                     )
-                })
+                });
+            let evicted = std::mem::take(&mut budgets.addresses.evicted)
+                + std::mem::take(&mut budgets.keys.evicted);
+            (result, evicted)
         };
+        if evicted > 0 {
+            self.0.stats.update(|e| e.capacity += evicted);
+        }
         if let Err(reason) = result {
+            self.0.stats.update(|e| {
+                if c.mode == IngressMode::Observe {
+                    e.simulated += 1;
+                } else if reason == Refusal::Address {
+                    e.address += 1;
+                }
+            });
             tracing::debug!(?reason,mode=?c.mode,"publish quota reached");
             return c.mode == IngressMode::Observe;
         }

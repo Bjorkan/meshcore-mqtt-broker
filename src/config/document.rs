@@ -157,6 +157,9 @@ fn default_json_max() -> usize {
 pub(super) struct Broker {
     #[serde(default = "default_broker_name")]
     pub(super) name: String,
+    /// Opt in to the per-minute [STATS] stdout line.
+    #[serde(default)]
+    pub(super) stats_log: bool,
 }
 fn default_broker_name() -> String {
     "Broker".into()
