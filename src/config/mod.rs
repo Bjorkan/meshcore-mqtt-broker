@@ -289,6 +289,7 @@ impl Config {
             expected_audience,
             ingress: doc.ingress.resolve()?,
             token_max_age_seconds,
+            require_exp: env_bool(&["auth", "require_exp"])?.unwrap_or(doc.auth.require_exp),
             max_iat_ahead_seconds: env_string(&["auth", "max_iat_ahead_seconds"])
                 .map(|v| v.parse::<u64>())
                 .transpose()
@@ -540,6 +541,16 @@ mod tests {
             let dir = write_config(&document);
             let error = Config::load(dir.path().join("config.yaml")).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn observer_expiry_requirement_is_opt_in() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        for (extra, required) in [("", false), ("\nrequire_exp: true", true)] {
+            let dir = write_config(&minimal_document(&format!("expected_audience: aud{extra}")));
+            let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+            assert_eq!(cfg.require_exp, required);
         }
     }
 
@@ -823,7 +834,7 @@ mod tests {
     #[test]
     fn env_overrides_win_over_yaml_values() {
         let _lock = ENV_LOCK.lock().unwrap();
-        const NAMES: [&str; 11] = [
+        const NAMES: [&str; 12] = [
             "MESHCORE_MQTT_WS_PORT",
             "MESHCORE_MQTT_HOST",
             "MESHCORE_AUTH_EXPECTED_AUDIENCE",
@@ -835,6 +846,7 @@ mod tests {
             "MESHCORE_TARGET_MQTT_URL",
             "MESHCORE_TARGET_MQTT_USERNAME",
             "MESHCORE_HEALTHCHECK_HTTP_TIMEOUT_MS",
+            "MESHCORE_AUTH_REQUIRE_EXP",
         ];
         struct Cleanup;
         impl Drop for Cleanup {
@@ -860,6 +872,7 @@ mod tests {
             std::env::set_var(NAMES[8], "mqtts://env.example.com:8883");
             std::env::set_var(NAMES[9], "'envuser'");
             std::env::set_var(NAMES[10], "5000");
+            std::env::set_var(NAMES[11], "true");
         }
         let _cleanup = Cleanup;
         let dir = write_config(&minimal_document("  expected_audience: yaml-aud\n"));
@@ -867,6 +880,7 @@ mod tests {
         assert_eq!(cfg.listener.port(), 1885);
         assert_eq!(cfg.expected_audience, "env-aud");
         assert_eq!(cfg.token_max_age_seconds, 60);
+        assert!(cfg.require_exp);
         assert_eq!(cfg.broker_name, "EnvBroker");
         assert_eq!(cfg.json_publish_max_bytes, 4_000);
         assert_eq!(cfg.healthcheck.timeout_ms, 5_000);
