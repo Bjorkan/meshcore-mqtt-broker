@@ -35,3 +35,5 @@ Charge observer PUBLISH and Wills once, before payload validation and integratio
 Use the RMQTT generation’s effective PROXY address for the shared IP publication budget. Apply it before observer credit, including on Wills.
 
 Check registration before verification and recheck after Will Delay policy. Never reserve a key on a credential failure or activate ownership here.
+
+Only credential errors and pre-ID ConnectAbandoned events count as failed attempts. HandshakeFailed releases reservations only.

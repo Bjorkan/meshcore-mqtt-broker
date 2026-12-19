@@ -43,3 +43,5 @@ Validate trusted proxies with IpNetwork::trusted_proxy after environment overrid
 Resolve ingress overrides and limits in ingress.rs. Keep state outside Config.
 
 ingress.new_keys_per_ip_per_hour accepts 0 (disabled) through 65536 and defaults to 20.
+
+Validate a nonzero hold duration when failed_logins_per_minute is enabled.

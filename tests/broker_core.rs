@@ -4565,6 +4565,16 @@ async fn forwarded_socket(
     trusted: bool,
     tasks: &mut tokio::task::JoinSet<std::io::Result<()>>,
 ) -> Socket {
+    try_forwarded_socket(broker, source, trusted, tasks)
+        .await
+        .unwrap()
+}
+async fn try_forwarded_socket(
+    broker: &Broker,
+    source: &'static str,
+    trusted: bool,
+    tasks: &mut tokio::task::JoinSet<std::io::Result<()>>,
+) -> Result<Socket, u16> {
     use meshcore_mqtt_broker::frontend::{StatusState, handle_frontend_connection};
     let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -4596,7 +4606,13 @@ async fn forwarded_socket(
         .insert("Sec-WebSocket-Protocol", HeaderValue::from_static("mqtt"));
     req.headers_mut()
         .insert("X-Forwarded-For", HeaderValue::from_static(source));
-    connect_async(req).await.unwrap().0
+    match connect_async(req).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(err) => panic!("unexpected upgrade error: {err}"),
+    }
 }
 
 #[tokio::test]
@@ -4648,4 +4664,61 @@ async fn registration_counts_only_verified_distinct_keys() {
         assert_eq!(full[3], if v5 { 0x87 } else { 5 });
         let _again = connect_observer(broker.port, v5, "again", &a, &token).await;
     }
+}
+
+#[tokio::test]
+async fn failed_login_hold_does_not_close_established_peers() {
+    for v5 in [false, true] {
+        let cfg = meshcore_mqtt_broker::config::IngressConfig {
+            mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+            failed_logins_per_minute: 2,
+            ..Default::default()
+        };
+        let broker = start_listener(None, None, None, None, 4096, cfg, false).await;
+        let (key, token) = observer_with_seed(1);
+        let a = format!("v1_{key}");
+        // Runtime-generated wrong token: no credential literal in test code.
+        let wrong = format!("wrong-{}", uuid::Uuid::new_v4());
+        let _ = refused_observer_attempt(broker.port, v5, "invalid", &a, &wrong).await;
+        let mut peer = connect_observer(broker.port, v5, "first", &a, &token).await;
+        let _ = refused_observer_attempt(broker.port, v5, "invalid2", &a, &wrong).await;
+        let (_, ack) = refused_observer_attempt(broker.port, v5, "later", &a, &token).await;
+        assert_eq!(ack[3], if v5 { 0x87 } else { 5 });
+        let topic = format!("meshcore/STO/{key}/packets");
+        if v5 {
+            assert!(qos1_v5_with_retain(&mut peer, &topic, b"{}", None, false).await < 128);
+        } else {
+            qos1_publish(&mut peer, &topic, b"{}", false).await;
+        }
+    }
+}
+#[tokio::test]
+async fn abandoned_upgrades_use_the_verified_source_once() {
+    let mut tasks = tokio::task::JoinSet::new();
+    let cfg = meshcore_mqtt_broker::config::IngressConfig {
+        mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+        failed_logins_per_minute: 2,
+        ..Default::default()
+    };
+    let broker = start_listener(None, None, None, None, 4096, cfg, true).await;
+    for _ in 0..2 {
+        drop(forwarded_socket(&broker, "192.0.2.1", true, &mut tasks).await);
+        tasks.join_next().await.unwrap().unwrap().ok();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    assert_eq!(
+        try_forwarded_socket(&broker, "192.0.2.1", true, &mut tasks)
+            .await
+            .err(),
+        Some(429)
+    );
+    let mut s = forwarded_socket(&broker, "192.0.2.2", true, &mut tasks).await;
+    let (key, token) = observer_with_seed(1);
+    s.send(Message::Binary(
+        mqtt_connect("neighbor", &format!("v1_{key}"), &token).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read_packet(&mut s).await, [0x20, 2, 0, 0]);
+    tasks.shutdown().await;
 }

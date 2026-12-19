@@ -16,6 +16,8 @@ pub enum IngressMode {
 #[serde(default, deny_unknown_fields)]
 pub struct IngressConfig {
     pub mode: IngressMode,
+    pub failed_login_block_seconds: u32,
+    pub failed_logins_per_minute: u32,
     pub new_keys_per_ip_per_hour: u32,
     pub publish_rate_per_ip: u32,
     pub publish_burst_per_ip: u32,
@@ -28,6 +30,8 @@ impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             mode: IngressMode::Observe,
+            failed_login_block_seconds: 300,
+            failed_logins_per_minute: 10,
             new_keys_per_ip_per_hour: 20,
             publish_rate_per_ip: 50,
             publish_burst_per_ip: 5000,
@@ -90,6 +94,23 @@ impl IngressConfig {
             0,
             65_536,
         )?;
+        self.failed_logins_per_minute = number(
+            "failed_logins_per_minute",
+            self.failed_logins_per_minute,
+            0,
+            u32::MAX,
+        )?;
+        self.failed_login_block_seconds = number(
+            "failed_login_block_seconds",
+            self.failed_login_block_seconds,
+            0,
+            u32::MAX,
+        )?;
+        if self.failed_logins_per_minute > 0 && self.failed_login_block_seconds == 0 {
+            return Err(ConfigError::Invalid(
+                "positive failed login threshold needs a positive hold".into(),
+            ));
+        }
         Ok(self)
     }
 }

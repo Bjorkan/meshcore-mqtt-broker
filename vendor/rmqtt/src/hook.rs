@@ -139,6 +139,9 @@ pub trait HookManager: Sync + Send {
     /// in the CONNACK response to the client.
     async fn client_connect(&self, connect_info: &ConnectInfo) -> Option<UserProperties>;
 
+    /// Transport ended before an identified handshake. No local overload refusals.
+    async fn connect_abandoned(&self, _addr: std::net::SocketAddr) {}
+
     /// Release any admission reservations if the handshake fails.
     async fn handshake_failed(&self, _id: &Id) {}
 
@@ -408,6 +411,7 @@ pub enum Type {
 
     /// An identified connection failed to complete its handshake.
     HandshakeFailed,
+    ConnectAbandoned,
     /// Authenticate a connecting client.
     ClientAuthenticate,
     /// Credential verification succeeded but the session is not established
@@ -476,6 +480,7 @@ impl std::convert::From<&str> for Type {
             "session_subscribed" => Type::SessionSubscribed,
             "session_unsubscribed" => Type::SessionUnsubscribed,
 
+            "connect_abandoned" => Type::ConnectAbandoned,
             "handshake_failed" => Type::HandshakeFailed,
             "client_authenticate" => Type::ClientAuthenticate,
             "post_authenticate" => Type::PostAuthenticate,
@@ -540,6 +545,7 @@ pub enum Parameter<'a> {
     ClientConnack(&'a ConnectInfo, &'a ConnectAckReason),
     /// An identified connection failed to complete its handshake.
     HandshakeFailed(&'a Id),
+    ConnectAbandoned(std::net::SocketAddr),
     /// Authentication request.
     ClientAuthenticate(&'a ConnectInfo),
     /// Verified credentials for a handshake that has not established a
@@ -601,6 +607,7 @@ impl Parameter<'_> {
             Parameter::SessionSubscribed(_, _) => Type::SessionSubscribed,
             Parameter::SessionUnsubscribed(_, _) => Type::SessionUnsubscribed,
 
+            Parameter::ConnectAbandoned(_) => Type::ConnectAbandoned,
             Parameter::HandshakeFailed(_) => Type::HandshakeFailed,
             Parameter::ClientAuthenticate(_) => Type::ClientAuthenticate,
             Parameter::PostAuthenticate(_) => Type::PostAuthenticate,
@@ -862,6 +869,10 @@ impl HookManager for DefaultHookManager {
         }
 
         (ok(), false, None)
+    }
+
+    async fn connect_abandoned(&self, addr: std::net::SocketAddr) {
+        self.exec(Type::ConnectAbandoned, Parameter::ConnectAbandoned(addr)).await;
     }
 
     async fn handshake_failed(&self, id: &Id) {

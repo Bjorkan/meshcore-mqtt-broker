@@ -39,3 +39,5 @@ The local patch also bounds the session mailbox (one shared bounded sender, 1024
 Retained replay admission runs in the owning session task rather than a detached per-SUBSCRIBE task, and preserves original publication timestamps for MQTT 5 expiry.
 
 The patch additionally reserves one dedicated kick control slot, stops mailbox admission before transferring accepted backlog, restores inflight and offline messages directly in the existing queues under the new connection's receive credit, and refuses to detach a peer on kick timeout.
+
+The optional ConnectAbandoned hook reports a failed WS protocol detection or failed CONNECT read before an identified handshake. The two paths are mutually exclusive. Local overload and failed WebSocket upgrades bypass it.
