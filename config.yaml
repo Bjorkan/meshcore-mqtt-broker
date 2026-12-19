@@ -52,6 +52,10 @@ auth:
   # 0 disables token-age enforcement (default). Set seconds to also reject
   # tokens older than this, even when the token itself carries no exp.
   token_max_age_seconds: 0
+  # Maximum exp minus iat when exp is present. Zero disables this check.
+  token_max_lifetime_seconds: 604800
+  # Zero allows fast device clocks. Use 300 for the previous five-minute limit.
+  max_iat_ahead_seconds: 0
 
 subscribers:
   default_max_connections: 2

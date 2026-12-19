@@ -114,6 +114,8 @@ async fn start_broker_inner(
         broker_name: "integration".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
+        max_iat_ahead_seconds: 0,
+        token_max_lifetime_seconds: 604_800,
         subscribers,
         allowed_iata: HashSet::from(["GOT".into(), "MMX".into(), "STO".into()]),
         secondary_iata: HashMap::from([("ARN".into(), "STO".into())]),

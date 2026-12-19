@@ -286,6 +286,22 @@ impl Config {
             broker_name,
             expected_audience,
             token_max_age_seconds,
+            max_iat_ahead_seconds: env_string(&["auth", "max_iat_ahead_seconds"])
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| {
+                    ConfigError::Invalid("auth.max_iat_ahead_seconds must be nonnegative".into())
+                })?
+                .unwrap_or(doc.auth.max_iat_ahead_seconds),
+            token_max_lifetime_seconds: env_string(&["auth", "token_max_lifetime_seconds"])
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| {
+                    ConfigError::Invalid(
+                        "auth.token_max_lifetime_seconds must be nonnegative".into(),
+                    )
+                })?
+                .unwrap_or(doc.auth.token_max_lifetime_seconds),
             subscribers,
             allowed_iata,
             secondary_iata,
@@ -524,6 +540,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn token_clock_settings_are_optional_and_unsigned() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        for (extra, ahead, life) in [
+            ("", 0, 604800),
+            (
+                "\nmax_iat_ahead_seconds: 300\ntoken_max_lifetime_seconds: 0",
+                300,
+                0,
+            ),
+        ] {
+            let dir = write_config(&minimal_document(&format!("expected_audience: aud{extra}")));
+            let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+            assert_eq!(
+                (cfg.max_iat_ahead_seconds, cfg.token_max_lifetime_seconds),
+                (ahead, life)
+            );
+        }
+        let dir = write_config(&minimal_document(
+            "expected_audience: aud\nmax_iat_ahead_seconds: -1",
+        ));
+        assert!(Config::load(dir.path().join("config.yaml")).is_err());
+    }
     #[test]
     fn universal_trust_ranges_load_unless_rejection_is_enabled() {
         let _lock = ENV_LOCK.lock().unwrap();

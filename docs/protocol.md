@@ -53,7 +53,7 @@ Observers use username `v1_<64-hex-public-key>` and the signed token as MQTT pas
 - Three dot-separated components. Header and claims are unpadded base64url JSON.
 - Header alg must be Ed25519 and typ JWT. Claims publicKey matches the username key (ASCII-insensitive); iat required integer Unix seconds; optional exp integer Unix seconds; aud must match configured nonempty audience.
 - Signature is **64 bytes encoded as 128 hexadecimal characters**, not a standard base64url JWT signature. Verify Ed25519 over the literal first component, dot and literal second component.
-- Expiry is rejected when now > exp; iat more than 300 seconds in the future is rejected; positive token_max_age_seconds adds an age limit. Zero does not disable expiry or future-clock checks.
+- Observer tokens are limited to 4096 bytes. Require positive integer iat and optional integer exp at least iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. A token without exp has no age cutoff unless token_max_age_seconds is positive.
 
 Use firmware-generated credentials or compatible clients; never share private keys or live tokens. Ownership activation follows successful CONNACK transmission, not credential verification.
 
