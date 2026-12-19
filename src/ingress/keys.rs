@@ -87,6 +87,11 @@ impl Ingress {
     }
 
     pub(crate) fn remember_publisher(&self, key: &str, now: Instant) {
+        let cfg = &self.0.config;
+        if cfg.mode == IngressMode::Off {
+            // Off skips all quota state, including recent-publisher history.
+            return;
+        }
         let key = decode(key);
         let mut h = self.0.history.lock().expect("observer history");
         h.expire(now);
@@ -134,6 +139,22 @@ mod tests {
         assert!(g.login_allowed(other, Some(&key(20)), at(3601 + WEEK), true));
         assert_eq!(g.0.history.lock().unwrap().entries.len(), 1);
         assert!(gate().0.history.lock().unwrap().recent.is_empty());
+    }
+    #[test]
+    fn off_mode_keeps_no_history() {
+        {
+            let g = Ingress::new(yaml_serde::from_str("mode: off").unwrap());
+            let key = hex::encode([1; 32]);
+            g.remember_publisher(&key, Instant::now());
+            assert!(g.login_allowed(
+                "192.0.2.1".parse().unwrap(),
+                Some(&key),
+                Instant::now(),
+                true
+            ));
+            let h = g.0.history.lock().unwrap();
+            assert!(h.recent.is_empty() && h.entries.is_empty());
+        }
     }
     #[test]
     fn concurrent_last_slot() {
