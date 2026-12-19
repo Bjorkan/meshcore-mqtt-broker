@@ -5263,3 +5263,76 @@ async fn mqtt5_negative_pubrec_ends_the_exchange_and_frees_credit() {
     assert_eq!(third[0], 0x34);
     assert!(third.ends_with(b"third"));
 }
+
+/// MQTT 5 DISCONNECT then transport close. Reason 0x04 (Disconnect with
+/// Will Message) must publish the Will through the normal checks exactly
+/// once; reason 0x00 (normal disconnection) must suppress it.
+async fn check_disconnect_reason_will(reason: u8, expect_will: bool) {
+    let sink = Arc::new(RecordingTarget::default());
+    sink.connected.store(true, Ordering::Release);
+    let target = TargetBridge::with_sink(sink.clone());
+    let mesh = MeshcoreIoRuntime::with_poster(
+        MeshcoreIoConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        Arc::new(NoopPoster),
+        false,
+    );
+    let broker = start_configured(
+        None,
+        Some(target.clone()),
+        Some(mesh.clone()),
+        None,
+        4096,
+        Default::default(),
+    )
+    .await;
+    let (key, token) = observer_identity();
+    let user = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let status = |s: &str| format!(r#"{{"origin_id":"{key}","status":"{s}"}}"#).into_bytes();
+    let online = status("online");
+    let offline = status("offline");
+    let mut sub = connect(broker.port, "reader", "full", &broker.password).await;
+    assert_eq!(subscribe(&mut sub, 1, &topic).await, 0);
+    let mut peer = websocket(broker.port).await;
+    let packet = mqtt_connect_v5_with_will("owner", &user, &token, &topic, &offline, true);
+    peer.send(Message::Binary(packet.into())).await.unwrap();
+    assert_eq!(read_packet(&mut peer).await[3], 0);
+    publish_observer(&mut peer, true, &topic, &online).await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, online);
+    // DISCONNECT: fixed header 0xE0, remaining length 1, reason code.
+    peer.send(Message::Binary(vec![0xe0, 0x01, reason].into()))
+        .await
+        .unwrap();
+    peer.close(None).await.ok();
+    drop(peer);
+    timeout(Duration::from_secs(5), async {
+        while broker.handler.observer_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut expected = vec![(topic.clone(), online, false)];
+    if expect_will {
+        assert_eq!(decode_publish(&read_packet(&mut sub).await).1, offline);
+        expected.push((topic, offline, false));
+    }
+    assert_no_packet(&mut sub).await;
+    assert_eq!(mesh.stats().ingress_pending, expected.len());
+    target.stop().await;
+    assert_eq!(*sink.writes.lock().unwrap(), expected);
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn mqtt5_disconnect_with_will_message_publishes_the_will_once() {
+    check_disconnect_reason_will(0x04, true).await;
+}
+
+#[tokio::test]
+async fn mqtt5_normal_disconnect_suppresses_the_will() {
+    check_disconnect_reason_will(0x00, false).await;
+}

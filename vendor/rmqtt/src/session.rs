@@ -851,7 +851,12 @@ impl SessionState {
                 return Ok(());
             }
             Packet::V5(v5::Packet::Disconnect(d)) => {
-                flags.insert(StateFlags::DisconnectReceived);
+                // MQTT 5 §3.14.2.1: 0x04 (Disconnect with Will Message) asks
+                // the server to publish the Will. Every other reason code is
+                // a normal disconnect that discards it.
+                if d.reason_code != v5::DisconnectReasonCode::DisconnectWithWillMessage {
+                    flags.insert(StateFlags::DisconnectReceived);
+                }
                 self.disconnected_set(Some(Disconnect::V5(d)), None).await?;
                 // return Err(Reason::ConnectDisconnect(Some(Disconnect::V5(d))));
                 return Ok(());
