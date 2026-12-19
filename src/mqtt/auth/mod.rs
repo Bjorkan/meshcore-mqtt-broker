@@ -7,7 +7,7 @@ use jwt::verify_token;
 use std::sync::Arc;
 use subscribers::SubscriberConnections;
 
-const MAX_FUTURE_IAT_SKEW_SECONDS: i64 = 300;
+const MAX_TOKEN_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Principal {
@@ -85,9 +85,21 @@ impl AuthService {
                 "Missing auth token: password must be a signed JWT for this public key.",
             ));
         }
+        if password.len() > MAX_TOKEN_BYTES {
+            return Err(ObserverError::new(
+                Code::AuthInvalidToken,
+                "Observer token exceeds 4096 bytes.",
+            ));
+        }
         let token = std::str::from_utf8(password)
             .map_err(|_| ObserverError::new(Code::AuthInvalidToken, "Auth token must be UTF-8."))?;
         let claims = verify_token(token, &public_key, now)?;
+        if self.config.require_exp && claims.exp.is_none() {
+            return Err(ObserverError::new(
+                Code::AuthInvalidToken,
+                "Auth token requires an exp claim.",
+            ));
+        }
         if !self.config.expected_audience.is_empty()
             && claims.aud.as_deref() != Some(self.config.expected_audience.as_str())
         {
@@ -100,7 +112,13 @@ impl AuthService {
                 ),
             ));
         }
-        let stale = claims.iat > now.saturating_add(MAX_FUTURE_IAT_SKEW_SECONDS)
+        let ahead = self.config.max_iat_ahead_seconds;
+        let lifetime = self.config.token_max_lifetime_seconds;
+        let stale = ahead > 0 && claims.iat > now && claims.iat.abs_diff(now) > ahead
+            || lifetime > 0
+                && claims
+                    .exp
+                    .is_some_and(|exp| exp.abs_diff(claims.iat) > lifetime)
             || self.config.token_max_age_seconds > 0
                 && now.saturating_sub(claims.iat) > self.config.token_max_age_seconds;
         if stale {
@@ -150,6 +168,9 @@ mod tests {
             broker_name: "test".into(),
             expected_audience: "aud".into(),
             token_max_age_seconds: 0,
+            require_exp: false,
+            max_iat_ahead_seconds: 0,
+            token_max_lifetime_seconds: 604_800,
             subscribers: HashMap::from([(
                 "viewer".into(),
                 Subscriber {
@@ -205,18 +226,20 @@ mod tests {
     }
 
     fn observer_token(now: i64) -> (String, String) {
-        observer_token_with_claims(now, None)
+        observer_token_with_claims(now, now + 3600)
     }
 
-    fn observer_token_with_claims(iat: i64, exp: Option<i64>) -> (String, String) {
+    fn observer_token_with_claims(iat: i64, exp: i64) -> (String, String) {
+        signed_observer_token(&format!(r#""iat":{iat},"exp":{exp}"#))
+    }
+
+    /// Sign `{"publicKey":…,<claims>,"aud":"aud"}` with the fixed test key.
+    fn signed_observer_token(claims: &str) -> (String, String) {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let public_key = hex::encode_upper(signing_key.verifying_key().to_bytes());
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
-        let expiration = exp.map_or_else(String::new, |value| format!(",\"exp\":{value}"));
-        let payload = URL_SAFE_NO_PAD.encode(
-            format!(r#"{{"publicKey":"{public_key}","iat":{iat}{expiration},"aud":"aud"}}"#)
-                .as_bytes(),
-        );
+        let payload = URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"publicKey":"{public_key}",{claims},"aud":"aud"}}"#).as_bytes());
         let input = format!("{header}.{payload}");
         let signature = signing_key.sign(input.as_bytes());
         (
@@ -339,12 +362,119 @@ mod tests {
     }
 
     #[test]
+    fn token_lifetime_and_skew_are_independent() {
+        for (iat, exp, ahead, allowed) in [
+            (0, 2000, 0, false),
+            (1000, 999, 0, false),
+            (1000, 1000, 0, true),
+            (1000, 605800, 0, true),
+            (1000, 605801, 0, false),
+            (1300, 2000, 300, true),
+            (1301, 2000, 300, false),
+            (1301, 2000, 0, true),
+        ] {
+            let mut cfg = (*config()).clone();
+            cfg.max_iat_ahead_seconds = ahead;
+            let (key, token) = observer_token_with_claims(iat, exp);
+            let result = AuthService::new(Arc::new(cfg)).authenticate(
+                "test",
+                &format!("v1_{key}"),
+                token.as_bytes(),
+                1000,
+            );
+            assert_eq!(result.is_ok(), allowed, "iat={iat}, exp={exp:?}");
+        }
+        let (key, _) = observer_token(1000);
+        let auth = AuthService::new(config());
+        // Runtime noise, never a credential literal. Bytes 0xF8..=0xFF are
+        // never valid UTF-8, so only the size check can name 4096.
+        let noise = uuid::Uuid::new_v4().into_bytes();
+        for len in [4096, 4097] {
+            let token: Vec<u8> = (0..len).map(|i| noise[i % noise.len()] | 0xf8).collect();
+            let err = auth
+                .authenticate("test", &format!("v1_{key}"), &token, 1000)
+                .unwrap_err();
+            assert_eq!(err.message.contains("4096"), len > 4096);
+        }
+    }
+
+    #[test]
+    fn valid_token_at_size_limit_passes_and_one_byte_more_fails() {
+        // Pad an unknown claim until the complete signed token has the target
+        // length. Unpadded base64url never produces lengths of 1 mod 4, so
+        // search every padding size and require both boundaries to be found.
+        let sized = |target: usize| {
+            (0..4096)
+                .map(|n| {
+                    let pad = "x".repeat(n);
+                    signed_observer_token(&format!(r#""iat":1000,"exp":2000,"pad":"{pad}""#))
+                })
+                .find(|(_, token)| token.len() == target)
+                .unwrap_or_else(|| panic!("no padding produces a {target}-byte token"))
+        };
+        let auth = AuthService::new(config());
+        let (key, token) = sized(4096);
+        assert!(
+            auth.authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
+                .is_ok()
+        );
+        let (key, token) = sized(4097);
+        let err = auth
+            .authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
+            .unwrap_err();
+        assert_eq!(err.code, Code::AuthInvalidToken);
+        assert!(err.message.contains("4096"));
+    }
+
+    #[test]
+    fn omitted_expiry_is_allowed_by_default_and_respects_max_age() {
+        let (key, token) = signed_observer_token(r#""iat":1000"#);
+        let user = format!("v1_{key}");
+        let auth = AuthService::new(config());
+        assert!(
+            auth.authenticate("test", &user, token.as_bytes(), 700_000)
+                .is_ok()
+        );
+
+        let mut cfg = (*config()).clone();
+        cfg.token_max_age_seconds = 60;
+        let auth = AuthService::new(Arc::new(cfg));
+        let err = auth
+            .authenticate("test", &user, token.as_bytes(), 1061)
+            .unwrap_err();
+        assert_eq!(err.code, Code::AuthStaleToken);
+    }
+
+    #[test]
+    fn expiry_requirement_and_validation_are_independent() {
+        for required in [false, true] {
+            let mut cfg = (*config()).clone();
+            cfg.require_exp = required;
+            cfg.token_max_lifetime_seconds = 0;
+            let auth = AuthService::new(Arc::new(cfg));
+            for (claims, error) in [
+                (r#""iat":1000"#, required.then_some(Code::AuthInvalidToken)),
+                (r#""iat":1000,"exp":2000"#, None),
+                (r#""iat":1000,"exp":null"#, Some(Code::AuthInvalidToken)),
+                (r#""iat":1000,"exp":"2000""#, Some(Code::AuthInvalidToken)),
+                (r#""iat":1000,"exp":1001"#, Some(Code::AuthStaleToken)),
+            ] {
+                let (key, token) = signed_observer_token(claims);
+                let user = format!("v1_{key}");
+                let result = auth.authenticate("test", &user, token.as_bytes(), 1100);
+                assert_eq!(result.err().map(|e| e.code), error, "{claims}");
+            }
+        }
+    }
+
+    #[test]
     fn token_time_boundaries_never_overflow_and_apply_clock_policy() {
         let mut bounded = (*config()).clone();
         bounded.token_max_age_seconds = 60;
+        bounded.max_iat_ahead_seconds = 300;
         let auth = AuthService::new(Arc::new(bounded));
 
-        let (key, token) = observer_token_with_claims(i64::MIN, None);
+        let (key, token) = observer_token_with_claims(i64::MIN, 1000);
         assert_eq!(
             auth.authenticate("ancient", &format!("v1_{key}"), token.as_bytes(), 0)
                 .unwrap_err()
@@ -352,7 +482,7 @@ mod tests {
             Code::AuthStaleToken
         );
 
-        let (key, token) = observer_token_with_claims(i64::MAX, None);
+        let (key, token) = observer_token_with_claims(i64::MAX, i64::MAX);
         assert_eq!(
             auth.authenticate("future", &format!("v1_{key}"), token.as_bytes(), 0)
                 .unwrap_err()
@@ -360,13 +490,21 @@ mod tests {
             Code::AuthStaleToken
         );
 
-        let (key, token) = observer_token_with_claims(i64::MAX, Some(i64::MAX));
+        let (key, token) = observer_token_with_claims(i64::MAX, i64::MAX);
         assert!(
             auth.authenticate("maximum", &format!("v1_{key}"), token.as_bytes(), i64::MAX)
                 .is_ok()
         );
 
-        let (key, token) = observer_token_with_claims(0, Some(-1));
+        let (key, token) = observer_token_with_claims(100, 200);
+        assert_eq!(
+            auth.authenticate("old", &format!("v1_{key}"), token.as_bytes(), 161)
+                .unwrap_err()
+                .code,
+            Code::AuthStaleToken
+        );
+
+        let (key, token) = observer_token_with_claims(0, -1);
         assert_eq!(
             auth.authenticate("expired", &format!("v1_{key}"), token.as_bytes(), 0)
                 .unwrap_err()

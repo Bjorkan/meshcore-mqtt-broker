@@ -51,9 +51,9 @@ Subscribers use configured username/password; MQTT 3.1.1 rejection uses CONNACK 
 
 Observers use username `v1_<64-hex-public-key>` and the signed token as MQTT password. The prefix is lowercase v1_; key is normalized to uppercase. MeshCore-specific token:
 - Three dot-separated components. Header and claims are unpadded base64url JSON.
-- Header alg must be Ed25519 and typ JWT. Claims publicKey matches the username key (ASCII-insensitive); iat required integer Unix seconds; optional exp integer Unix seconds; aud must match configured nonempty audience.
+- Header alg must be Ed25519 and typ JWT. Claims publicKey matches the username key (ASCII-insensitive); iat required integer Unix seconds; optional exp integer Unix seconds by default; aud must match configured nonempty audience.
 - Signature is **64 bytes encoded as 128 hexadecimal characters**, not a standard base64url JWT signature. Verify Ed25519 over the literal first component, dot and literal second component.
-- Expiry is rejected when now > exp; iat more than 300 seconds in the future is rejected; positive token_max_age_seconds adds an age limit. Zero does not disable expiry or future-clock checks.
+- Observer tokens are limited to 4096 bytes. Require a positive integer iat. Set auth.require_exp to true to require exp. When supplied, exp must be an integer at least as large as iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. By default a token without exp has no age cutoff unless auth.token_max_age_seconds is positive. Explicit null is always invalid. Missing exp with auth.require_exp enabled returns AUTH_INVALID_TOKEN.
 
 Use firmware-generated credentials or compatible clients; never share private keys or live tokens. Ownership activation follows successful CONNACK transmission, not credential verification.
 

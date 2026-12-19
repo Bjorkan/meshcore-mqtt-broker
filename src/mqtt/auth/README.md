@@ -24,10 +24,12 @@ Authentication failures must not reserve a slot or erase another generation. The
 
 ## Observer path
 
-The username must begin with v1_ and contain a 64-hex key. `jwt::verify_token` decodes two unpadded base64url JSON components and a hex-encoded 64-byte signature. Header alg/typ and publicKey binding are checked, and ed25519-dalek strictly verifies the literal header.claims bytes. `AuthService` then checks exact configured audience and iat policy (300 seconds future skew; optional maximum age). JWT expiry is checked by the verifier.
+The username must begin with v1_ and contain a 64-hex key. `jwt::verify_token` decodes two unpadded base64url JSON components and a hex-encoded 64-byte signature. Header alg/typ and publicKey binding are checked, and ed25519-dalek strictly verifies the literal header.claims bytes. `AuthService` then checks exact configured audience and iat policy (configurable future skew, lifetime and maximum age). JWT expiry is checked by the verifier.
 
 A successful result only identifies a publisher. Ownership activates in `ClientEstablished` after successful CONNACK send; pending authentication cannot invalidate an established observer. See [broker lifecycle](../broker/README.md). Never log credentials, JWTs or signing keys.
 
 Unit tests exercise credential failures, clock/audience validation and generation-specific subscriber `release`; wire tests cover actual handshake failures. Follow [AGENTS.md](AGENTS.md).
 
 Weak Ed25519 keys and signatures are rejected.
+
+Observer tokens are limited to 4096 bytes. Require a positive integer iat. Set auth.require_exp to true to require exp. When supplied, exp must be an integer at least as large as iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. By default a token without exp has no age cutoff unless auth.token_max_age_seconds is positive. Explicit null is always invalid. Missing exp with auth.require_exp enabled returns AUTH_INVALID_TOKEN.

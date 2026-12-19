@@ -286,6 +286,23 @@ impl Config {
             broker_name,
             expected_audience,
             token_max_age_seconds,
+            require_exp: env_bool(&["auth", "require_exp"])?.unwrap_or(doc.auth.require_exp),
+            max_iat_ahead_seconds: env_string(&["auth", "max_iat_ahead_seconds"])
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| {
+                    ConfigError::Invalid("auth.max_iat_ahead_seconds must be nonnegative".into())
+                })?
+                .unwrap_or(doc.auth.max_iat_ahead_seconds),
+            token_max_lifetime_seconds: env_string(&["auth", "token_max_lifetime_seconds"])
+                .map(|v| v.parse::<u64>())
+                .transpose()
+                .map_err(|_| {
+                    ConfigError::Invalid(
+                        "auth.token_max_lifetime_seconds must be nonnegative".into(),
+                    )
+                })?
+                .unwrap_or(doc.auth.token_max_lifetime_seconds),
             subscribers,
             allowed_iata,
             secondary_iata,
@@ -524,6 +541,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn observer_expiry_requirement_is_opt_in() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        for (extra, required) in [("", false), ("\nrequire_exp: true", true)] {
+            let dir = write_config(&minimal_document(&format!("expected_audience: aud{extra}")));
+            let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+            assert_eq!(cfg.require_exp, required);
+        }
+    }
+
+    #[test]
+    fn token_clock_settings_are_optional_and_unsigned() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        for (extra, ahead, life) in [
+            ("", 0, 604800),
+            (
+                "\nmax_iat_ahead_seconds: 300\ntoken_max_lifetime_seconds: 0",
+                300,
+                0,
+            ),
+        ] {
+            let dir = write_config(&minimal_document(&format!("expected_audience: aud{extra}")));
+            let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+            assert_eq!(
+                (cfg.max_iat_ahead_seconds, cfg.token_max_lifetime_seconds),
+                (ahead, life)
+            );
+        }
+        let dir = write_config(&minimal_document(
+            "expected_audience: aud\nmax_iat_ahead_seconds: -1",
+        ));
+        assert!(Config::load(dir.path().join("config.yaml")).is_err());
+    }
     #[test]
     fn universal_trust_ranges_load_unless_rejection_is_enabled() {
         let _lock = ENV_LOCK.lock().unwrap();
@@ -781,7 +831,7 @@ mod tests {
     #[test]
     fn env_overrides_win_over_yaml_values() {
         let _lock = ENV_LOCK.lock().unwrap();
-        const NAMES: [&str; 11] = [
+        const NAMES: [&str; 12] = [
             "MESHCORE_MQTT_WS_PORT",
             "MESHCORE_MQTT_HOST",
             "MESHCORE_AUTH_EXPECTED_AUDIENCE",
@@ -793,6 +843,7 @@ mod tests {
             "MESHCORE_TARGET_MQTT_URL",
             "MESHCORE_TARGET_MQTT_USERNAME",
             "MESHCORE_HEALTHCHECK_HTTP_TIMEOUT_MS",
+            "MESHCORE_AUTH_REQUIRE_EXP",
         ];
         struct Cleanup;
         impl Drop for Cleanup {
@@ -818,6 +869,7 @@ mod tests {
             std::env::set_var(NAMES[8], "mqtts://env.example.com:8883");
             std::env::set_var(NAMES[9], "'envuser'");
             std::env::set_var(NAMES[10], "5000");
+            std::env::set_var(NAMES[11], "true");
         }
         let _cleanup = Cleanup;
         let dir = write_config(&minimal_document("  expected_audience: yaml-aud\n"));
@@ -825,6 +877,7 @@ mod tests {
         assert_eq!(cfg.listener.port(), 1885);
         assert_eq!(cfg.expected_audience, "env-aud");
         assert_eq!(cfg.token_max_age_seconds, 60);
+        assert!(cfg.require_exp);
         assert_eq!(cfg.broker_name, "EnvBroker");
         assert_eq!(cfg.json_publish_max_bytes, 4_000);
         assert_eq!(cfg.healthcheck.timeout_ms, 5_000);
