@@ -2419,3 +2419,61 @@
      pub created_at: TimestampMillis,
  }
  
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -379,7 +379,7 @@
+                     log::debug!("{:?} deliver_packet: {:?}", state.id, deliver_packet);
+                     match deliver_packet {
+                         Some(Some((from, p))) => {
+-                            state.deliver(sink, from, p).await?;
++                            state.deliver(sink, from, p, false).await?;
+                         },
+                         Some(None) => {
+                             log::warn!("{:?} No messages received from the delivery queue", state.id);
+@@ -1635,20 +1635,29 @@
+         Ok(())
+     }
+ 
++    /// `started` marks a retransmission of a PUBLISH already sent to this
++    /// recipient. Message expiry only discards publications whose onward
++    /// delivery has not started (MQTT 5 §3.3.2.3.3); once sent, the exchange
++    /// must continue (MQTT-4.3.3-7), so an expired retransmission is still
++    /// sent, with the minimum one-second expiry. Per-recipient delivery checks
++    /// still apply.
+     #[inline]
+-    async fn deliver<Io>(&self, sink: &mut Sink<Io>, from: From, mut publish: Publish) -> Result<()>
++    async fn deliver<Io>(&self, sink: &mut Sink<Io>, from: From, mut publish: Publish, started: bool) -> Result<()>
+     where
+         Io: AsyncRead + AsyncWrite + Unpin,
+     {
+         //hook, message_expiry_check
+-        let expiry_check_res = self.hook.message_expiry_check(from.clone(), &publish).await;
++        let mut expiry_check_res = self.hook.message_expiry_check(from.clone(), &publish).await;
+         if expiry_check_res.is_expiry() {
+-            self.scx
+-                .extends
+-                .hook_mgr()
+-                .message_dropped(Some(self.id.clone()), from, publish, Reason::MessageExpiration)
+-                .await;
+-            return Ok(());
++            if !started {
++                self.scx
++                    .extends
++                    .hook_mgr()
++                    .message_dropped(Some(self.id.clone()), from, publish, Reason::MessageExpiration)
++                    .await;
++                return Ok(());
++            }
++            expiry_check_res = crate::types::MessageExpiryCheckResult::Remaining(std::num::NonZeroU32::new(1));
+         }
+ 
+         use crate::hook::DeliveryDecision;
+@@ -1712,7 +1721,7 @@
+         let result = match iflt_msg.status {
+             MomentStatus::UnAck | MomentStatus::UnReceived => {
+                 iflt_msg.publish.dup = true;
+-                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone()).await.map_err(Into::into)
++                self.deliver(sink, iflt_msg.from.clone(), iflt_msg.publish.clone(), true).await.map_err(Into::into)
+             }
+             MomentStatus::UnComplete => {
+                 // The receiver already acknowledged PUBLISH with PUBREC;

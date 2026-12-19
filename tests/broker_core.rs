@@ -5464,3 +5464,141 @@ async fn mqtt311_resumed_publisher_qos2_duplicate_is_suppressed() {
 async fn mqtt5_resumed_publisher_qos2_duplicate_is_suppressed() {
     inbound_qos2_resume_case(true).await;
 }
+
+/// A local QoS 2 publication created now with a one-second MQTT 5 Message
+/// Expiry Interval.
+fn expiring_qos2(topic: &str, data: &'static [u8]) -> rmqtt::types::Publish {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let publish: rmqtt::types::Publish = rmqtt::types::CodecPublish {
+        topic: topic.to_owned().into(),
+        payload: Bytes::from_static(data),
+        qos: rmqtt::codec::types::QoS::ExactlyOnce,
+        retain: false,
+        dup: false,
+        packet_id: None,
+        properties: Some(rmqtt::codec::v5::PublishProperties {
+            message_expiry_interval: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        }),
+    }
+    .into();
+    publish.create_time(now)
+}
+
+#[tokio::test]
+async fn mqtt5_started_qos2_exchange_survives_message_expiry_on_resume() {
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let name = "expiry-qos2";
+    let topic = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+    let mut first = persistent_connect(
+        broker.port,
+        name,
+        "full",
+        broker.password.as_str(),
+        true,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(protocol_subscribe(&mut first, &topic, true, 2).await, 2);
+    let dest = session(&broker, name).await;
+    let forward = |publish: rmqtt::types::Publish| {
+        let scx = broker.scx.clone();
+        let id = dest.id.clone();
+        async move {
+            scx.extends
+                .shared()
+                .await
+                .forwards(None, From::from_system(id), publish)
+                .await
+                .unwrap();
+        }
+    };
+
+    // Sent, never acknowledged: the exchange has started.
+    forward(expiring_qos2(&topic, b"started")).await;
+    let started = read_packet(&mut first).await;
+    assert_eq!(started[0], 0x34);
+    let started_id = wire_packet_id(&started);
+    // Control: already past PUBREC, waiting for PUBCOMP.
+    forward(expiring_qos2(&topic, b"received")).await;
+    let received = read_packet(&mut first).await;
+    let received_id = wire_packet_id(&received);
+    first
+        .send(Message::Binary(
+            packet(0x50, received_id.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut first).await[0], 0x62);
+    drop(first);
+    timeout(Duration::from_secs(2), async {
+        while dest.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Queued while offline and never sent: still discarded once expired.
+    forward(expiring_qos2(&topic, b"queued")).await;
+    // Resume after message expiry, well before session expiry.
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    let mut resumed = persistent_connect(
+        broker.port,
+        name,
+        "full",
+        broker.password.as_str(),
+        true,
+        false,
+        true,
+    )
+    .await;
+
+    let mut replay = None;
+    let mut rerelease = false;
+    for _ in 0..2 {
+        let p = read_packet(&mut resumed).await;
+        match p[0] {
+            0x3c => replay = Some(p),
+            0x62 => {
+                let (_, n) = decode_remaining(&p[1..]);
+                assert_eq!(&p[1 + n..3 + n], &received_id.to_be_bytes());
+                rerelease = true;
+            }
+            other => panic!("unexpected packet {other:#04x}: {p:02x?}"),
+        }
+    }
+    assert!(rerelease, "PUBREL was not resent for the received exchange");
+    let replay = replay.expect("the started QoS 2 PUBLISH was not retransmitted");
+    assert_eq!(wire_packet_id(&replay), started_id);
+    assert!(replay.ends_with(b"started"));
+
+    resumed
+        .send(Message::Binary(
+            packet(0x70, received_id.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    resumed
+        .send(Message::Binary(
+            packet(0x50, started_id.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    let pubrel = read_packet(&mut resumed).await;
+    assert_eq!(pubrel[0], 0x62);
+    let (_, n) = decode_remaining(&pubrel[1..]);
+    assert_eq!(&pubrel[1 + n..3 + n], &started_id.to_be_bytes());
+    resumed
+        .send(Message::Binary(
+            packet(0x70, started_id.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    // The expired queued message was never sent and stays discarded.
+    assert_no_packet(&mut resumed).await;
+}
