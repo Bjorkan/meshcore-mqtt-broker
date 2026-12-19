@@ -70,8 +70,14 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
             .await?;
     }
     let frontend = TcpListener::bind(config.listener).await?;
-    let target = TargetBridge::start(config.target_mqtt.clone(), instance_id.clone())
-        .map_err(std::io::Error::other)?;
+    let target = TargetBridge::start(
+        config.target_mqtt.clone(),
+        instance_id.clone(),
+        meshcore_mqtt_broker::mqtt::policy::max_accepted_payload_bytes(
+            config.json_publish_max_bytes,
+        ),
+    )
+    .map_err(std::io::Error::other)?;
     let meshcore_io = match MeshcoreIoRuntime::start(config.meshcore_io.clone()) {
         Ok(runtime) => runtime,
         Err(error) => {

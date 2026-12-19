@@ -5,6 +5,15 @@ use crate::mqtt::auth::Principal;
 use crate::mqtt::errors::{ObserverError, ObserverErrorCode as Code};
 
 pub(super) const SERIAL_MAX_BYTES: usize = 4_096;
+
+/// Largest client payload `authorize_publish` can accept with this JSON
+/// limit: neighbors raise it to the firmware buffer, and serial routes have
+/// their own cap. Integrations must be able to send anything accepted.
+pub fn max_accepted_payload_bytes(json_publish_max_bytes: usize) -> usize {
+    json_publish_max_bytes
+        .max(FIRMWARE_NEIGHBORS_JSON_BUFFER_BYTES)
+        .max(SERIAL_MAX_BYTES)
+}
 pub(super) const FIRMWARE_NEIGHBORS_JSON_BUFFER_BYTES: usize = 10_240;
 
 #[derive(Clone, Debug, Eq, PartialEq)]

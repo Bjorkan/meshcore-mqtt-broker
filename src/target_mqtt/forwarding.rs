@@ -35,11 +35,18 @@ struct ForwardMessage {
 }
 
 impl TargetBridge {
-    pub fn start(config: TargetMqttConfig, client_id: String) -> Result<Option<Self>, TargetError> {
+    /// `max_payload_bytes` is the largest payload the broker can accept (see
+    /// `mqtt::policy::max_accepted_payload_bytes`); every accepted message
+    /// must fit the outgoing packet limit together with its topic.
+    pub fn start(
+        config: TargetMqttConfig,
+        client_id: String,
+        max_payload_bytes: usize,
+    ) -> Result<Option<Self>, TargetError> {
         if !config.enabled {
             return Ok(None);
         }
-        let sink = RumqttTarget::connect(&config, &client_id)?;
+        let sink = RumqttTarget::connect(&config, &client_id, max_payload_bytes)?;
         Ok(Some(Self::with_sink_and_public_extensions(
             sink,
             config.forward_public_extensions,
