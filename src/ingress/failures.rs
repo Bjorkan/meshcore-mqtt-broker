@@ -34,14 +34,19 @@ impl Ingress {
         }
         let mut f = self.0.failures.lock().expect("login windows");
         f.expire(now);
-        let window = f.windows.get(&super::group(ip));
-        let full = window.is_none() && f.windows.len() >= MAX;
-        let held = window.is_some_and(|(_, n)| *n >= c.failed_logins_per_minute);
+        // Only an address with its own record can be held. A full table only
+        // stops new failures from being recorded (see record_failure); it
+        // must never refuse an address that has no record, or filling the
+        // table with one failure per /64 would lock out every new client.
+        let held = f
+            .windows
+            .get(&super::group(ip))
+            .is_some_and(|(_, n)| *n >= c.failed_logins_per_minute);
         drop(f);
-        if full || held {
-            tracing::debug!(capacity=full,mode=?c.mode,"login hold");
+        if held {
+            tracing::debug!(mode=?c.mode,"login hold");
         }
-        (full || held) && c.mode == IngressMode::Enforce
+        held && c.mode == IngressMode::Enforce
     }
     pub(crate) fn record_failure(&self, ip: IpAddr, now: Instant) {
         if self.0.stopping.load(Ordering::Acquire) {
@@ -98,5 +103,21 @@ mod tests {
         g.stop();
         g.record_failure(ip, at(362));
         assert!(g.0.failures.lock().unwrap().windows.is_empty());
+    }
+    #[test]
+    fn a_full_failure_table_never_holds_an_unrecorded_address() {
+        let g = Ingress::new(yaml_serde::from_str("mode: enforce").unwrap());
+        let t = Instant::now();
+        for i in 0..MAX as u128 {
+            let ip = std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (i << 64));
+            g.record_failure(ip.into(), t);
+        }
+        assert_eq!(g.0.failures.lock().unwrap().windows.len(), MAX);
+        let fresh: IpAddr = "2001:db9::1".parse().unwrap();
+        assert!(!g.held(fresh, t));
+        assert!(g.admit(fresh).is_some());
+        // The fresh address is not recorded while the table is full.
+        g.record_failure(fresh, t);
+        assert_eq!(g.0.failures.lock().unwrap().windows.len(), MAX);
     }
 }
