@@ -1,4 +1,5 @@
 use super::{TargetError, TargetSink};
+use crate::config::MAX_TOPIC_BYTES;
 use crate::config::TargetMqttConfig;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -11,6 +12,20 @@ use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 
 type WriteCompletion = oneshot::Sender<Result<(), TargetError>>;
+
+/// rumqttc's default outgoing packet limit, kept as a floor.
+const RUMQTTC_DEFAULT_PACKET_BYTES: usize = 10 * 1024;
+
+/// Outgoing packet limit that fits every accepted message. rumqttc checks
+/// the whole encoded packet: a QoS 0 MQTT 3.1.1 PUBLISH is a fixed header
+/// (1 byte plus up to 4 remaining-length bytes), a 2-byte topic length, the
+/// topic (at most MAX_TOPIC_BYTES) and the payload. No packet identifier or
+/// properties are sent.
+fn outgoing_packet_limit(max_payload_bytes: usize) -> usize {
+    max_payload_bytes
+        .saturating_add(MAX_TOPIC_BYTES + 2 + 5)
+        .max(RUMQTTC_DEFAULT_PACKET_BYTES)
+}
 
 #[derive(Default)]
 struct ConnectionState {
@@ -39,6 +54,7 @@ impl RumqttTarget {
     pub(super) fn connect(
         config: &TargetMqttConfig,
         client_id: &str,
+        max_payload_bytes: usize,
     ) -> Result<Arc<Self>, TargetError> {
         let url = url::Url::parse(&config.url)
             .map_err(|error| TargetError::Configuration(error.to_string()))?;
@@ -51,6 +67,12 @@ impl RumqttTarget {
         options.set_clean_session(true);
         options.set_request_channel_capacity(1);
         options.set_keep_alive(Duration::from_secs(30));
+        // A rejected encode drops the connection and loses queued telemetry,
+        // so size the outgoing limit for the largest accepted message.
+        options.set_max_packet_size(
+            RUMQTTC_DEFAULT_PACKET_BYTES,
+            outgoing_packet_limit(max_payload_bytes),
+        );
         if secure {
             options.set_transport(Transport::tls_with_config(TlsConfiguration::Native));
         }

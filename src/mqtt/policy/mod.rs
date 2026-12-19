@@ -5,7 +5,7 @@ mod topics;
 
 pub use delivery::delivery_allows;
 pub(crate) use delivery::recipient_allows;
-pub use publish::{AllowedPublish, authorize_publish};
+pub use publish::{AllowedPublish, authorize_publish, max_accepted_payload_bytes};
 pub use subscribe::authorize_subscribe;
 pub use topics::{MeshcoreTopic, parse_meshcore_topic};
 

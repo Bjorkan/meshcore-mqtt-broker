@@ -12,7 +12,7 @@ The optional bridge forwards accepted observer telemetry to an independent broke
 
 ## Data flow and ownership
 
-`TargetBridge::start` returns None when disabled. Otherwise `RumqttTarget::connect` constructs rumqttc MQTT options, native TLS for mqtts, separately resolved credentials and a background eventloop. `TargetBridge` shares `Arc<Inner>` with a sink, atomics, queue and worker handle. `TargetSink` is the seam for deterministic test doubles.
+`TargetBridge::start` returns None when disabled. Otherwise `RumqttTarget::connect` constructs rumqttc MQTT options, native TLS for mqtts, separately resolved credentials and a background eventloop. The outgoing packet limit is sized from `mqtt::policy::max_accepted_payload_bytes` plus the longest topic and MQTT framing, so every accepted message (including a raised `mqtt.json_publish_max_bytes`) can be encoded; a rejected encode would otherwise drop the connection. `TargetBridge` shares `Arc<Inner>` with a sink, atomics, queue and worker handle. `TargetSink` is the seam for deterministic test doubles.
 
 `offer_publish_with_retain` checks the observer-key binding and public-topic boundary (default exact status/packets/neighbors, matching leaf case-insensitively while preserving topic; explicit opt-in for public extensions; reserved roots always excluded), readiness and queue capacity. A `ForwardMessage` owns topic, Bytes payload and a retain flag that is always false. The bounded Tokio mpsc FIFO (1000 pending in production) is drained by one `worker_loop`, preserving channel enqueue order. No worker waits in the MQTT ingress hook for the remote network.
 
