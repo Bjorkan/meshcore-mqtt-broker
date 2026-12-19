@@ -1,3 +1,5 @@
+#[path = "revocation.rs"]
+mod revocation;
 use super::notifications::DenialNotifier;
 use super::observer::ObserverRegistry;
 use super::router::DENIED_WILL_SINK_TOPIC;
@@ -22,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Clone)]
 pub struct MeshcoreHandler {
     ingress: crate::ingress::Ingress,
+    sessions: revocation::Sessions,
     config: Arc<Config>,
     auth: AuthService,
     scx: ServerContext,
@@ -34,6 +37,7 @@ pub struct MeshcoreHandler {
 impl MeshcoreHandler {
     pub fn new(config: Arc<Config>, scx: ServerContext, observers: ObserverRegistry) -> Self {
         Self {
+            sessions: Default::default(),
             ingress: crate::ingress::Ingress::new(config.ingress.clone()),
             auth: AuthService::new(config.clone()),
             config,
@@ -99,6 +103,15 @@ impl MeshcoreHandler {
         generation: &rmqtt::types::Id,
         publish: &Publish,
     ) -> Result<Publish, ObserverError> {
+        let blocked = || {
+            ObserverError::new(
+                crate::mqtt::errors::ObserverErrorCode::PublishStaleConnection,
+                "Session revoked.",
+            )
+        };
+        if self.revoked(generation, &self.ingress.rules()) {
+            return Err(blocked());
+        }
         if let Principal::Publisher { public_key } = principal
             && owns_observer
         {
@@ -126,6 +139,11 @@ impl MeshcoreHandler {
             publish.payload.as_ref(),
         )?;
 
+        // Pin the latest revision through the synchronous commit and offers.
+        let rules = self.ingress.rules();
+        if self.revoked(generation, &rules) {
+            return Err(blocked());
+        }
         let mut changed = publish.clone();
         changed.topic = allowed.topic.into();
         // RETAIN is a protocol compatibility input only, never a delivery flag.
@@ -243,6 +261,7 @@ impl MeshcoreHandler {
     }
 
     fn release(&self, id: &rmqtt::types::Id) {
+        self.forget_session(id);
         self.auth.release(&id.to_string(), id.username_ref());
         if let Some(Principal::Publisher { public_key }) = self.principal(id.username_ref()) {
             // Pinned to the exact generation: a stale disconnect can never
@@ -281,6 +300,9 @@ impl Handler for MeshcoreHandler {
                 } else {
                     crate::mqtt::auth::observer_key(username)
                 };
+                if self.blocked_login(addr.ip(), candidate.as_deref(), &self.ingress.rules()) {
+                    return deny();
+                }
                 if !self.ingress.login_allowed(
                     addr.ip(),
                     candidate.as_deref(),
@@ -316,15 +338,22 @@ impl Handler for MeshcoreHandler {
                             Principal::Publisher { public_key } => Some(public_key.as_str()),
                             _ => None,
                         };
-                        if !self.ingress.login_allowed(
-                            addr.ip(),
-                            key,
-                            std::time::Instant::now(),
-                            true,
-                        ) {
+                        let rules = self.ingress.rules();
+                        if self.blocked_login(addr.ip(), key, &rules)
+                            || !self.ingress.login_allowed(
+                                addr.ip(),
+                                key,
+                                std::time::Instant::now(),
+                                true,
+                            )
+                        {
                             self.auth.release(&info.id().to_string(), username);
                             return deny();
                         }
+                        self.sessions
+                            .lock()
+                            .expect("sessions")
+                            .insert(info.id().clone(), revocation::Session::default());
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
                         // ClientEstablished, after successful CONNACK transmission.
@@ -352,7 +381,10 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::ClientSubscribeCheckAcl(session, subscribe) => {
                 let username = session.id.username_ref();
-                let Some(principal) = self.principal(username) else {
+                let Some(principal) = self
+                    .principal(username)
+                    .filter(|_| !self.revoked(&session.id, &self.ingress.rules()))
+                else {
                     return (
                         false,
                         Some(HookResult::SubscribeAclResult(
@@ -486,11 +518,16 @@ impl Handler for MeshcoreHandler {
                 (false, Some(HookResult::Publish(changed)))
             }
             Parameter::BeforeDelivery(session, from, publish) => {
-                let decision = self.delivery_decision(&session.id, from, publish);
+                let decision = if self.revoked(&session.id, &self.ingress.rules()) {
+                    DeliveryDecision::Drop
+                } else {
+                    self.delivery_decision(&session.id, from, publish)
+                };
                 (false, Some(HookResult::Delivery(decision)))
             }
             Parameter::RetainAuthorize(id, from, publish) => {
-                let allow = self.retain_authorize(id, from, publish);
+                let allow = !self.revoked(id, &self.ingress.rules())
+                    && self.retain_authorize(id, from, publish);
                 (false, Some(HookResult::RetainAuthorize(allow)))
             }
             Parameter::HandshakeFailed(id) => {
@@ -531,6 +568,10 @@ impl Handler for MeshcoreHandler {
                             return (true, acc);
                         };
                         if locked.id_same() != Some(true) {
+                            return (true, acc);
+                        }
+                        let rules = self.ingress.rules();
+                        if self.revoked(&id, &rules) {
                             return (true, acc);
                         }
                         self.observers.activate(&public_key, &id)
@@ -597,6 +638,41 @@ mod tests {
         assert_eq!(handler.notifications.delayed_close_count(), 1);
         handler.stop_delayed_closes().await;
         assert_eq!(handler.notifications.delayed_close_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoked_count_tracks_flagged_generations_exactly() {
+        use std::sync::atomic::Ordering;
+        let handler = test_handler().await;
+        let id = rmqtt::types::Id::new(
+            0,
+            0,
+            None,
+            Some("192.0.2.1:1000".parse().unwrap()),
+            "client".into(),
+            Some("viewer".into()),
+        );
+        handler
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), revocation::Session::default());
+        assert!(!handler.revoked(&id, &handler.ingress.rules()));
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked.txt");
+        std::fs::write(&path, "192.0.2.1\n").unwrap();
+        handler.reload_blocklist(&path).await.unwrap();
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 1);
+        // A reload that no longer matches keeps the flag and the count.
+        std::fs::write(&path, "").unwrap();
+        handler.reload_blocklist(&path).await.unwrap();
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 1);
+        assert!(handler.revoked(&id, &handler.ingress.rules()));
+        handler.forget_session(&id);
+        handler.forget_session(&id);
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 0);
+        assert!(!handler.revoked(&id, &handler.ingress.rules()));
     }
 
     #[tokio::test]

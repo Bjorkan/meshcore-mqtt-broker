@@ -16,6 +16,7 @@ pub enum IngressMode {
 #[serde(default, deny_unknown_fields)]
 pub struct IngressConfig {
     pub mode: IngressMode,
+    pub blocklist_path: String,
     pub failed_login_block_seconds: u32,
     pub failed_logins_per_minute: u32,
     pub new_keys_per_ip_per_hour: u32,
@@ -30,6 +31,7 @@ impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             mode: IngressMode::Observe,
+            blocklist_path: String::new(),
             failed_login_block_seconds: 300,
             failed_logins_per_minute: 10,
             new_keys_per_ip_per_hour: 20,
@@ -54,6 +56,9 @@ fn number(name: &str, value: u32, min: u32, max: u32) -> Result<u32, ConfigError
 
 impl IngressConfig {
     pub(super) fn resolve(mut self) -> Result<Self, ConfigError> {
+        if let Some(path) = env_string(&["ingress", "blocklist_path"]) {
+            self.blocklist_path = path;
+        }
         if let Some(mode) = env_string(&["ingress", "mode"]) {
             self.mode = match mode.as_str() {
                 "off" => IngressMode::Off,
