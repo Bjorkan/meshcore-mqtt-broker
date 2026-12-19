@@ -20,18 +20,23 @@ struct State {
     sockets: Mutex<HashMap<IpAddr, u32>>,
 }
 
+/// Holds one per-address socket slot. `address` is `None` when no slot was
+/// counted (mode `off` or a disabled limit), so dropping it touches nothing.
 pub(crate) struct Permit {
     ingress: Ingress,
-    address: IpAddr,
+    address: Option<IpAddr>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        let Some(address) = self.address else {
+            return;
+        };
         let mut sockets = self.ingress.0.sockets.lock().expect("socket counts");
-        if let Some(count) = sockets.get_mut(&self.address) {
+        if let Some(count) = sockets.get_mut(&address) {
             *count -= 1;
             if *count == 0 {
-                sockets.remove(&self.address);
+                sockets.remove(&address);
             }
         }
     }
@@ -46,8 +51,15 @@ impl Ingress {
     }
 
     pub(crate) fn admit(&self, ip: IpAddr) -> Option<Permit> {
-        let address = group(ip);
         let config = &self.0.config;
+        if config.mode == IngressMode::Off || config.max_connections_per_ip == 0 {
+            // Off skips quota state entirely; a zero limit has nothing to count.
+            return Some(Permit {
+                ingress: self.clone(),
+                address: None,
+            });
+        }
+        let address = group(ip);
         let mut sockets = self.0.sockets.lock().expect("socket counts");
         let count = sockets.entry(address).or_default();
         let excess = config.max_connections_per_ip > 0 && *count >= config.max_connections_per_ip;
@@ -61,7 +73,7 @@ impl Ingress {
         }
         Some(Permit {
             ingress: self.clone(),
-            address,
+            address: Some(address),
         })
     }
 }
@@ -83,5 +95,20 @@ mod tests {
         drop((a, b));
         assert!(admit("2001:db8::2").is_some());
         assert!(gate.0.sockets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn off_mode_and_disabled_limit_keep_no_socket_state() {
+        for yaml in [
+            "mode: off\nmax_connections_per_ip: 1",
+            "mode: enforce\nmax_connections_per_ip: 0",
+        ] {
+            let gate = Ingress::new(yaml_serde::from_str(yaml).unwrap());
+            let held: Vec<_> = (0..3)
+                .map(|_| gate.admit("192.0.2.1".parse().unwrap()).unwrap())
+                .collect();
+            assert!(gate.0.sockets.lock().unwrap().is_empty());
+            drop(held);
+        }
     }
 }

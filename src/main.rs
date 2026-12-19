@@ -150,7 +150,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
                             drop(stream);
                             continue;
                         };
-                        let ingress=ingress.clone();
+                        let ingress = ingress.clone();
                         let status = status.clone();
                         let ws_max_payload_bytes = config.ws_max_payload_bytes as usize;
                         let trusted_proxies = trusted_proxies.clone();
@@ -161,7 +161,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
                                 internal_addr,
                                 status,
                                 ws_max_payload_bytes,
-                                trusted_proxies,ingress,
+                                trusted_proxies,
+                                ingress,
                             ).await {
                                 tracing::debug!(%error, "frontend connection closed");
                             }
