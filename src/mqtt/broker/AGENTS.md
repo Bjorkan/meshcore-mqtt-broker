@@ -17,6 +17,7 @@ Follow the parent [MQTT instructions](../AGENTS.md) and [broker implementation g
 - `retained.rs` is a no-op store; protocol-level enable stays true for client compatibility. Normalize RETAIN before ACL and routing for PUBLISH and Last Wills; do not special-case empty payloads. Do not interpret device timestamps or reintroduce a status timestamp cache. Preserve valid offline Wills even when their timestamp precedes online status.
 - Integrations receive accepted original observer input, not a recipient copy. Error publications must retain broker source identity. Stale observers can receive their own error notification, not commands.
 - Denial notification and delayed-close tasks must be tracked, aborted and joined on shutdown. No synchronous mutex across an await and no detached session-kick tasks.
+- Never await a kick while iterating the shared peer map: its iterator holds a shard read lock and a kick removes from that shard. Snapshot IDs first (see `close_all_sessions`) and close only the current generation.
 
 ## Verification
 

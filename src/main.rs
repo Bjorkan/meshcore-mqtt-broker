@@ -216,7 +216,11 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
             tracing::warn!(%error, "shutdown: MQTT task did not join cleanly");
         }
     }
-    timed_shutdown("MQTT sessions", disconnect_sessions(&scx)).await;
+    timed_shutdown(
+        "MQTT sessions",
+        meshcore_mqtt_broker::mqtt::broker::close_all_sessions(&scx),
+    )
+    .await;
     connections.shutdown().await;
     handler.stop_delayed_closes().await;
     if let Some(runtime) = &meshcore_io {
@@ -246,15 +250,6 @@ fn reserve_loopback_address() -> std::io::Result<(Socket, SocketAddr)> {
         .as_socket()
         .ok_or_else(|| std::io::Error::other("loopback reservation has no socket address"))?;
     Ok((reservation, address))
-}
-
-async fn disconnect_sessions(scx: &ServerContext) {
-    let shared = scx.extends.shared().await;
-    for mut entry in shared.iter() {
-        if let Err(error) = entry.kick(true, true, false).await {
-            tracing::warn!(client = %entry.id(), %error, "shutdown: could not close MQTT session");
-        }
-    }
 }
 
 async fn timed_shutdown(label: &str, operation: impl Future<Output = ()>) {
