@@ -4677,9 +4677,11 @@ async fn failed_login_hold_does_not_close_established_peers() {
         let broker = start_listener(None, None, None, None, 4096, cfg, false).await;
         let (key, token) = observer_with_seed(1);
         let a = format!("v1_{key}");
-        let _ = refused_observer_attempt(broker.port, v5, "invalid", &a, "bad").await;
+        // Runtime-generated wrong token: no credential literal in test code.
+        let wrong = format!("wrong-{}", uuid::Uuid::new_v4());
+        let _ = refused_observer_attempt(broker.port, v5, "invalid", &a, &wrong).await;
         let mut peer = connect_observer(broker.port, v5, "first", &a, &token).await;
-        let _ = refused_observer_attempt(broker.port, v5, "invalid2", &a, "bad").await;
+        let _ = refused_observer_attempt(broker.port, v5, "invalid2", &a, &wrong).await;
         let (_, ack) = refused_observer_attempt(broker.port, v5, "later", &a, &token).await;
         assert_eq!(ack[3], if v5 { 0x87 } else { 5 });
         let topic = format!("meshcore/STO/{key}/packets");
