@@ -1,4 +1,4 @@
-//! Opt-in counters owned by the broker process.
+//! Broker process counters for the per-minute statistics log.
 mod process;
 
 use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};

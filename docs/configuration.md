@@ -44,7 +44,7 @@ Defaults below are parser defaults rather than merely template values. Required 
 | `mqtt.ws_max_payload_bytes` | positive integer, 65536 | complete WebSocket message and MQTT packet; up to u32 max | Yes |
 | `mqtt.json_publish_max_bytes` | positive integer, 8192 | JSON byte limit; neighbors messages allow at least 10240 bytes; env up to i64 max | Yes |
 | `broker.name` | string | instance ID prefix; Broker if section present and key omitted; empty if section absent | Yes |
-| `broker.stats_log` | bool, false | Opt in to the per-minute [STATS] stdout line. When off, counters are not allocated and the reporter is never polled. See [operations](operations.md). | Yes |
+| `broker.stats_log` | bool, true | Write a [STATS] line to stdout every minute by default. Set to false to disable it. When off, counters are not allocated and the reporter is never polled. See [operations](operations.md). | Yes |
 
 Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent frontend connections, 32 topic levels, 128 unique subscriptions per session.
 

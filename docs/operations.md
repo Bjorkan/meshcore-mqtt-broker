@@ -176,7 +176,7 @@ Limit files to 1 MiB, 10,000 rules and 512 bytes per line. Write a temporary fil
 
 ## Minute statistics
 
-With `broker.stats_log: true` (or `MESHCORE_BROKER_STATS_LOG=true`), the broker writes a plain [STATS] line to stdout every 60 seconds. It is off by default, so existing log pipelines see no new lines until you enable it. Look in the normal container logs starting one minute after startup. HTTP status, MQTT topics, heartbeat and the healthcheck remain unchanged. The following example uses synthetic values.
+The broker writes a plain [STATS] line to stdout every 60 seconds by default, even when the `broker` section is absent. Set `broker.stats_log: false` or `MESHCORE_BROKER_STATS_LOG=false` to disable these lines. Look in the normal container logs starting one minute after startup. HTTP status, MQTT topics, heartbeat and the healthcheck remain unchanged. The following example uses synthetic values.
 
 ~~~text
 [STATS] publishers=12 subscribers=3 sockets=16 in=12.5/s (6.2KB/s) out=24.0/s denied=4 logins=7 failedLogins=2 queueFull=1 addressLimited=2 newKeysRefused=1 clockAhead=1 blocked=3 tracked=28 retained=0 simulated=0 capacity=0 cpu=3.5% rss=43008KiB

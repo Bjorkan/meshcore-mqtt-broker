@@ -31,7 +31,7 @@ ingress:
 broker:
   name: Broker
   # Print a broker [STATS] line to stdout every 60 seconds.
-  stats_log: false
+  stats_log: true
 
 target_mqtt:
   # Explicitly opt in to forwarding all public extensions (original payloads).

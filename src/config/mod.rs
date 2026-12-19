@@ -580,15 +580,33 @@ mod tests {
         assert!(Config::load(dir.path().join("config.yaml")).is_err());
     }
     #[test]
-    fn stats_log_is_opt_in() {
+    fn stats_log_defaults_on_with_or_without_a_broker_section() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let dir = write_config(&minimal_document("  expected_audience: aud\n"));
+        let base = minimal_document("expected_audience: aud");
+        for (section, name, enabled) in [
+            ("", "", true),
+            ("broker: {}\n", "Broker", true),
+            ("broker:\n  name: Custom\n", "Custom", true),
+            ("broker:\n  stats_log: false\n", "Broker", false),
+        ] {
+            let dir = write_config(&format!("{base}{section}"));
+            let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+            assert_eq!(cfg.broker_name, name);
+            assert_eq!(cfg.stats_log, enabled);
+        }
+    }
+
+    #[test]
+    fn stats_log_environment_override_disables_reporting() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("expected_audience: aud");
+        let dir = write_config(&format!("{base}broker:\n  stats_log: true\n"));
         let path = dir.path().join("config.yaml");
-        assert!(!Config::load(&path).unwrap().stats_log);
-        unsafe { std::env::set_var("MESHCORE_BROKER_STATS_LOG", "true") };
-        let enabled = Config::load(&path);
+        // SAFETY: ENV_LOCK serializes environment changes across config tests.
+        unsafe { std::env::set_var("MESHCORE_BROKER_STATS_LOG", "false") };
+        let cfg = Config::load(&path);
         unsafe { std::env::remove_var("MESHCORE_BROKER_STATS_LOG") };
-        assert!(enabled.unwrap().stats_log);
+        assert!(!cfg.unwrap().stats_log);
     }
 
     #[test]
