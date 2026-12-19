@@ -380,9 +380,13 @@ mod tests {
         }
         let (key, _) = observer_token(1000);
         let auth = AuthService::new(config());
+        // Runtime noise, never a credential literal. Bytes 0xF8..=0xFF are
+        // never valid UTF-8, so only the size check can name 4096.
+        let noise = uuid::Uuid::new_v4().into_bytes();
         for len in [4096, 4097] {
+            let token: Vec<u8> = (0..len).map(|i| noise[i % noise.len()] | 0xf8).collect();
             let err = auth
-                .authenticate("test", &format!("v1_{key}"), &vec![0xff; len], 1000)
+                .authenticate("test", &format!("v1_{key}"), &token, 1000)
                 .unwrap_err();
             assert_eq!(err.message.contains("4096"), len > 4096);
         }
