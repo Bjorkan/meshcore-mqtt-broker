@@ -29,10 +29,9 @@ struct Buckets<K> {
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     Key,
-    Capacity,
 }
 
-impl<K: Eq + Hash> Buckets<K> {
+impl<K: Eq + Hash + Clone> Buckets<K> {
     fn spend(
         &mut self,
         key: K,
@@ -46,16 +45,33 @@ impl<K: Eq + Hash> Buckets<K> {
             return Ok(());
         }
         let capacity = u128::from(burst) * TOKEN;
-        if self
-            .last_prune
-            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
+        let full = self.entries.len() >= limit && !self.entries.contains_key(&key);
+        if full
+            || self
+                .last_prune
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
         {
             self.entries
                 .retain(|_, b| b.available(now, rate) < capacity);
             self.last_prune = Some(now);
         }
         if self.entries.len() >= limit && !self.entries.contains_key(&key) {
-            return Err(Refusal::Capacity);
+            // Never lock out a newcomer because the table is full: that would
+            // let anyone who fills it with spent buckets refuse every observer
+            // whose idle bucket was pruned. Evict the bucket closest to full
+            // instead. Its owner regains at most the credit it was missing.
+            if let Some(idlest) = self
+                .entries
+                .iter()
+                .max_by_key(|(_, b)| b.available(now, rate))
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&idlest);
+            }
+            tracing::debug!(
+                limit,
+                "publication budget table full, evicted the idlest bucket"
+            );
         }
         let b = self.entries.entry(key).or_insert(Bucket {
             at: now,
@@ -117,8 +133,30 @@ mod tests {
         assert_eq!(spend(1, 0), Ok(()));
         assert_eq!(spend(1, 0), Ok(()));
         assert_eq!(spend(1, 19), Err(Refusal::Key));
-        assert_eq!(spend(2, 19), Err(Refusal::Capacity));
         assert_eq!(spend(1, 20), Ok(()));
-        assert_eq!(spend(2, 60000), Ok(()));
+        assert_eq!(spend(1, 60000), Ok(()));
+    }
+
+    #[test]
+    fn a_full_table_evicts_the_idlest_bucket_instead_of_refusing() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut buckets = Buckets::default();
+        // Two spent buckets fill the table (limit 2, burst 2, 50/s).
+        for key in [1, 2] {
+            assert_eq!(buckets.spend(key, 50, 2, 2, t, Refusal::Key), Ok(()));
+            assert_eq!(buckets.spend(key, 50, 2, 2, t, Refusal::Key), Ok(()));
+        }
+        // Key 1 has refilled further than key 2 by the time a newcomer arrives.
+        assert_eq!(buckets.spend(2, 50, 2, 2, at(20), Refusal::Key), Ok(()));
+        assert_eq!(buckets.spend(3, 50, 2, 2, at(30), Refusal::Key), Ok(()));
+        assert_eq!(buckets.entries.len(), 2);
+        assert!(!buckets.entries.contains_key(&1));
+        assert!(buckets.entries.contains_key(&2) && buckets.entries.contains_key(&3));
+        // The surviving spent bucket keeps its debt.
+        assert_eq!(
+            buckets.spend(2, 50, 2, 2, at(30), Refusal::Key),
+            Err(Refusal::Key)
+        );
     }
 }
