@@ -91,6 +91,25 @@ async fn start_broker_inner(
     mqueue_len: Option<usize>,
     max_sessions: usize,
 ) -> Broker {
+    start_configured(
+        heartbeat_interval,
+        target,
+        meshcore_io,
+        mqueue_len,
+        max_sessions,
+        Default::default(),
+    )
+    .await
+}
+
+async fn start_configured(
+    heartbeat_interval: Option<Duration>,
+    target: Option<TargetBridge>,
+    meshcore_io: Option<MeshcoreIoRuntime>,
+    mqueue_len: Option<usize>,
+    max_sessions: usize,
+    ingress: meshcore_mqtt_broker::config::IngressConfig,
+) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -114,7 +133,7 @@ async fn start_broker_inner(
         broker_name: "integration".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
-        ingress: Default::default(),
+        ingress,
         max_iat_ahead_seconds: 0,
         token_max_lifetime_seconds: 604_800,
         subscribers,
@@ -4488,4 +4507,32 @@ async fn restored_inflight_respects_new_credit_and_keeps_packet_ids() {
         assert!(window.remove(&id).is_some());
     }
     assert!(window.is_empty());
+}
+
+#[tokio::test]
+async fn observer_budget_is_shared_across_iatas_and_sessions() {
+    let gate = meshcore_mqtt_broker::config::IngressConfig {
+        mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+        publish_rate_per_key: 1,
+        publish_burst_per_key: 1,
+        ..Default::default()
+    };
+    let broker = start_configured(None, None, None, None, 4096, gate).await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let mut sub = connect(broker.port, "watcher", "full", &broker.password).await;
+    assert_eq!(subscribe(&mut sub, 1, "meshcore/#").await, 0);
+    let mut first = connect(broker.port, "first", &username, &token).await;
+    qos1_publish(
+        &mut first,
+        &format!("meshcore/STO/{key}/packets"),
+        b"{}",
+        false,
+    )
+    .await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, b"{}");
+    let mut next = connect(broker.port, "next", &username, &token).await;
+    publish(&mut next, &format!("meshcore/GOT/{key}/packets"), b"{}").await;
+    assert_socket_closed(&mut next, "exhausted observer").await;
+    assert_no_packet(&mut sub).await;
 }

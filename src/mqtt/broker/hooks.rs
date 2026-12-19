@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 pub struct MeshcoreHandler {
+    ingress: crate::ingress::Ingress,
     config: Arc<Config>,
     auth: AuthService,
     scx: ServerContext,
@@ -33,6 +34,7 @@ pub struct MeshcoreHandler {
 impl MeshcoreHandler {
     pub fn new(config: Arc<Config>, scx: ServerContext, observers: ObserverRegistry) -> Self {
         Self {
+            ingress: crate::ingress::Ingress::new(config.ingress.clone()),
             auth: AuthService::new(config.clone()),
             config,
             scx: scx.clone(),
@@ -41,6 +43,10 @@ impl MeshcoreHandler {
             meshcore_io: None,
             notifications: DenialNotifier::new(scx.clone()),
         }
+    }
+
+    pub fn ingress(&self) -> crate::ingress::Ingress {
+        self.ingress.clone()
     }
 
     pub fn with_integrations(
@@ -92,6 +98,17 @@ impl MeshcoreHandler {
         generation: &rmqtt::types::Id,
         publish: &Publish,
     ) -> Result<Publish, ObserverError> {
+        if let Principal::Publisher { public_key } = principal
+            && owns_observer
+            && !self
+                .ingress
+                .spend_publish(public_key, std::time::Instant::now())
+        {
+            return Err(ObserverError::new(
+                crate::mqtt::errors::ObserverErrorCode::PublishRateLimited,
+                "Observer publication budget exhausted.",
+            ));
+        }
         let allowed = authorize_publish(
             &self.config,
             principal,
@@ -330,23 +347,22 @@ impl Handler for MeshcoreHandler {
                     }
                     _ => true,
                 };
-                match authorize_publish(
-                    &self.config,
-                    &principal,
-                    owns,
-                    publish.topic.as_ref(),
-                    publish.payload.as_ref(),
-                ) {
-                    Ok(_) => {
-                        // RMQTT invokes MessagePublish before ACL. Only this
-                        // acceptance point may update outbound integrations.
-                        self.forward_accepted(&principal, &session.id, publish);
-                        (
-                            false,
-                            Some(HookResult::PublishAclResult(PublishAclResult::allow())),
-                        )
-                    }
+                match self.transform_and_forward(&principal, owns, &session.id, publish) {
+                    Ok(_) => (
+                        false,
+                        Some(HookResult::PublishAclResult(PublishAclResult::allow())),
+                    ),
                     Err(error) => {
+                        if error.code == crate::mqtt::errors::ObserverErrorCode::PublishRateLimited
+                        {
+                            return (
+                                false,
+                                Some(HookResult::PublishAclResult(PublishAclResult::rejected(
+                                    true,
+                                    Some(error.reason().into()),
+                                ))),
+                            );
+                        }
                         tracing::warn!(client = %session.id, code = %error.code, topic = ?publish.topic, "publish denied");
                         self.notifications.notify(session, &principal, &error).await;
                         if error.close {

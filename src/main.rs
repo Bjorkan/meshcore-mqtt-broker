@@ -49,7 +49,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error>> {
-    let ingress = meshcore_mqtt_broker::ingress::Ingress::new(config.ingress.clone());
     let frontend = TcpListener::bind(config.listener).await?;
     let (internal_reservation, internal_addr) = reserve_loopback_address()?;
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
@@ -78,6 +77,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     };
     let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers)
         .with_integrations(target.clone(), meshcore_io.clone());
+    let ingress = handler.ingress();
     let _registration = handler.register().await;
     let heartbeat_task = HeartbeatPublisher::spawn(scx.clone());
     let status = StatusState::new(
