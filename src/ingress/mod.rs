@@ -65,6 +65,10 @@ impl Ingress {
         }))
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        self.0.stopping.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn admit(&self, ip: IpAddr) -> Option<Permit> {
         if self.rules().ip(ip) || self.held(ip, std::time::Instant::now()) {
             return None;

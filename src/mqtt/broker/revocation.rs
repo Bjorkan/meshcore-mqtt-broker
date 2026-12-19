@@ -71,6 +71,9 @@ impl MeshcoreHandler {
     pub async fn reload_blocklist(&self, path: &Path) -> io::Result<()> {
         let path = path.to_owned();
         let rules = tokio::task::spawn_blocking(move || Rules::load(&path)).await??;
+        if self.ingress.stopping() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.ingress.install(rules, |rules| {
             // Lock order is policy then generations. A successful login is either
             // in this snapshot or sees the replacement before it can commit.
@@ -89,6 +92,9 @@ impl MeshcoreHandler {
     }
 
     async fn close_revoked(&self) {
+        if self.sessions.revoked.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let pending: Vec<_> = self
             .sessions
             .lock()
