@@ -5602,3 +5602,111 @@ async fn mqtt5_started_qos2_exchange_survives_message_expiry_on_resume() {
     // The expired queued message was never sent and stays discarded.
     assert_no_packet(&mut resumed).await;
 }
+
+/// CONNECT with explicit lifetime: MQTT 3.1.1 uses `clean`; MQTT 5 uses
+/// Clean Start = `clean` and Session Expiry Interval = `expiry` seconds.
+/// Returns the socket and the CONNACK Session Present flag.
+async fn lifetime_connect(
+    broker: &Broker,
+    id: &str,
+    v5: bool,
+    clean: bool,
+    expiry: u32,
+) -> (Socket, bool) {
+    let mut s = websocket_path(broker.port, if v5 { "/mqtt" } else { "/" }).await;
+    let mut body = b"\0\x04MQTT".to_vec();
+    body.extend([if v5 { 5 } else { 4 }, 0xc0 | (u8::from(clean) << 1), 0, 30]);
+    if v5 {
+        body.push(5);
+        body.push(0x11);
+        body.extend(expiry.to_be_bytes());
+    }
+    for t in [id, "full", broker.password.as_str()] {
+        put_utf8(&mut body, t);
+    }
+    s.send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut s).await;
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(ack[0], 0x20);
+    assert_eq!(ack[2 + n], 0, "CONNACK refused for {id}");
+    (s, ack[1 + n] == 1)
+}
+
+/// Replace a live, subscribed session holding one unacknowledged QoS 1
+/// delivery with the same username and client ID requesting resume.
+/// Returns whether the session was resumed with its state.
+async fn takeover_transfers_state(v5: bool, original: (bool, u32)) -> bool {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let id = format!("takeover-{v5}-{}-{}", original.0, original.1);
+    let topic = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+    let (mut first, present) = lifetime_connect(&broker, &id, v5, original.0, original.1).await;
+    assert!(!present);
+    assert_eq!(protocol_subscribe(&mut first, &topic, v5, 1).await, 1);
+    let dest = session(&broker, &id).await;
+    broker
+        .scx
+        .extends
+        .shared()
+        .await
+        .forwards(
+            None,
+            From::from_system(dest.id.clone()),
+            local_publish(&topic, QoS::AtLeastOnce, b"pending"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_packet(&mut first).await[0] & 0xf0, 0x30);
+
+    // The replacement asks to resume a persistent session.
+    let (mut second, present) = lifetime_connect(&broker, &id, v5, false, 60).await;
+    drop(first);
+    if !present {
+        // Nothing transferred: no retransmission, no subscription.
+        assert_no_packet(&mut second).await;
+        let replacement = session(&broker, &id).await;
+        broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .forwards(
+                None,
+                From::from_system(replacement.id.clone()),
+                local_publish(&topic, QoS::AtMostOnce, b"after"),
+            )
+            .await
+            .ok();
+        assert_no_packet(&mut second).await;
+        return false;
+    }
+    // Resumed: the inflight delivery is retransmitted and the subscription works.
+    let replay = read_packet(&mut second).await;
+    assert_eq!(
+        replay[0] & 0xf8,
+        0x38,
+        "expected a DUP QoS 1 PUBLISH, got {replay:02x?}"
+    );
+    assert!(replay.ends_with(b"pending"));
+    true
+}
+
+#[tokio::test]
+async fn takeover_never_restores_a_temporary_live_session() {
+    // MQTT 3.1.1 Clean Session=1, and MQTT 5 Session Expiry Interval=0 with
+    // either Clean Start value.
+    assert!(!takeover_transfers_state(false, (true, 0)).await);
+    assert!(!takeover_transfers_state(true, (false, 0)).await);
+    assert!(!takeover_transfers_state(true, (true, 0)).await);
+}
+
+#[tokio::test]
+async fn takeover_still_resumes_a_persistent_live_session() {
+    assert!(takeover_transfers_state(false, (false, 0)).await);
+    assert!(takeover_transfers_state(true, (false, 60)).await);
+    // MQTT 5 Clean Start=1 with a positive expiry establishes a persistent session.
+    assert!(takeover_transfers_state(true, (true, 60)).await);
+}
