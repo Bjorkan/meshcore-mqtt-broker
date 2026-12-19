@@ -5033,3 +5033,121 @@ fn shutdown_cancels_pending_blocklist_installation() {
         wait_session_ended(&broker, "live").await;
     });
 }
+
+/// Run the real broker binary, optionally leave a live or persistent offline
+/// MQTT session behind, send SIGTERM, and require a clean exit that reaches
+/// the end of shutdown (after integration cleanup) within an external limit.
+async fn sigterm_case(session: Option<bool>) {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // Runtime-generated credential: no secret literal in test code.
+    let password = format!("shutdown-{}", uuid::Uuid::new_v4());
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "mqtt:\n  ws_port: {port}\n  host: 127.0.0.1\n\
+             broker:\n  stats_log: false\n\
+             auth:\n  expected_audience: integration\n\
+             subscribers:\n  default_max_connections: 4\n  users:\n    \
+             - username: reader\n      password: {password}\n      role: 1\n\
+             iata:\n  allowlist_enabled: true\n\
+             allowed_iata:\n  STO: {{}}\n"
+        ),
+    )
+    .unwrap();
+    let log = dir.path().join("broker.log");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_meshcore-mqtt-broker"))
+        .env("MESHCORE_CONFIG", &config)
+        .env("RUST_LOG", "info")
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready = async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), ready)
+        .await
+        .expect("broker did not start");
+    let mut live = None;
+    match session {
+        None => {}
+        Some(true) => {
+            let mut socket = connect(port, "shutdown-live", "reader", &password).await;
+            assert_eq!(subscribe(&mut socket, 1, "meshcore/#").await, 0);
+            live = Some(socket);
+        }
+        Some(false) => {
+            let mut socket = persistent_connect(
+                port,
+                "shutdown-offline",
+                "reader",
+                &password,
+                false,
+                false,
+                false,
+            )
+            .await;
+            assert_eq!(subscribe(&mut socket, 1, "meshcore/#").await, 0);
+            socket.close(None).await.unwrap();
+            drop(socket);
+            // Let the broker notice the close and keep the session offline.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exited = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .unwrap();
+    drop(live);
+    let output = std::fs::read_to_string(&log).unwrap();
+    let status =
+        exited.unwrap_or_else(|| panic!("broker hung after SIGTERM ({session:?}):\n{output}"));
+    assert!(status.success(), "exit {status:?} ({session:?}):\n{output}");
+    assert!(
+        output.contains("shutdown: broker stopped"),
+        "shutdown did not finish ({session:?}):\n{output}"
+    );
+}
+
+#[tokio::test]
+async fn sigterm_shutdown_without_sessions_exits_cleanly() {
+    sigterm_case(None).await;
+}
+
+#[tokio::test]
+async fn sigterm_shutdown_with_a_live_session_exits_cleanly() {
+    sigterm_case(Some(true)).await;
+}
+
+#[tokio::test]
+async fn sigterm_shutdown_with_a_persistent_offline_session_exits_cleanly() {
+    sigterm_case(Some(false)).await;
+}
