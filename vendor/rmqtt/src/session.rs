@@ -116,7 +116,6 @@ pub struct SessionState {
     pub hook: Arc<dyn Hook>,
     pub server_topic_aliases: Option<Arc<ServerTopicAliases>>,
     pub client_topic_aliases: Option<Arc<ClientTopicAliases>>,
-    in_inflight: InInflight,
 }
 
 impl fmt::Debug for SessionState {
@@ -159,8 +158,6 @@ impl SessionState {
             #[cfg(feature = "debug")]
             session.scx.clone(),
         );
-        let scx = session.scx.clone();
-        let max_inflight = session.listen_cfg().max_inflight;
         Self {
             inner: session,
             tx,
@@ -170,7 +167,6 @@ impl SessionState {
             // deliver_queue_tx: None,
             server_topic_aliases,
             client_topic_aliases,
-            in_inflight: InInflight::new(scx, max_inflight.get()),
         }
     }
 
@@ -737,12 +733,12 @@ impl SessionState {
 
             Packet::V3(v3::Packet::PublishRelease { packet_id }) => {
                 log::debug!("{} PublishRelease: {:?}", self.id, packet_id);
-                self.in_inflight.remove(&packet_id);
+                self.in_inflight().remove(&packet_id);
                 sink.v3_mut().send_publish_complete(packet_id).await?;
             }
             Packet::V5(v5::Packet::PublishRelease(ack2)) => {
                 log::debug!("{} PublishRelease: {:?}", self.id, ack2);
-                self.in_inflight.remove(&ack2.packet_id);
+                self.in_inflight().remove(&ack2.packet_id);
                 sink.v5_mut()
                     .send_publish_complete(PublishAck2 { packet_id: ack2.packet_id, ..Default::default() })
                     .await?;
@@ -974,7 +970,8 @@ impl SessionState {
         match qos {
             QoS::AtLeastOnce => {
                 let packet_id = Self::packet_id(packet_id)?;
-                let inflight_res = match self.in_inflight.add(packet_id, qos) {
+                let added = self.in_inflight().add(packet_id, qos);
+                let inflight_res = match added {
                     Err(e) => {
                         //hook, Message dropped
                         self.scx
@@ -989,13 +986,13 @@ impl SessionState {
 
                 let pubres = self.publish(publish).await.inspect_err(|_| {
                     if inflight_res {
-                        self.in_inflight.remove(&packet_id);
+                        self.in_inflight().remove(&packet_id);
                     }
                 })?;
 
                 let ack_res = sink.send_publish_ack(packet_id, pubres).await;
                 if inflight_res {
-                    self.in_inflight.remove(&packet_id);
+                    self.in_inflight().remove(&packet_id);
                 }
                 ack_res?;
             }
@@ -1003,7 +1000,8 @@ impl SessionState {
                 let packet_id = Self::packet_id(packet_id)?;
                 // [MQTT-4.3.3-10] Duplicate QoS 2 PUBLISH (same Packet Identifier,
                 // exchange not yet complete): answer PUBREC, do NOT deliver again.
-                if self.in_inflight.exist(&packet_id) {
+                let duplicate = self.in_inflight().exist(&packet_id);
+                if duplicate {
                     log::debug!(
                         "{} duplicate QoS 2 PUBLISH, packet_id: {}, skip delivery [MQTT-4.3.3-10]",
                         self.id,
@@ -1011,19 +1009,21 @@ impl SessionState {
                     );
                     #[cfg(feature = "metrics")]
                     self.scx.metrics.client_publish_duplicate_inc();
-                    let pub_res =
-                        PublishResult::reason_code(PublishAckReason::PacketIdentifierInUse, None, false);
-                    sink.send_publish_received(packet_id, pub_res).await?;
+                    // Only accepted publications are tracked, so repeat the
+                    // success PUBREC. An error code (such as 0x91) would end
+                    // the exchange at an MQTT 5 sender, which then never sends
+                    // the PUBREL that releases this ID.
+                    sink.send_publish_received(packet_id, PublishResult::success()).await?;
                     return Ok(());
                 }
                 let pub_res = self.publish(publish).await?;
-                let inflight_res =
-                    if pub_res.is_success() { self.in_inflight.add(packet_id, qos)? } else { false };
-                let rec_res = sink.send_publish_received(packet_id, pub_res).await;
-                if inflight_res && rec_res.is_err() {
-                    self.in_inflight.remove(&packet_id);
+                if pub_res.is_success() {
+                    self.in_inflight().add(packet_id, qos)?;
                 }
-                rec_res?;
+                // Keep the ID even if the PUBREC write fails: the publication
+                // was already delivered, so a retransmission after a resume
+                // must be recognized as a duplicate until PUBREL.
+                sink.send_publish_received(packet_id, pub_res).await?;
             }
             QoS::AtMostOnce => {
                 self.publish(publish).await?;
@@ -1583,6 +1583,8 @@ impl SessionState {
         // Restore the original inflight packet IDs in the existing window.
         // The run loop retransmits pending entries under the new receive limit.
         self.out_inflight().write().await.restore(offline_info.inflight_messages);
+        // Pending inbound QoS 2 exchanges continue until PUBREL.
+        self.in_inflight().restore_ids(std::mem::take(&mut offline_info.in_inflight));
 
         // Restore the previous bounded delivery queue directly. No mailbox
         // slots are consumed by the old backlog.
@@ -1969,6 +1971,9 @@ pub struct _Session {
     pub auth_info: Option<AuthInfo>,
     pub extra_attrs: Arc<RwLock<ExtraAttrs>>,
     pub scx: ServerContext,
+    /// Inbound QoS 2 packet IDs awaiting PUBREL. Shared with the session
+    /// object (not only the connection task) so a resume can carry them.
+    in_inflight: std::sync::Mutex<InInflight>,
 }
 
 impl Deref for _Session {
@@ -2316,6 +2321,7 @@ impl Session {
             scx.stats.subscriptions_shared.incs(subscriptions.shared_len().await as isize);
         }
 
+        let in_inflight = std::sync::Mutex::new(InInflight::new(scx.clone(), listen_cfg.max_inflight.get()));
         let session_like = scx
             .extends
             .session_mgr()
@@ -2339,7 +2345,13 @@ impl Session {
             )
             .await?;
         let extra_attrs = Arc::new(RwLock::new(ExtraAttrs::new()));
-        Ok(Self(Arc::new(_Session { inner: session_like, id, fitter, auth_info, extra_attrs, scx })))
+        Ok(Self(Arc::new(_Session { inner: session_like, id, fitter, auth_info, extra_attrs, scx, in_inflight })))
+    }
+
+    /// Inbound QoS 2 tracking. Never hold the guard across an await.
+    #[inline]
+    pub(crate) fn in_inflight(&self) -> std::sync::MutexGuard<'_, InInflight> {
+        self.0.in_inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[inline]
@@ -2354,8 +2366,9 @@ impl Session {
             offline_messages.push_back(item);
         }
         let inflight_messages = self.out_inflight().write().await.to_inflight_messages();
+        let in_inflight = self.in_inflight().take_ids();
 
-        Ok(OfflineInfo { id, subscriptions, offline_messages, inflight_messages, created_at })
+        Ok(OfflineInfo { id, subscriptions, offline_messages, inflight_messages, in_inflight, created_at })
     }
 
     #[inline]
@@ -2498,6 +2511,9 @@ pub struct OfflineInfo {
     pub subscriptions: Subscriptions,
     pub offline_messages: VecDeque<(From, Publish)>,
     pub inflight_messages: Vec<OutInflightMessage>,
+    /// Inbound QoS 2 packet IDs received but not yet released by PUBREL.
+    #[serde(default)]
+    pub in_inflight: Vec<NonZeroU16>,
     pub created_at: TimestampMillis,
 }
 

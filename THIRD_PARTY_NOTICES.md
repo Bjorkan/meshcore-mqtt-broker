@@ -46,4 +46,6 @@ An MQTT 5 PUBREC with a reason code of 0x80 or greater ends an outbound QoS 2 ex
 
 An MQTT 5 DISCONNECT with reason code 0x04 (Disconnect with Will Message) keeps the Last Will instead of suppressing it; every other DISCONNECT reason still discards it.
 
+Inbound QoS 2 packet identifiers awaiting PUBREL are kept with the session object and carried to the session that resumes it, so a retransmitted PUBLISH after a resume is acknowledged without a second delivery. An identifier stays tracked even if its PUBREC write fails, and a repeated PUBLISH for a tracked identifier gets the same success PUBREC rather than an error code. A clean session starts with none.
+
 The optional Linux process CPU gauge uses rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), already in Cargo.lock.

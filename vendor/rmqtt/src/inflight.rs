@@ -433,6 +433,29 @@ impl InInflight {
         self.cached.contains(pid)
     }
 
+    /// Take every tracked inbound packet ID, for transfer to the session
+    /// that resumes this one ([MQTT-4.3.3-10] holds across the resume).
+    pub(crate) fn take_ids(&mut self) -> Vec<NonZeroU16> {
+        let ids: Vec<_> = std::mem::take(&mut self.cached).into_iter().collect();
+        #[cfg(feature = "stats")]
+        self.scx.stats.in_inflights.decs(ids.len() as isize);
+        ids
+    }
+
+    /// Restore inbound packet IDs taken from the previous session, within the
+    /// receive window.
+    pub(crate) fn restore_ids(&mut self, ids: Vec<NonZeroU16>) {
+        for pid in ids {
+            if self.cached.len() >= self.max_inflight as usize {
+                break;
+            }
+            if self.cached.insert(pid) {
+                #[cfg(feature = "stats")]
+                self.scx.stats.in_inflights.inc();
+            }
+        }
+    }
+
     #[inline]
     pub(crate) fn remove(&mut self, pid: &NonZeroU16) -> bool {
         #[allow(clippy::needless_bool)]

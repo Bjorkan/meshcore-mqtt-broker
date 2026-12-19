@@ -5336,3 +5336,131 @@ async fn mqtt5_disconnect_with_will_message_publishes_the_will_once() {
 async fn mqtt5_normal_disconnect_suppresses_the_will() {
     check_disconnect_reason_will(0x00, false).await;
 }
+
+/// QoS 2 observer PUBLISH with an explicit packet ID and DUP flag.
+fn observer_qos2(v5: bool, topic: &str, id: u16, dup: bool, payload: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_utf8(&mut body, topic);
+    body.extend(id.to_be_bytes());
+    if v5 {
+        body.push(0);
+    }
+    body.extend_from_slice(payload);
+    packet(if dup { 0x3c } else { 0x34 }, body)
+}
+
+/// Read a PUBREC/PUBCOMP-style acknowledgement and check type, ID and that
+/// any MQTT 5 reason code is success.
+async fn expect_ack(socket: &mut Socket, kind: u8, id: u16) {
+    let ack = read_packet(socket).await;
+    assert_eq!(ack[0], kind, "expected {kind:#04x}, got {ack:02x?}");
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(&ack[1 + n..3 + n], &id.to_be_bytes());
+    assert_eq!(
+        ack.get(3 + n).copied().unwrap_or(0),
+        0,
+        "negative ack {ack:02x?}"
+    );
+}
+
+async fn inbound_qos2_resume_case(v5: bool) {
+    let sink = Arc::new(RecordingTarget::default());
+    sink.connected.store(true, Ordering::Release);
+    let target = TargetBridge::with_sink(sink.clone());
+    let broker = start_broker_with_integrations(None, Some(target.clone()), None).await;
+    let (key, token) = observer_identity();
+    let user = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let status =
+        |n: u8| format!(r#"{{"origin_id":"{key}","status":"online","n":{n}}}"#).into_bytes();
+    let mut sub = connect(broker.port, "qos2-watch", "full", &broker.password).await;
+    assert_eq!(subscribe(&mut sub, 1, &topic).await, 0);
+    let client = format!("qos2-publisher-{v5}");
+
+    // Lost acknowledgement: PUBLISH is delivered, PUBREC never read.
+    let mut first = persistent_connect(broker.port, &client, &user, &token, v5, false, false).await;
+    first
+        .send(Message::Binary(
+            observer_qos2(v5, &topic, 7, false, &status(1)).into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, status(1));
+    drop(first);
+    let owner = session(&broker, &client).await;
+    timeout(Duration::from_secs(2), async {
+        while owner.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Resume and resend with DUP and the original ID: PUBREC, no redelivery.
+    let mut resumed =
+        persistent_connect(broker.port, &client, &user, &token, v5, false, true).await;
+    resumed
+        .send(Message::Binary(
+            observer_qos2(v5, &topic, 7, true, &status(1)).into(),
+        ))
+        .await
+        .unwrap();
+    expect_ack(&mut resumed, 0x50, 7).await;
+    assert_no_packet(&mut sub).await;
+    resumed
+        .send(Message::Binary(
+            packet(0x62, 7u16.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    expect_ack(&mut resumed, 0x70, 7).await;
+
+    // After completion the ID is free for a new publication.
+    resumed
+        .send(Message::Binary(
+            observer_qos2(v5, &topic, 7, false, &status(2)).into(),
+        ))
+        .await
+        .unwrap();
+    expect_ack(&mut resumed, 0x50, 7).await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, status(2));
+    // Leave this exchange pending, then start a fresh session.
+    drop(resumed);
+    timeout(Duration::from_secs(2), async {
+        while session(&broker, &client).await.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut fresh = persistent_connect(broker.port, &client, &user, &token, v5, true, false).await;
+    fresh
+        .send(Message::Binary(
+            observer_qos2(v5, &topic, 7, false, &status(3)).into(),
+        ))
+        .await
+        .unwrap();
+    expect_ack(&mut fresh, 0x50, 7).await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, status(3));
+    assert_no_packet(&mut sub).await;
+
+    target.stop().await;
+    let writes: Vec<_> = sink
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|w| w.1.clone())
+        .collect();
+    assert_eq!(writes, vec![status(1), status(2), status(3)]);
+}
+
+#[tokio::test]
+async fn mqtt311_resumed_publisher_qos2_duplicate_is_suppressed() {
+    inbound_qos2_resume_case(false).await;
+}
+
+#[tokio::test]
+async fn mqtt5_resumed_publisher_qos2_duplicate_is_suppressed() {
+    inbound_qos2_resume_case(true).await;
+}
