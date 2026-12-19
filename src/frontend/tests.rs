@@ -313,3 +313,49 @@ async fn trusted_upgrade_checks_the_effective_address_before_connecting() {
     client.read_to_string(&mut reply).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 429"));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_websocket_output_counts_one_slow_transport() {
+    use std::time::Duration;
+    let state = status_state().await;
+    let stats = state.handler.ingress().stats();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut sender = TcpStream::connect(addr).await.unwrap();
+    let (mut upstream, _) = listener.accept().await.unwrap();
+    let stalled = TcpStream::connect(addr).await.unwrap();
+    let (mut client, source) = listener.accept().await.unwrap();
+    socket2::SockRef::from(&client)
+        .set_send_buffer_size(4 << 20)
+        .unwrap();
+    socket2::SockRef::from(&stalled)
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    let output = crate::stats::Output::new(state.handler, source);
+    let transfer = async {
+        let (mut reader, _) = upstream.split();
+        let (_, mut writer) = client.split();
+        output.copy(&mut reader, &mut writer).await.unwrap();
+    };
+    let feed = async {
+        let data = vec![42; 65536];
+        loop {
+            sender.write_all(&data).await.unwrap();
+        }
+    };
+    tokio::select! {
+        ()=transfer=>panic!("transport ended"),
+        ()=feed=>panic!("sender ended"),
+        r=tokio::time::timeout(Duration::from_secs(5),async{
+            loop{
+                let mut count=0;
+                stats.update(|e|count=e.slow);
+                if count>0{break}
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        })=>r.unwrap(),
+    }
+    stats.update(|e| assert_eq!(e.slow, 1));
+}

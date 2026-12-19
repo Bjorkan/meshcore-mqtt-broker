@@ -51,6 +51,12 @@ fn decode(key: &str) -> Key {
 }
 
 impl Ingress {
+    pub(crate) fn tracked(&self, now: Instant) -> usize {
+        let mut h = self.0.history.lock().expect("history");
+        h.expire(now);
+        h.recent.len()
+    }
+
     // Prechecks never insert. Serialize the final recheck with the insertion.
     pub(crate) fn login_allowed(
         &self,
@@ -79,6 +85,17 @@ impl Ingress {
         let capacity = h.entries.len() >= MAX || (set.is_none() && h.windows.len() >= 16_384);
         if full || capacity {
             drop(h);
+            self.0.stats.update(|e| {
+                if capacity {
+                    e.capacity += 1;
+                }
+                if cfg.mode == IngressMode::Enforce && full {
+                    e.new_keys += 1;
+                }
+                if cfg.mode == IngressMode::Observe && commit {
+                    e.simulated += 1;
+                }
+            });
             tracing::debug!(capacity,mode=?cfg.mode,"observer registration limit");
             return cfg.mode != IngressMode::Enforce;
         }

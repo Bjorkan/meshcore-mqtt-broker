@@ -70,3 +70,5 @@ Check registration before verification and recheck after Will Delay policy. Neve
 Only credential errors and pre-ID ConnectAbandoned events count as failed attempts. HandshakeFailed releases reservations only.
 
 revocation.rs pins the policy revision while marking exact generations, including pending handshakes. Revocation is permanent until release. Retry busy exact-ID closes outside locks.
+
+Track live roles in the exact-generation revocation map. Count denied decisions including Wills once, and outbound delivery only on BeforeDelivery Unchanged or Replace. Queue-full events are separate diagnostics.

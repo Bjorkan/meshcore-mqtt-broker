@@ -8,7 +8,7 @@ use std::time::Instant;
 pub struct StatusState {
     started_at: Instant,
     instance_id: String,
-    handler: MeshcoreHandler,
+    pub(super) handler: MeshcoreHandler,
     retained: MemoryRetainStorage,
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,

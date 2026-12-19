@@ -135,6 +135,16 @@ impl Ingress {
                 })
         };
         if let Err(reason) = result {
+            self.0.stats.update(|e| {
+                if reason == Refusal::Capacity {
+                    e.capacity += 1;
+                }
+                if c.mode == IngressMode::Observe {
+                    e.simulated += 1;
+                } else if reason == Refusal::Address {
+                    e.address += 1;
+                }
+            });
             tracing::debug!(?reason,mode=?c.mode,"publish quota reached");
             return c.mode == IngressMode::Observe;
         }

@@ -46,6 +46,7 @@ pub(super) async fn proxy_websocket(
     mut upstream: TcpStream,
     client_trailing: Vec<u8>,
     max_message_size: usize,
+    output: crate::stats::Output,
 ) -> io::Result<()> {
     let (mut client_read, mut client_write) = client.split();
     let (mut upstream_read, mut upstream_write) = upstream.split();
@@ -56,7 +57,7 @@ pub(super) async fn proxy_websocket(
             &mut upstream_write,
             max_message_size,
         ) => result.map(|_| ()),
-        result = tokio::io::copy(&mut upstream_read, &mut client_write) => result.map(|_| ()),
+        result = output.copy(&mut upstream_read, &mut client_write) => result,
     }
 }
 

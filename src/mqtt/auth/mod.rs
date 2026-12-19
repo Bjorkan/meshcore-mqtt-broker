@@ -57,14 +57,27 @@ impl AuthService {
         password: &[u8],
         now: i64,
     ) -> Result<Principal, ObserverError> {
+        self.authenticate_with_clock(connection_id, username, password, now)
+            .map(|(principal, _)| principal)
+    }
+    pub(crate) fn authenticate_with_clock(
+        &self,
+        connection_id: &str,
+        username: &str,
+        password: &[u8],
+        now: i64,
+    ) -> Result<(Principal, bool), ObserverError> {
         if let Some(subscriber) = self.config.subscribers.get(username) {
             let policy =
                 self.subscribers
                     .authenticate(connection_id, username, password, subscriber)?;
-            return Ok(Principal::Subscriber {
-                username: username.to_owned(),
-                policy,
-            });
+            return Ok((
+                Principal::Subscriber {
+                    username: username.to_owned(),
+                    policy,
+                },
+                false,
+            ));
         }
 
         let Some(raw_key) = username.strip_prefix("v1_") else {
@@ -129,7 +142,10 @@ impl AuthService {
         // later, at the connection-establishment boundary (after CONNACK
         // transmission), never here. A merely authenticated (pending)
         // handshake must never invalidate a surviving established owner.
-        Ok(Principal::Publisher { public_key })
+        Ok((
+            Principal::Publisher { public_key },
+            claims.iat > now.saturating_add(300),
+        ))
     }
 
     pub fn release(&self, connection_id: &str, username: &str) {

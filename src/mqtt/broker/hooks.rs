@@ -49,6 +49,18 @@ impl MeshcoreHandler {
         }
     }
 
+    pub(crate) fn roles(&self) -> (usize, usize) {
+        let sessions = self.sessions.lock().expect("sessions");
+        let subscribers = sessions.values().filter(|s| s.subscriber).count();
+        (sessions.len() - subscribers, subscribers)
+    }
+    pub(crate) fn subscriber_transport(&self, addr: std::net::SocketAddr) -> bool {
+        self.sessions
+            .lock()
+            .expect("sessions")
+            .iter()
+            .any(|(id, s)| s.subscriber && id.remote_addr == Some(addr))
+    }
     pub fn ingress(&self) -> crate::ingress::Ingress {
         self.ingress.clone()
     }
@@ -80,6 +92,7 @@ impl MeshcoreHandler {
             Type::MessagePublishCheckAcl,
             Type::MessagePublish,
             Type::BeforeDelivery,
+            Type::MessageDropped,
             Type::RetainAuthorize,
             Type::ClientDisconnected,
             Type::SessionTerminated,
@@ -159,6 +172,10 @@ impl MeshcoreHandler {
             self.ingress
                 .remember_publisher(public_key, std::time::Instant::now());
         }
+        self.ingress.stats().update(|e| {
+            e.incoming += 1;
+            e.bytes += changed.payload.len() as u64;
+        });
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)
     }
@@ -279,6 +296,12 @@ impl MeshcoreHandler {
 impl Handler for MeshcoreHandler {
     async fn hook(&self, param: &Parameter, acc: Option<HookResult>) -> ReturnType {
         match param {
+            Parameter::MessageDropped(Some(id), _, _, rmqtt::types::Reason::MessageQueueFull) => {
+                if self.sessions.lock().expect("sessions").contains_key(id) {
+                    self.ingress.stats().update(|e| e.queue_full += 1);
+                }
+                (true, acc)
+            }
             Parameter::ConnectAbandoned(addr) => {
                 self.ingress
                     .record_failure(addr.ip(), std::time::Instant::now());
@@ -316,11 +339,13 @@ impl Handler for MeshcoreHandler {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs() as i64;
-                match self
-                    .auth
-                    .authenticate(&info.id().to_string(), username, password, now)
-                {
-                    Ok(Principal::Publisher { .. })
+                match self.auth.authenticate_with_clock(
+                    &info.id().to_string(),
+                    username,
+                    password,
+                    now,
+                ) {
+                    Ok((Principal::Publisher { .. }, _))
                         if info
                             .last_will()
                             .and_then(|will| will.will_delay_interval())
@@ -333,7 +358,7 @@ impl Handler for MeshcoreHandler {
                             Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
                         )
                     }
-                    Ok(principal) => {
+                    Ok((principal, ahead)) => {
                         let key = match &principal {
                             Principal::Publisher { public_key } => Some(public_key.as_str()),
                             _ => None,
@@ -350,10 +375,16 @@ impl Handler for MeshcoreHandler {
                             self.auth.release(&info.id().to_string(), username);
                             return deny();
                         }
+                        let mut session = revocation::Session::default();
+                        session.subscriber = key.is_none();
                         self.sessions
                             .lock()
                             .expect("sessions")
-                            .insert(info.id().clone(), revocation::Session::default());
+                            .insert(info.id().clone(), session);
+                        self.ingress.stats().update(|e| {
+                            e.logins += 1;
+                            e.ahead += u64::from(ahead);
+                        });
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
                         // ClientEstablished, after successful CONNACK transmission.
@@ -429,6 +460,7 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::MessagePublishCheckAcl(session, publish) => {
                 let Some(principal) = self.principal(session.id.username_ref()) else {
+                    self.ingress.stats().update(|e| e.denied += 1);
                     return (
                         false,
                         Some(HookResult::PublishAclResult(PublishAclResult::rejected(
@@ -449,6 +481,7 @@ impl Handler for MeshcoreHandler {
                         Some(HookResult::PublishAclResult(PublishAclResult::allow())),
                     ),
                     Err(error) => {
+                        self.ingress.stats().update(|e| e.denied += 1);
                         if error.code == crate::mqtt::errors::ObserverErrorCode::PublishRateLimited
                         {
                             return (
@@ -478,6 +511,7 @@ impl Handler for MeshcoreHandler {
                 if matches!(from.typ(), FromType::LastWill) =>
             {
                 let Some(principal) = self.principal(from.id.username_ref()) else {
+                    self.ingress.stats().update(|e| e.denied += 1);
                     let mut denied = (*publish).clone();
                     denied.topic = DENIED_WILL_SINK_TOPIC.into();
                     denied.payload = Bytes::new();
@@ -490,10 +524,16 @@ impl Handler for MeshcoreHandler {
                     }
                     _ => true,
                 };
-                match self.transform_and_forward(&principal, owns, &from.id, publish) {
+                let mut will = (*publish).clone();
+                will.payload = self
+                    .ingress
+                    .stats()
+                    .track(std::mem::take(&mut will.payload));
+                match self.transform_and_forward(&principal, owns, &from.id, &will) {
                     Ok(changed) => (false, Some(HookResult::Publish(changed))),
                     Err(error) => {
                         tracing::warn!(client = %from.id, code = %error.code, topic = ?publish.topic, "last will denied");
+                        self.ingress.stats().update(|e| e.denied += 1);
                         let mut denied = (*publish).clone();
                         denied.topic = DENIED_WILL_SINK_TOPIC.into();
                         denied.payload = Bytes::new();
@@ -507,6 +547,10 @@ impl Handler for MeshcoreHandler {
                 // No ownership decision or integration side effect is allowed here.
                 // Leave an unparseable topic intact for ACL to reject with its code.
                 let mut changed = (*publish).clone();
+                changed.payload = self
+                    .ingress
+                    .stats()
+                    .track(std::mem::take(&mut changed.payload));
                 changed.retain = false;
                 changed.retained_clear = false;
                 if crate::config::valid_topic_text(publish.topic.as_ref())
@@ -523,6 +567,12 @@ impl Handler for MeshcoreHandler {
                 } else {
                     self.delivery_decision(&session.id, from, publish)
                 };
+                if matches!(
+                    decision,
+                    DeliveryDecision::Unchanged | DeliveryDecision::Replace(_)
+                ) {
+                    self.ingress.stats().update(|e| e.outgoing += 1);
+                }
                 (false, Some(HookResult::Delivery(decision)))
             }
             Parameter::RetainAuthorize(id, from, publish) => {
