@@ -157,3 +157,19 @@ Every restart clears history. Measure the largest shared fleet before enforcemen
 ### Failed authentication
 
 The default ingress.failed_logins_per_minute of 10 opens a hold of ingress.failed_login_block_seconds (300) on the tenth failure within 60 seconds of the first. Set the threshold to 0 to disable. Enforcement rejects new WebSocket upgrades with 429 and rechecks at CONNECT. A successful login does not clear other failures behind a NAT. Established peers remain connected. Credential errors and abandoned upgrades count once. Invalid HTTP, overload, quotas and shutdown are exempt. The fixed window table holds at most 16,384 address groups. While it is full, failures from addresses without a record are not counted; a full table never refuses an address.
+
+### Live blocklist
+
+Set ingress.blocklist_path to /run/meshcore-policy/blocked.txt and enable the read-only directory mount in compose.yaml.example. Make the directory traversable and the file readable by UID/GID 65532. An empty path disables loading. A configured file must be a readable regular file at startup. The broker checks every minute even in off mode. HTTP status remains available.
+
+Use UTF-8, one rule per line. Blank lines and comments starting with # are ignored. Keys use 64 hexadecimal digits in either case. IP rules use full addresses or CIDR, including intentional /0 networks. IPv4-mapped hosts match native IPv4.
+
+~~~text
+# Example rules
+192.0.2.14
+198.51.100.0/25
+2001:db8:42::/48
+0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF
+~~~
+
+Limit files to 1 MiB, 10,000 rules and 512 bytes per line. Write a temporary file in the same directory and rename it over the live file atomically. Invalid or missing replacements leave the last valid rules active. For rollback restore a saved copy with the same rename procedure, or install a valid empty file to clear all rules. Never delete the only valid file before restart. Matching connections close and must authenticate again after removal. Displaced owners are never restored.

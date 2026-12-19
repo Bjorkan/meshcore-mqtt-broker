@@ -49,7 +49,7 @@ impl Ingress {
         held && c.mode == IngressMode::Enforce
     }
     pub(crate) fn record_failure(&self, ip: IpAddr, now: Instant) {
-        if self.0.stopping.load(Ordering::Acquire) {
+        if self.rules().ip(ip) || self.0.stopping.load(Ordering::Acquire) {
             return;
         }
         let c = &self.0.config;

@@ -50,18 +50,29 @@ pub async fn handle_frontend_connection(
 
     if method == "GET" && is_websocket_upgrade(request) {
         let source = forwarded_source(request, transport_peer, &trusted_proxies);
+        let mut rules = ingress.changes();
+        if rules.borrow().ip(source.ip()) {
+            return write_response(&mut client, "403 Forbidden", b"", &[]).await;
+        }
         let Some(_permit) = ingress.admit(source.ip()) else {
             return write_response(&mut client, "429 Too Many Requests", b"", &[]).await;
         };
-        let mut upstream = TcpStream::connect(internal_mqtt).await?;
-        upstream
-            .write_all(proxy_protocol_line(source, external_local).as_bytes())
-            .await?;
-        upstream.write_all(&header).await?;
-        let (response, upstream_trailing) = read_header(&mut upstream).await?;
-        client.write_all(&response).await?;
-        client.write_all(&upstream_trailing).await?;
-        return proxy_websocket(client, upstream, client_trailing, ws_max_payload_bytes).await;
+        let transport = async {
+            let mut upstream = TcpStream::connect(internal_mqtt).await?;
+            upstream
+                .write_all(proxy_protocol_line(source, external_local).as_bytes())
+                .await?;
+            upstream.write_all(&header).await?;
+            let (response, upstream_trailing) = read_header(&mut upstream).await?;
+            client.write_all(&response).await?;
+            client.write_all(&upstream_trailing).await?;
+            proxy_websocket(client, upstream, client_trailing, ws_max_payload_bytes).await
+        };
+        return tokio::select! {
+            biased;
+            _=rules.wait_for(|r|r.ip(source.ip()))=>Ok(()),
+            result=transport=>result
+        };
     }
 
     write_response(&mut client, "404 Not Found", b"", &[]).await

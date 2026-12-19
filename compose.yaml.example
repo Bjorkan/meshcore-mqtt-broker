@@ -16,7 +16,9 @@ services:
       options:
         max-size: "50m"
         max-file: "3"
-    # Stateless: the config file is the ONLY mount, strictly read-only.
+    # Stateless: all mounts are strictly read-only.
     # No volumes, no /data, nothing is persisted.
     volumes:
+      # Optional when ingress.blocklist_path is /run/meshcore-policy/blocked.txt
+      # - ./policy:/run/meshcore-policy:ro
       - ./config.yaml:/run/configs/meshcore-mqtt-broker-config.yaml:ro

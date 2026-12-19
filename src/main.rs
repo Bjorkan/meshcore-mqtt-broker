@@ -49,7 +49,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error>> {
-    let frontend = TcpListener::bind(config.listener).await?;
     let (internal_reservation, internal_addr) = reserve_loopback_address()?;
     let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
     let scx = ServerContext::new().build().await;
@@ -64,6 +63,13 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
 
     let retained = MemoryRetainStorage::new(scx.clone());
     retained.install().await;
+    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers);
+    if !config.ingress.blocklist_path.is_empty() {
+        handler
+            .reload_blocklist(std::path::Path::new(&config.ingress.blocklist_path))
+            .await?;
+    }
+    let frontend = TcpListener::bind(config.listener).await?;
     let target = TargetBridge::start(config.target_mqtt.clone(), instance_id.clone())
         .map_err(std::io::Error::other)?;
     let meshcore_io = match MeshcoreIoRuntime::start(config.meshcore_io.clone()) {
@@ -75,8 +81,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
             return Err(error.into());
         }
     };
-    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers)
-        .with_integrations(target.clone(), meshcore_io.clone());
+    let handler = handler.with_integrations(target.clone(), meshcore_io.clone());
     let ingress = handler.ingress();
     let _registration = handler.register().await;
     let heartbeat_task = HeartbeatPublisher::spawn(scx.clone());
@@ -113,6 +118,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let mut mqtt_task = tokio::spawn(server.run());
     let mut connections = JoinSet::new();
     let frontend_slots = Arc::new(Semaphore::new(MAX_FRONTEND_CONNECTIONS));
+    let maintenance = handler.maintain_blocklist();
+    tokio::pin!(maintenance);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
@@ -125,6 +132,10 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let mut mqtt_task_completed = false;
     loop {
         tokio::select! {
+            ()=&mut maintenance=>{
+                run_error=Some(std::io::Error::other("blocklist maintenance stopped"));
+                break;
+            }
             signal = &mut shutdown => {
                 if let Err(error) = signal {
                     run_error = Some(std::io::Error::other(error));

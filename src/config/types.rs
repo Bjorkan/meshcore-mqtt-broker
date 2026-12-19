@@ -134,6 +134,10 @@ impl IpNetwork {
         self.prefix_len == 0
     }
 
+    pub(crate) fn parts(&self) -> (IpAddr, u8) {
+        (self.address, self.prefix_len)
+    }
+
     pub fn contains(&self, candidate: IpAddr) -> bool {
         match (self.address, candidate) {
             (IpAddr::V4(network), IpAddr::V4(candidate)) => {

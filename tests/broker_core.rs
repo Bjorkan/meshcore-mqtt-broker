@@ -4722,3 +4722,60 @@ async fn abandoned_upgrades_use_the_verified_source_once() {
     assert_eq!(read_packet(&mut s).await, [0x20, 2, 0, 0]);
     tasks.shutdown().await;
 }
+
+#[tokio::test]
+async fn blocklist_reload_revokes_live_keys_and_keeps_last_good_rules() {
+    let cfg = meshcore_mqtt_broker::config::IngressConfig {
+        mode: meshcore_mqtt_broker::config::IngressMode::Off,
+        ..Default::default()
+    };
+    let broker = start_listener(None, None, None, None, 4096, cfg, false).await;
+    let (key, token) = observer_with_seed(1);
+    let a = format!("v1_{key}");
+    let mut peer = connect(broker.port, "live", &a, &token).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocked");
+    std::fs::write(&path, key.to_ascii_lowercase()).unwrap();
+    broker.handler.reload_blocklist(&path).await.unwrap();
+    assert_socket_closed(&mut peer, "key revoked").await;
+    std::fs::write(&path, "bad rule").unwrap();
+    assert!(broker.handler.reload_blocklist(&path).await.is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(broker.handler.reload_blocklist(&path).await.is_err());
+    let (_, ack) = refused_observer_attempt(broker.port, true, "later", &a, &token).await;
+    assert_eq!(ack[3], 0x87);
+    let empty = dir.path().join("next");
+    std::fs::write(&empty, "").unwrap();
+    std::fs::rename(empty, &path).unwrap();
+    broker.handler.reload_blocklist(&path).await.unwrap();
+    let _next = connect(broker.port, "live", &a, &token).await;
+}
+
+#[tokio::test]
+async fn blocklist_cancels_idle_and_subscriber_transports_by_host() {
+    let broker = start_listener(None, None, None, None, 4096, Default::default(), true).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    let ip = "2001:db8::1";
+    let mut idle = forwarded_socket(&broker, ip, true, &mut tasks).await;
+    let mut sub = forwarded_socket(&broker, ip, true, &mut tasks).await;
+    sub.send(Message::Binary(
+        mqtt_connect("read", "full", &broker.password).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read_packet(&mut sub).await, [0x20, 2, 0, 0]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocked");
+    std::fs::write(&path, ip).unwrap();
+    broker.handler.reload_blocklist(&path).await.unwrap();
+    assert_socket_closed(&mut idle, "idle").await;
+    assert_socket_closed(&mut sub, "subscriber").await;
+    assert_eq!(
+        try_forwarded_socket(&broker, ip, true, &mut tasks)
+            .await
+            .err(),
+        Some(403)
+    );
+    let _other = forwarded_socket(&broker, "2001:db8::2", true, &mut tasks).await;
+    tasks.shutdown().await;
+}
