@@ -27,6 +27,7 @@ impl<K> Default for Buckets<K> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
+    Address,
     Key,
 }
 
@@ -73,11 +74,12 @@ impl<K: Ord + Copy> Buckets<K> {
 
 #[derive(Default)]
 pub(super) struct Budgets {
+    addresses: Buckets<std::net::IpAddr>,
     keys: Buckets<[u8; 32]>,
 }
 
 impl Ingress {
-    pub(crate) fn spend_publish(&self, key: &str, now: Instant) -> bool {
+    pub(crate) fn spend_publish(&self, ip: std::net::IpAddr, key: &str, now: Instant) -> bool {
         let c = &self.0.config;
         if c.mode == IngressMode::Off {
             return true;
@@ -88,15 +90,29 @@ impl Ingress {
         }
         let (result, evicted) = {
             let mut budgets = self.0.publish.lock().expect("publication budgets");
-            let result = budgets.keys.spend(
-                bytes,
-                c.publish_rate_per_key,
-                c.publish_burst_per_key,
-                65_536,
-                now,
-                Refusal::Key,
-            );
-            (result, std::mem::take(&mut budgets.keys.evicted))
+            let result = budgets
+                .addresses
+                .spend(
+                    super::group(ip),
+                    c.publish_rate_per_ip,
+                    c.publish_burst_per_ip,
+                    16_384,
+                    now,
+                    Refusal::Address,
+                )
+                .and_then(|()| {
+                    budgets.keys.spend(
+                        bytes,
+                        c.publish_rate_per_key,
+                        c.publish_burst_per_key,
+                        65_536,
+                        now,
+                        Refusal::Key,
+                    )
+                });
+            let evicted = std::mem::take(&mut budgets.addresses.evicted)
+                + std::mem::take(&mut budgets.keys.evicted);
+            (result, evicted)
         };
         if evicted > 0 {
             tracing::debug!(evicted, "publication budget capacity reached");
@@ -114,6 +130,22 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn address_is_spent_first_even_when_key_is_empty() {
+        let t = Instant::now();
+        let ingress = Ingress::new(crate::config::IngressConfig {
+            mode: IngressMode::Enforce,
+            publish_burst_per_ip: 2,
+            publish_burst_per_key: 1,
+            ..Default::default()
+        });
+        let send = |ip: &str, k: &str| ingress.spend_publish(ip.parse().unwrap(), &k.repeat(64), t);
+        assert!(send("2001:db8::1", "a"));
+        assert!(!send("2001:db8::2", "a"));
+        assert!(!send("2001:db8::3", "b"));
+        assert!(send("2001:db8:1::1", "b"));
+        assert!(!send("192.0.2.1", "b"));
+    }
     #[test]
     fn fractional_credit_capacity_and_idle_pruning() {
         let t = Instant::now();
@@ -169,5 +201,30 @@ mod tests {
         assert_eq!(b.evicted, 10_000 - 128);
         assert_eq!(b.spend(10_001, 0, 2, 128, later, Refusal::Key), Ok(()));
         assert!(!b.entries.contains_key(&10_001));
+    }
+
+    #[test]
+    fn concurrent_keys_share_one_address_burst() {
+        let gate = Ingress::new(crate::config::IngressConfig {
+            mode: IngressMode::Enforce,
+            publish_burst_per_ip: 4,
+            publish_rate_per_key: 0,
+            ..Default::default()
+        });
+        let ip = "192.0.2.1".parse().unwrap();
+        let now = Instant::now();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0u8..16)
+                .map(|i| {
+                    let gate = &gate;
+                    scope.spawn(move || gate.spend_publish(ip, &hex::encode([i; 32]), now))
+                })
+                .collect();
+            let accepted = jobs.into_iter().map(|j| j.join().unwrap()).filter(|ok| *ok);
+            assert_eq!(accepted.count(), 4);
+        });
+        let budgets = gate.0.publish.lock().unwrap();
+        assert_eq!(budgets.addresses.entries.len(), 1);
+        assert!(budgets.keys.entries.is_empty());
     }
 }
