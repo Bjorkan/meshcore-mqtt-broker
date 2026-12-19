@@ -49,13 +49,19 @@ pub(super) fn verify_token(
         .ok_or_else(|| {
             ObserverError::new(Code::AuthInvalidToken, "Auth token payload is invalid.")
         })?;
-    if claims.public_key.eq_ignore_ascii_case(expected_key)
-        && (claims.iat <= 0 || claims.exp.is_some_and(|exp| now > exp || exp < claims.iat))
-    {
-        return Err(ObserverError::new(
-            Code::AuthStaleToken,
-            "Invalid issue time or expiry.",
-        ));
+    if claims.public_key.eq_ignore_ascii_case(expected_key) {
+        if claims.exp.is_some_and(|exp| now > exp) {
+            return Err(ObserverError::new(
+                Code::AuthStaleToken,
+                "Auth token is expired.",
+            ));
+        }
+        if claims.iat <= 0 || claims.exp.is_some_and(|exp| exp < claims.iat) {
+            return Err(ObserverError::new(
+                Code::AuthStaleToken,
+                "Invalid issue time or expiry.",
+            ));
+        }
     }
     if header.alg != "Ed25519"
         || header.typ != "JWT"

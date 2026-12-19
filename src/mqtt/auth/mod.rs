@@ -223,14 +223,17 @@ mod tests {
     }
 
     fn observer_token_with_claims(iat: i64, exp: Option<i64>) -> (String, String) {
+        let expiration = exp.map_or_else(String::new, |value| format!(",\"exp\":{value}"));
+        signed_observer_token(&format!(r#""iat":{iat}{expiration}"#))
+    }
+
+    /// Sign `{"publicKey":…,<claims>,"aud":"aud"}` with the fixed test key.
+    fn signed_observer_token(claims: &str) -> (String, String) {
         let signing_key = SigningKey::from_bytes(&[7; 32]);
         let public_key = hex::encode_upper(signing_key.verifying_key().to_bytes());
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
-        let expiration = exp.map_or_else(String::new, |value| format!(",\"exp\":{value}"));
-        let payload = URL_SAFE_NO_PAD.encode(
-            format!(r#"{{"publicKey":"{public_key}","iat":{iat}{expiration},"aud":"aud"}}"#)
-                .as_bytes(),
-        );
+        let payload = URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"publicKey":"{public_key}",{claims},"aud":"aud"}}"#).as_bytes());
         let input = format!("{header}.{payload}");
         let signature = signing_key.sign(input.as_bytes());
         (
@@ -383,6 +386,46 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.message.contains("4096"), len > 4096);
         }
+    }
+
+    #[test]
+    fn valid_token_at_size_limit_passes_and_one_byte_more_fails() {
+        // Pad an unknown claim until the complete signed token has the target
+        // length. Unpadded base64url never produces lengths of 1 mod 4, so
+        // search every padding size and require both boundaries to be found.
+        let sized = |target: usize| {
+            (0..4096)
+                .map(|n| signed_observer_token(&format!(r#""iat":1000,"pad":"{}""#, "x".repeat(n))))
+                .find(|(_, token)| token.len() == target)
+                .unwrap_or_else(|| panic!("no padding produces a {target}-byte token"))
+        };
+        let auth = AuthService::new(config());
+        let (key, token) = sized(4096);
+        assert!(
+            auth.authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
+                .is_ok()
+        );
+        let (key, token) = sized(4097);
+        let err = auth
+            .authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
+            .unwrap_err();
+        assert_eq!(err.code, Code::AuthInvalidToken);
+        assert!(err.message.contains("4096"));
+    }
+
+    #[test]
+    fn explicit_null_expiry_is_rejected_but_omission_is_allowed() {
+        let auth = AuthService::new(config());
+        let (key, token) = signed_observer_token(r#""iat":1000,"exp":null"#);
+        let err = auth
+            .authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
+            .unwrap_err();
+        assert_eq!(err.code, Code::AuthInvalidToken);
+        let (key, token) = signed_observer_token(r#""iat":1000"#);
+        assert!(
+            auth.authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
+                .is_ok()
+        );
     }
 
     #[test]
