@@ -48,10 +48,8 @@ pub fn ordinary_filter(s: &str) -> bool {
 }
 
 fn compile_filter(s: &str) -> Result<Topic, ConfigError> {
-    let valid = !s.is_empty()
-        && s.len() <= usize::from(u16::MAX)
+    let valid = super::valid_topic_text(s)
         && topic_levels(s) <= MAX_TOPIC_LEVELS
-        && !s.contains('\0')
         && !matches!(
             s.split('/').next(),
             Some("$share" | "$queue" | "$limit" | "$exclusive")
@@ -299,7 +297,10 @@ mod tests {
         for f in ["", "a#", "a/#/b", "+x", "a/\0", "$share/g/#", "$queue/#"] {
             assert!(compile_filter(f).is_err(), "{f}");
         }
-        assert!(ordinary_filter(&"a".repeat(65535)));
+        assert!(ordinary_filter(&"é".repeat(128)));
+        assert!(!ordinary_filter(&format!("{}a", "é".repeat(128))));
+        assert!(!ordinary_filter("meshcore/\n/#"));
+        assert!(!ordinary_filter(&"a".repeat(65535)));
         assert!(!ordinary_filter(&"a".repeat(65536)));
     }
 

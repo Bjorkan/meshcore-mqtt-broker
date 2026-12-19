@@ -604,6 +604,24 @@ mod tests {
     }
 
     #[test]
+    fn extension_names_are_checked_in_bytes_before_trimming() {
+        let cfg = config();
+        let data = format!(r#"{{"origin_id":"{KEY}"}}"#);
+        let prefix = format!("meshcore/STO/{KEY}/");
+        let exact = format!("{prefix}{}", "x".repeat(256 - prefix.len()));
+        assert!(authorize_publish(&cfg, &publisher(), true, &exact, data.as_bytes()).is_ok());
+        for bad in [
+            format!("{exact}x"),
+            format!("meshcore/\tSTO/{KEY}/status"),
+            format!("{prefix}x\u{85}"),
+            format!("{prefix}x\u{7f}"),
+        ] {
+            assert!(parse_meshcore_topic(&bad).is_none());
+            assert!(authorize_publish(&cfg, &publisher(), true, &bad, data.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn payload_limits_accept_exact_boundary_and_reject_one_byte_more() {
         let config = config();
         for (subtopic, limit) in [

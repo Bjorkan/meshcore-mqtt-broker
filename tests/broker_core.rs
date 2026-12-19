@@ -2524,6 +2524,8 @@ async fn topic_depth_and_subscription_limits_are_enforced() {
     assert_eq!(subscribe(&mut probe, 3, &depth(2000)).await, 0x80);
     assert_eq!(subscribe(&mut probe, 4, "meshcore/#").await, 0);
 
+    assert_eq!(subscribe(&mut probe, 5, &"é".repeat(128)).await, 0);
+    assert_eq!(subscribe(&mut probe, 6, &"x".repeat(257)).await, 0x80);
     // Topic depth is enforced on the publish path for both MQTT versions.
     // Every message below is an otherwise valid retained observer
     // publication; only the topic depth differs between the two cases.
@@ -2551,6 +2553,10 @@ async fn topic_depth_and_subscription_limits_are_enforced() {
         assert_eq!(meshcore_mqtt_broker::config::topic_levels(&accepted), 32);
         assert_eq!(meshcore_mqtt_broker::config::topic_levels(&rejected), 33);
         let payload = |id: u8| format!(r#"{{"origin_id":"{public_key}","id":{id}}}"#);
+        let too_long = format!("meshcore/STO/{public_key}/{}", "x".repeat(179));
+        assert_eq!(too_long.len(), 257);
+        publish_observer(&mut observer, v5, &too_long, payload(0).as_bytes()).await;
+        assert_no_packet(&mut probe).await;
         // Exactly 32 levels: accepted and delivered live, never retained.
         if v5 {
             publish_v5(&mut observer, &accepted, payload(1).as_bytes(), true).await;
