@@ -18,3 +18,5 @@ This directory owns the shared plaintext listener in front of RMQTT. Follow
   and do not add a second public listener.
 
 The status response includes aggregate retained usage and rejection counts, derived from the same authoritative retained store. Acquire its async snapshot without holding other locks; never expose retained topic names, keys or contents.
+
+Reserve ingress capacity for the effective client address before opening a loopback WebSocket. Keep its permit through transport close. HTTP status remains outside this quota.

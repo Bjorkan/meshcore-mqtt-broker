@@ -27,3 +27,5 @@ overrides and builds the validated runtime configuration. Follow
 Remote plaintext integration URLs require an explicit `allow_insecure_transport` override; localhost and literal loopback are allowed for tests. Target MQTT public-extension export is opt-in.
 
 Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.
+
+Resolve ingress overrides and limits in ingress.rs. Keep state outside Config.

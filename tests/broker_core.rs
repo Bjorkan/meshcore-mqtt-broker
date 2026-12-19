@@ -114,6 +114,7 @@ async fn start_broker_inner(
         broker_name: "integration".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
+        ingress: Default::default(),
         max_iat_ahead_seconds: 0,
         token_max_lifetime_seconds: 604_800,
         subscribers,
