@@ -1,6 +1,8 @@
 mod document;
 mod environment;
 mod iata;
+mod ingress;
+pub use ingress::{IngressConfig, IngressMode};
 mod policies;
 mod redaction;
 pub use policies::AccessPolicy;
@@ -285,6 +287,7 @@ impl Config {
             json_publish_max_bytes,
             broker_name,
             expected_audience,
+            ingress: doc.ingress.resolve()?,
             token_max_age_seconds,
             require_exp: env_bool(&["auth", "require_exp"])?.unwrap_or(doc.auth.require_exp),
             max_iat_ahead_seconds: env_string(&["auth", "max_iat_ahead_seconds"])

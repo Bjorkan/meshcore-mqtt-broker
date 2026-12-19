@@ -14,6 +14,7 @@ pub async fn handle_frontend_connection(
     status: StatusState,
     ws_max_payload_bytes: usize,
     trusted_proxies: Arc<[IpNetwork]>,
+    ingress: crate::ingress::Ingress,
 ) -> io::Result<()> {
     let transport_peer = client.peer_addr()?;
     let external_local = client.local_addr()?;
@@ -49,6 +50,9 @@ pub async fn handle_frontend_connection(
 
     if method == "GET" && is_websocket_upgrade(request) {
         let source = forwarded_source(request, transport_peer, &trusted_proxies);
+        let Some(_permit) = ingress.admit(source.ip()) else {
+            return write_response(&mut client, "429 Too Many Requests", b"", &[]).await;
+        };
         let mut upstream = TcpStream::connect(internal_mqtt).await?;
         upstream
             .write_all(proxy_protocol_line(source, external_local).as_bytes())
