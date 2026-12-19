@@ -335,6 +335,7 @@ async fn listen_ws(scx: ServerContext, l: &Listener, lid: ListenerId) {
                         }
                     };
 
+                    let source = stream.remote_addr;
                     match stream.mqtt().await {
                         Ok(MqttStream::V3(s)) => {
                             if let Err(e) = v3::process(scx.clone(), s, lid).await {
@@ -347,6 +348,7 @@ async fn listen_ws(scx: ServerContext, l: &Listener, lid: ListenerId) {
                             }
                         }
                         Err(e) => {
+                            scx.extends.hook_mgr().connect_abandoned(source).await;
                             log::info!("MQTT/WS version detection failed: {e}, from: {remote_addr}");
                         }
                     }

@@ -2064,3 +2064,106 @@
          }
          MessageExpiryCheckResult::Expiry
      }
+--- a/rmqtt-0.24.0/src/hook.rs
++++ b/vendor/rmqtt/src/hook.rs
+@@ -139,6 +139,9 @@
+     /// in the CONNACK response to the client.
+     async fn client_connect(&self, connect_info: &ConnectInfo) -> Option<UserProperties>;
+ 
++    /// Transport ended before an identified handshake. No local overload refusals.
++    async fn connect_abandoned(&self, _addr: std::net::SocketAddr) {}
++
+     /// Release any admission reservations if the handshake fails.
+     async fn handshake_failed(&self, _id: &Id) {}
+ 
+@@ -408,6 +411,7 @@
+ 
+     /// An identified connection failed to complete its handshake.
+     HandshakeFailed,
++    ConnectAbandoned,
+     /// Authenticate a connecting client.
+     ClientAuthenticate,
+     /// Credential verification succeeded but the session is not established
+@@ -476,6 +480,7 @@
+             "session_subscribed" => Type::SessionSubscribed,
+             "session_unsubscribed" => Type::SessionUnsubscribed,
+ 
++            "connect_abandoned" => Type::ConnectAbandoned,
+             "handshake_failed" => Type::HandshakeFailed,
+             "client_authenticate" => Type::ClientAuthenticate,
+             "post_authenticate" => Type::PostAuthenticate,
+@@ -540,6 +545,7 @@
+     ClientConnack(&'a ConnectInfo, &'a ConnectAckReason),
+     /// An identified connection failed to complete its handshake.
+     HandshakeFailed(&'a Id),
++    ConnectAbandoned(std::net::SocketAddr),
+     /// Authentication request.
+     ClientAuthenticate(&'a ConnectInfo),
+     /// Verified credentials for a handshake that has not established a
+@@ -601,6 +607,7 @@
+             Parameter::SessionSubscribed(_, _) => Type::SessionSubscribed,
+             Parameter::SessionUnsubscribed(_, _) => Type::SessionUnsubscribed,
+ 
++            Parameter::ConnectAbandoned(_) => Type::ConnectAbandoned,
+             Parameter::HandshakeFailed(_) => Type::HandshakeFailed,
+             Parameter::ClientAuthenticate(_) => Type::ClientAuthenticate,
+             Parameter::PostAuthenticate(_) => Type::PostAuthenticate,
+@@ -864,6 +871,10 @@
+         (ok(), false, None)
+     }
+ 
++    async fn connect_abandoned(&self, addr: std::net::SocketAddr) {
++        self.exec(Type::ConnectAbandoned, Parameter::ConnectAbandoned(addr)).await;
++    }
++
+     async fn handshake_failed(&self, id: &Id) {
+         self.exec(Type::HandshakeFailed, Parameter::HandshakeFailed(id)).await;
+     }
+--- a/rmqtt-0.24.0/src/server.rs
++++ b/vendor/rmqtt/src/server.rs
+@@ -335,6 +335,7 @@
+                         }
+                     };
+ 
++                    let source = stream.remote_addr;
+                     match stream.mqtt().await {
+                         Ok(MqttStream::V3(s)) => {
+                             if let Err(e) = v3::process(scx.clone(), s, lid).await {
+@@ -347,6 +348,7 @@
+                             }
+                         }
+                         Err(e) => {
++                            scx.extends.hook_mgr().connect_abandoned(source).await;
+                             log::info!("MQTT/WS version detection failed: {e}, from: {remote_addr}");
+                         }
+                     }
+--- a/rmqtt-0.24.0/src/v3.rs
++++ b/vendor/rmqtt/src/v3.rs
+@@ -120,7 +120,11 @@
+         ));
+     }
+ 
+-    let mut c = sink.recv_connect(sink.cfg.handshake_timeout).await.map_err(|e| {
++    let received = sink.recv_connect(sink.cfg.handshake_timeout).await;
++    if received.is_err() {
++        scx.extends.hook_mgr().connect_abandoned(sink.remote_addr).await;
++    }
++    let mut c = received.map_err(|e| {
+         if invalid_client_id(&e) {
+             // [MQTT-3.1.3-6] An empty ClientId with CleanSession = 0 must be
+             // rejected with CONNACK return code 0x02 (Identifier Rejected).
+--- a/rmqtt-0.24.0/src/v5.rs
++++ b/vendor/rmqtt/src/v5.rs
+@@ -136,7 +136,11 @@
+         ));
+     }
+ 
+-    let mut c = sink.recv_connect(sink.cfg.handshake_timeout).await.map_err(|e| {
++    let received = sink.recv_connect(sink.cfg.handshake_timeout).await;
++    if received.is_err() {
++        scx.extends.hook_mgr().connect_abandoned(sink.remote_addr).await;
++    }
++    let mut c = received.map_err(|e| {
+         if invalid_client_id(&e) {
+             // [MQTT-3.1.3-8] An empty ClientId with CleanStart = 0 must be
+             // rejected with CONNACK reason 0x85 (Client Identifier not valid).

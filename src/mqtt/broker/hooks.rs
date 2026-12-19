@@ -71,6 +71,7 @@ impl MeshcoreHandler {
             Type::ClientAuthenticate,
             Type::ClientEstablished,
             Type::HandshakeFailed,
+            Type::ConnectAbandoned,
             Type::ClientSubscribeCheckAcl,
             Type::MessagePublishCheckAcl,
             Type::MessagePublish,
@@ -259,6 +260,11 @@ impl MeshcoreHandler {
 impl Handler for MeshcoreHandler {
     async fn hook(&self, param: &Parameter, acc: Option<HookResult>) -> ReturnType {
         match param {
+            Parameter::ConnectAbandoned(addr) => {
+                self.ingress
+                    .record_failure(addr.ip(), std::time::Instant::now());
+                (true, acc)
+            }
             Parameter::ClientAuthenticate(info) => {
                 let username = info.username().map(AsRef::as_ref).unwrap_or_default();
                 let deny = || {
@@ -330,6 +336,12 @@ impl Handler for MeshcoreHandler {
                         )
                     }
                     Err(error) => {
+                        if error.code
+                            != crate::mqtt::errors::ObserverErrorCode::SubscriberConnectionLimit
+                        {
+                            self.ingress
+                                .record_failure(addr.ip(), std::time::Instant::now());
+                        }
                         tracing::warn!(client = %info.id(), code = %error.code, detail = %error.message, "authentication denied");
                         (
                             false,

@@ -182,6 +182,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
         }
     }
 
+    ingress.stop();
     tracing::info!("shutdown: stopping listener and MQTT sessions");
     drop(frontend);
     heartbeat_task.abort();

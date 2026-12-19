@@ -59,6 +59,9 @@ impl Ingress {
         now: Instant,
         commit: bool,
     ) -> bool {
+        if self.held(ip, now) {
+            return false;
+        }
         let cfg = &self.0.config;
         let Some(key) = key else { return true };
         if cfg.mode == IngressMode::Off || cfg.new_keys_per_ip_per_hour == 0 {

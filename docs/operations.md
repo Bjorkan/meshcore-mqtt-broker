@@ -153,3 +153,7 @@ The 4096 total-session limit includes offline sessions. RMQTT's per-session mail
 Set ingress.new_keys_per_ip_per_hour to 20 by default, or 0 to disable. The first verified admission of an unfamiliar key starts its hour. Reconnecting does not extend it. Accepted JSON, including status Wills, makes a key familiar across addresses for seven idle days. Serial responses and commands do not count. The oldest of 65,536 recent keys is evicted first. At 16,384 registration address groups or 65,536 pairs, enforce mode refuses new state only.
 
 Every restart clears history. Measure the largest shared fleet before enforcement. A cold start with 25 keys behind one NAT and a limit of 20 leaves five waiting up to an hour. Use observe mode while sizing the threshold.
+
+### Failed authentication
+
+The default ingress.failed_logins_per_minute of 10 opens a hold of ingress.failed_login_block_seconds (300) on the tenth failure within 60 seconds of the first. Set the threshold to 0 to disable. Enforcement rejects new WebSocket upgrades with 429 and rechecks at CONNECT. A successful login does not clear other failures behind a NAT. Established peers remain connected. Credential errors and abandoned upgrades count once. Invalid HTTP, overload, quotas and shutdown are exempt. The fixed window table holds at most 16,384 address groups. While it is full, failures from addresses without a record are not counted; a full table never refuses an address.
