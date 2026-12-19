@@ -57,7 +57,7 @@ Observers use username `v1_<64-hex-public-key>` and the signed token as MQTT pas
 
 Use firmware-generated credentials or compatible clients; never share private keys or live tokens. Ownership activation follows successful CONNACK transmission, not credential verification.
 
-The embedded engine handles QoS (Quality of Service) 0, 1 and 2. A persistent MQTT session can resume only under the same exact authenticated username, including observer-key spelling. If another username reuses the client ID, the broker discards the old subscriptions, queued messages and inflight packets and returns Session Present false. The prior connection can still be disconnected. Use distinct client IDs. All session state is held in RAM and lost on restart.
+The embedded engine handles QoS (Quality of Service) 0, 1 and 2. A persistent MQTT session can resume only under the same exact authenticated username, including observer-key spelling. A live temporary session (MQTT 3.1.1 Clean Session=1, or MQTT 5 Session Expiry Interval 0) ends when it is taken over: the replacement gets Session Present=0 and inherits no subscriptions, queued messages or inflight packets. If another username reuses the client ID, the broker discards the old subscriptions, queued messages and inflight packets and returns Session Present false. The prior connection can still be disconnected. Use distinct client IDs. All session state is held in RAM and lost on restart.
 
 ## Topics
 

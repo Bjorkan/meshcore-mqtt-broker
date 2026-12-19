@@ -50,4 +50,6 @@ Inbound QoS 2 packet identifiers awaiting PUBREL are kept with the session objec
 
 MQTT 5 Message Expiry discards only publications whose onward delivery has not started. A retransmission of a PUBLISH already sent to the recipient (QoS 1 before PUBACK, QoS 2 before PUBREC) is still sent after expiry, with DUP, the original packet identifier and a one-second expiry, so the exchange can complete; per-recipient delivery checks still apply.
 
+Client takeover transfers the previous session's state only when that session was persistent. A live temporary session (MQTT 3.1.1 Clean Session=1, or MQTT 5 Session Expiry Interval 0) is discarded, so the replacement gets Session Present=0 even when it asks to resume.
+
 The optional Linux process CPU gauge uses rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), already in Cargo.lock.

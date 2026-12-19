@@ -268,9 +268,18 @@ async fn _handshake(
         Ok(entry) => entry,
     };
 
-    // Kick out the current session, if it exists
+    // Kick out the current session, if it exists. Its state transfers only
+    // when the new connection asks to resume, the username matches, and the
+    // previous session was persistent: a temporary one ends with its
+    // connection even when it is taken over.
+    let previous = entry.session();
+    let previous_temporary = match &previous {
+        Some(previous) => previous.is_temporary().await,
+        None => false,
+    };
     let clean_session = connect_info.clean_start()
-        || entry.session().is_some_and(|previous| previous.id.username != id.username);
+        || previous_temporary
+        || previous.is_some_and(|previous| previous.id.username != id.username);
     let (session_present, _has_offline_session, offline_info) =
         match entry.kick(clean_session, clean_session, false).await {
             Err(e) => {

@@ -2263,6 +2263,22 @@ async fn _send_subscribe_messages(
 }
 
 impl Session {
+    /// Whether this session ends as soon as its connection closes: MQTT 3.1.1
+    /// Clean Session=1, or an MQTT 5 Session Expiry Interval of zero. Such a
+    /// session must never be handed to a client that asks to resume
+    /// (MQTT 3.1.1 §3.1.2.4, MQTT 5 §3.1.2.11.2). Unknown state counts as
+    /// temporary, so nothing is transferred by mistake.
+    #[inline]
+    pub async fn is_temporary(&self) -> bool {
+        match self.connect_info().await {
+            Ok(info) => match info.as_ref() {
+                ConnectInfo::V3(_, connect) => connect.clean_session,
+                ConnectInfo::V5(..) => self.fitter.session_expiry_interval(None).is_zero(),
+            },
+            Err(_) => true,
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
