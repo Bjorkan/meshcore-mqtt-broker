@@ -91,6 +91,25 @@ async fn start_broker_inner(
     mqueue_len: Option<usize>,
     max_sessions: usize,
 ) -> Broker {
+    start_configured(
+        heartbeat_interval,
+        target,
+        meshcore_io,
+        mqueue_len,
+        max_sessions,
+        Default::default(),
+    )
+    .await
+}
+
+async fn start_configured(
+    heartbeat_interval: Option<Duration>,
+    target: Option<TargetBridge>,
+    meshcore_io: Option<MeshcoreIoRuntime>,
+    mqueue_len: Option<usize>,
+    max_sessions: usize,
+    ingress: meshcore_mqtt_broker::config::IngressConfig,
+) -> Broker {
     let bind_guard = TEST_BROKER_BIND.lock().await;
     let port = {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -115,7 +134,7 @@ async fn start_broker_inner(
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
         require_exp: false,
-        ingress: Default::default(),
+        ingress,
         max_iat_ahead_seconds: 0,
         token_max_lifetime_seconds: 604_800,
         subscribers,
@@ -4491,4 +4510,111 @@ async fn restored_inflight_respects_new_credit_and_keeps_packet_ids() {
         assert!(window.remove(&id).is_some());
     }
     assert!(window.is_empty());
+}
+
+#[tokio::test]
+async fn observer_budget_is_shared_across_iatas_and_sessions() {
+    let gate = meshcore_mqtt_broker::config::IngressConfig {
+        mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+        publish_rate_per_key: 1,
+        publish_burst_per_key: 1,
+        ..Default::default()
+    };
+    let broker = start_configured(None, None, None, None, 4096, gate).await;
+    let (key, token) = observer_identity();
+    let username = format!("v1_{key}");
+    let mut sub = connect(broker.port, "watcher", "full", &broker.password).await;
+    assert_eq!(subscribe(&mut sub, 1, "meshcore/#").await, 0);
+    let mut first = connect(broker.port, "first", &username, &token).await;
+    qos1_publish(
+        &mut first,
+        &format!("meshcore/STO/{key}/packets"),
+        b"{}",
+        false,
+    )
+    .await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, b"{}");
+    let mut next = connect(broker.port, "next", &username, &token).await;
+    publish(&mut next, &format!("meshcore/GOT/{key}/packets"), b"{}").await;
+    assert_socket_closed(&mut next, "exhausted observer").await;
+    assert_no_packet(&mut sub).await;
+}
+
+async fn check_will_budget(
+    v5: bool,
+    cfg: meshcore_mqtt_broker::config::IngressConfig,
+    expect_will: bool,
+) {
+    let sink = Arc::new(RecordingTarget::default());
+    sink.connected.store(true, Ordering::Release);
+    let target = TargetBridge::with_sink(sink.clone());
+    let mesh = MeshcoreIoRuntime::with_poster(
+        MeshcoreIoConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        Arc::new(NoopPoster),
+        false,
+    );
+    let broker = start_configured(
+        None,
+        Some(target.clone()),
+        Some(mesh.clone()),
+        None,
+        4096,
+        cfg,
+    )
+    .await;
+    let (key, token) = observer_identity();
+    let user = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let status = |s: &str| format!(r#"{{"origin_id":"{key}","status":"{s}"}}"#).into_bytes();
+    let online = status("online");
+    let offline = status("offline");
+    let mut sub = connect(broker.port, "reader", "full", &broker.password).await;
+    assert_eq!(subscribe(&mut sub, 1, &topic).await, 0);
+    let mut peer = websocket(broker.port).await;
+    let connect = if v5 {
+        mqtt_connect_v5_with_will
+    } else {
+        mqtt_connect_with_will
+    };
+    let packet = connect("owner", &user, &token, &topic, &offline, true);
+    peer.send(Message::Binary(packet.into())).await.unwrap();
+    assert_eq!(read_packet(&mut peer).await[3], 0);
+    publish_observer(&mut peer, v5, &topic, &online).await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, online);
+    drop(peer);
+    timeout(Duration::from_secs(5), async {
+        while broker.handler.observer_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut expected = vec![(topic.clone(), online, false)];
+    if expect_will {
+        assert_eq!(decode_publish(&read_packet(&mut sub).await).1, offline);
+        expected.push((topic, offline, false));
+    }
+    assert_no_packet(&mut sub).await;
+    assert_eq!(mesh.stats().ingress_pending, expected.len());
+    target.stop().await;
+    assert_eq!(*sink.writes.lock().unwrap(), expected);
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn key_budget_charges_publish_and_will_once_each() {
+    for v5 in [false, true] {
+        for burst in [1, 2] {
+            let cfg = meshcore_mqtt_broker::config::IngressConfig {
+                mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+                publish_rate_per_key: 1,
+                publish_burst_per_key: burst,
+                ..Default::default()
+            };
+            check_will_budget(v5, cfg, burst == 2).await;
+        }
+    }
 }

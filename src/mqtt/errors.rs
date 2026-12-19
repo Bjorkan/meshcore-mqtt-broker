@@ -30,6 +30,7 @@ pub enum ObserverErrorCode {
     PublishStaleStatus,
     PublishReservedSubtopic,
     PublishSerialResponseInvalid,
+    PublishRateLimited,
     PublishPayloadTooLarge,
     PublishInvalidJson,
     PublishOriginMissing,

@@ -128,6 +128,7 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `PUBLISH_STALE_STATUS` | reserved legacy code; no longer emitted (device clocks are not interpreted) |
 | `PUBLISH_RESERVED_SUBTOPIC` | check protected root, command ACL or observer subscription |
 | `PUBLISH_SERIAL_RESPONSE_INVALID` | three nonempty base64url-shaped parts required |
+| `PUBLISH_RATE_LIMITED` | publication budget exceeded, reduce rate or increase burst before reconnecting |
 | `PUBLISH_PAYLOAD_TOO_LARGE` | reduce payload within configured/topic limits |
 | `PUBLISH_INVALID_JSON` | send valid JSON object |
 | `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except exact packets topic |

@@ -286,6 +286,7 @@ async fn trusted_upgrade_checks_the_effective_address_before_connecting() {
     let gate = Ingress::new(crate::config::IngressConfig {
         mode: crate::config::IngressMode::Enforce,
         max_connections_per_ip: 1,
+        ..Default::default()
     });
     let _first = gate.admit("192.0.2.1".parse().unwrap()).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
