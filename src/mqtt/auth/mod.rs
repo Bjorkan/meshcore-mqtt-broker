@@ -94,6 +94,12 @@ impl AuthService {
         let token = std::str::from_utf8(password)
             .map_err(|_| ObserverError::new(Code::AuthInvalidToken, "Auth token must be UTF-8."))?;
         let claims = verify_token(token, &public_key, now)?;
+        if self.config.require_exp && claims.exp.is_none() {
+            return Err(ObserverError::new(
+                Code::AuthInvalidToken,
+                "Auth token requires an exp claim.",
+            ));
+        }
         if !self.config.expected_audience.is_empty()
             && claims.aud.as_deref() != Some(self.config.expected_audience.as_str())
         {
@@ -109,7 +115,10 @@ impl AuthService {
         let ahead = self.config.max_iat_ahead_seconds;
         let lifetime = self.config.token_max_lifetime_seconds;
         let stale = ahead > 0 && claims.iat > now && claims.iat.abs_diff(now) > ahead
-            || lifetime > 0 && claims.exp.abs_diff(claims.iat) > lifetime
+            || lifetime > 0
+                && claims
+                    .exp
+                    .is_some_and(|exp| exp.abs_diff(claims.iat) > lifetime)
             || self.config.token_max_age_seconds > 0
                 && now.saturating_sub(claims.iat) > self.config.token_max_age_seconds;
         if stale {
@@ -159,6 +168,7 @@ mod tests {
             broker_name: "test".into(),
             expected_audience: "aud".into(),
             token_max_age_seconds: 0,
+            require_exp: false,
             ingress: Default::default(),
             max_iat_ahead_seconds: 0,
             token_max_lifetime_seconds: 604_800,
@@ -418,14 +428,43 @@ mod tests {
     }
 
     #[test]
-    fn observer_expiry_is_required() {
+    fn omitted_expiry_is_allowed_by_default_and_respects_max_age() {
+        let (key, token) = signed_observer_token(r#""iat":1000"#);
+        let user = format!("v1_{key}");
         let auth = AuthService::new(config());
-        for claims in [r#""iat":1000"#, r#""iat":1000,"exp":null"#] {
-            let (key, token) = signed_observer_token(claims);
-            let err = auth
-                .authenticate("test", &format!("v1_{key}"), token.as_bytes(), 1000)
-                .unwrap_err();
-            assert_eq!(err.code, Code::AuthInvalidToken);
+        assert!(
+            auth.authenticate("test", &user, token.as_bytes(), 700_000)
+                .is_ok()
+        );
+
+        let mut cfg = (*config()).clone();
+        cfg.token_max_age_seconds = 60;
+        let auth = AuthService::new(Arc::new(cfg));
+        let err = auth
+            .authenticate("test", &user, token.as_bytes(), 1061)
+            .unwrap_err();
+        assert_eq!(err.code, Code::AuthStaleToken);
+    }
+
+    #[test]
+    fn expiry_requirement_and_validation_are_independent() {
+        for required in [false, true] {
+            let mut cfg = (*config()).clone();
+            cfg.require_exp = required;
+            cfg.token_max_lifetime_seconds = 0;
+            let auth = AuthService::new(Arc::new(cfg));
+            for (claims, error) in [
+                (r#""iat":1000"#, required.then_some(Code::AuthInvalidToken)),
+                (r#""iat":1000,"exp":2000"#, None),
+                (r#""iat":1000,"exp":null"#, Some(Code::AuthInvalidToken)),
+                (r#""iat":1000,"exp":"2000""#, Some(Code::AuthInvalidToken)),
+                (r#""iat":1000,"exp":1001"#, Some(Code::AuthStaleToken)),
+            ] {
+                let (key, token) = signed_observer_token(claims);
+                let user = format!("v1_{key}");
+                let result = auth.authenticate("test", &user, token.as_bytes(), 1100);
+                assert_eq!(result.err().map(|e| e.code), error, "{claims}");
+            }
         }
     }
 
