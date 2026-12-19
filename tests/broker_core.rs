@@ -5151,3 +5151,115 @@ async fn sigterm_shutdown_with_a_live_session_exits_cleanly() {
 async fn sigterm_shutdown_with_a_persistent_offline_session_exits_cleanly() {
     sigterm_case(Some(false)).await;
 }
+
+/// MQTT 5 CONNECT for a persistent session (60 s expiry) with Receive
+/// Maximum 1, expecting the given Session Present flag.
+async fn receive_max_one_connect(broker: &Broker, name: &str, present: bool) -> Socket {
+    let mut s = websocket_path(broker.port, "/mqtt").await;
+    let mut body = b"\0\x04MQTT\x05\xc0\0\x1e".to_vec();
+    body.extend([8, 0x11, 0, 0, 0, 60, 0x21, 0, 1]);
+    for value in [name, "full", broker.password.as_str()] {
+        put_utf8(&mut body, value);
+    }
+    s.send(Message::Binary(packet(0x10, body).into()))
+        .await
+        .unwrap();
+    let ack = read_packet(&mut s).await;
+    let (_, n) = decode_remaining(&ack[1..]);
+    assert_eq!(&ack[1 + n..3 + n], &[u8::from(present), 0]);
+    s
+}
+
+#[tokio::test]
+async fn mqtt5_negative_pubrec_ends_the_exchange_and_frees_credit() {
+    use rmqtt::codec::types::QoS;
+    use rmqtt::types::From;
+    let broker = start_broker_with_heartbeat(None).await;
+    let name = "negative-pubrec";
+    let topic = format!("meshcore/STO/{}/vendor/extension", observer_identity().0);
+    let mut first = receive_max_one_connect(&broker, name, false).await;
+    assert_eq!(protocol_subscribe(&mut first, &topic, true, 2).await, 2);
+    let dest = session(&broker, name).await;
+    let send = |payload: &'static [u8]| {
+        let scx = broker.scx.clone();
+        let id = dest.id.clone();
+        let topic = topic.clone();
+        async move {
+            scx.extends
+                .shared()
+                .await
+                .forwards(
+                    None,
+                    From::from_system(id),
+                    local_publish(&topic, QoS::ExactlyOnce, payload),
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    // Reject the first QoS 2 delivery with PUBREC 0x97 (Quota exceeded).
+    send(b"rejected").await;
+    let rejected = read_packet(&mut first).await;
+    assert_eq!(rejected[0], 0x34);
+    let rejected_id = wire_packet_id(&rejected);
+    let mut pubrec = rejected_id.to_be_bytes().to_vec();
+    pubrec.push(0x97);
+    first
+        .send(Message::Binary(packet(0x50, pubrec).into()))
+        .await
+        .unwrap();
+
+    // The single delivery credit is free again: the next publication goes
+    // out, and no PUBREL is sent for the rejected packet.
+    send(b"second").await;
+    let second = read_packet(&mut first).await;
+    assert_eq!(
+        second[0], 0x34,
+        "expected the next PUBLISH, got {second:02x?}"
+    );
+    assert!(second.ends_with(b"second"));
+    let second_id = wire_packet_id(&second);
+    assert_no_packet(&mut first).await;
+
+    // Resume before acknowledging the second: only it is retransmitted.
+    drop(first);
+    timeout(Duration::from_secs(2), async {
+        while dest.connected().await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut resumed = receive_max_one_connect(&broker, name, true).await;
+    let replay = read_packet(&mut resumed).await;
+    assert_eq!(
+        replay[0], 0x3c,
+        "expected a DUP QoS 2 PUBLISH, got {replay:02x?}"
+    );
+    assert_eq!(wire_packet_id(&replay), second_id);
+    assert!(replay.ends_with(b"second"));
+    assert_no_packet(&mut resumed).await;
+
+    // A successful PUBREC still leads to PUBREL and PUBCOMP.
+    resumed
+        .send(Message::Binary(
+            packet(0x50, second_id.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    let pubrel = read_packet(&mut resumed).await;
+    assert_eq!(pubrel[0], 0x62);
+    let (_, n) = decode_remaining(&pubrel[1..]);
+    assert_eq!(&pubrel[1 + n..3 + n], &second_id.to_be_bytes());
+    resumed
+        .send(Message::Binary(
+            packet(0x70, second_id.to_be_bytes().to_vec()).into(),
+        ))
+        .await
+        .unwrap();
+    send(b"third").await;
+    let third = read_packet(&mut resumed).await;
+    assert_eq!(third[0], 0x34);
+    assert!(third.ends_with(b"third"));
+}

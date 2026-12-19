@@ -2167,3 +2167,35 @@
          if invalid_client_id(&e) {
              // [MQTT-3.1.3-8] An empty ClientId with CleanStart = 0 must be
              // rejected with CONNACK reason 0x85 (Client Identifier not valid).
+--- a/rmqtt-0.24.0/src/session.rs
++++ b/vendor/rmqtt/src/session.rs
+@@ -766,14 +766,22 @@
+                 sink.v3_mut().send_publish_release(packet_id).await?;
+             }
+             Packet::V5(v5::Packet::PublishReceived(ack)) => {
+-                self.out_inflight()
+-                    .write()
+-                    .await
+-                    .update_status(&ack.packet_id.get(), MomentStatus::UnComplete);
++                // MQTT 5 §4.3.3 and §4.4: a PUBREC reason code of 0x80 or
++                // greater ends the exchange. Release the entry and its packet
++                // identifier (and delivery credit) without PUBREL or retry.
++                if u8::from(ack.reason_code) >= 0x80 {
++                    log::debug!("{} PublishReceived refused: {:?}", self.id, ack.reason_code);
++                    self.out_inflight().write().await.remove(&ack.packet_id.get());
++                } else {
++                    self.out_inflight()
++                        .write()
++                        .await
++                        .update_status(&ack.packet_id.get(), MomentStatus::UnComplete);
+ 
+-                sink.v5_mut()
+-                    .send_publish_release(PublishAck2 { packet_id: ack.packet_id, ..Default::default() })
+-                    .await?;
++                    sink.v5_mut()
++                        .send_publish_release(PublishAck2 { packet_id: ack.packet_id, ..Default::default() })
++                        .await?;
++                }
+             }
+ 
+             Packet::V3(v3::Packet::PublishComplete { packet_id }) => {
