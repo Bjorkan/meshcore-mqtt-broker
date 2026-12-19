@@ -153,11 +153,25 @@ fn default_json_max() -> usize {
     8_192
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
+#[serde(default)]
 pub(super) struct Broker {
     #[serde(default = "default_broker_name")]
     pub(super) name: String,
+    /// Print one [STATS] line to stdout per minute by default.
+    pub(super) stats_log: bool,
 }
+
+impl Default for Broker {
+    fn default() -> Self {
+        Self {
+            // An absent broker section keeps the legacy empty name.
+            name: String::new(),
+            stats_log: true,
+        }
+    }
+}
+
 fn default_broker_name() -> String {
     "Broker".into()
 }

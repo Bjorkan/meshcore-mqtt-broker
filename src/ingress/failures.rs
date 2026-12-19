@@ -52,6 +52,7 @@ impl Ingress {
         if self.rules().ip(ip) || self.stopping() {
             return;
         }
+        self.0.stats.update(|e| e.failed.add(1));
         let c = &self.0.config;
         if c.mode == IngressMode::Off || c.failed_logins_per_minute == 0 {
             return;

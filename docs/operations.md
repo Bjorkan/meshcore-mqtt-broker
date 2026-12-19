@@ -173,3 +173,35 @@ Use UTF-8, one rule per line. Blank lines and comments starting with # are ignor
 ~~~
 
 Limit files to 1 MiB, 10,000 rules and 512 bytes per line. Write a temporary file in the same directory and rename it over the live file atomically. Invalid or missing replacements leave the last valid rules active. For rollback restore a saved copy with the same rename procedure, or install a valid empty file to clear all rules. Never delete the only valid file before restart. Matching connections close and must authenticate again after removal. Displaced owners are never restored.
+
+## Minute statistics
+
+The broker writes a plain [STATS] line to stdout every 60 seconds by default, even when the `broker` section is absent. Set `broker.stats_log: false` or `MESHCORE_BROKER_STATS_LOG=false` to disable these lines. Look in the normal container logs starting one minute after startup. HTTP status, MQTT topics, heartbeat and the healthcheck remain unchanged. The following example uses synthetic values.
+
+~~~text
+[STATS] publishers=12 subscribers=3 sockets=16 in=12.5/s (6.2KB/s) out=24.0/s denied=4 logins=7 failedLogins=2 queueFull=1 addressLimited=2 newKeysRefused=1 clockAhead=1 blocked=3 tracked=28 retained=0 simulated=0 capacity=0 cpu=3.5% rss=43008KiB
+~~~
+
+Rates use actual elapsed time. Missed intervals are skipped. Counts describe the interval unless listed as current values. Linux process measurements show NA when unavailable. Each counter rotates independently, so a publication and its byte count can fall into adjacent intervals.
+
+| Fields | Interpretation |
+| --- | --- |
+| publishers, subscribers | Current authenticated connections by role, including successful admissions awaiting CONNACK. Disconnects and handshake failures release the exact generation. |
+| sockets | Open external WebSockets after upgrade, including those awaiting CONNECT. |
+| in, KB/s | Accepted client publications per second and their MQTT payload bytes per second divided by 1,024. Includes Wills and commands. Excludes generated system traffic. |
+| out | Authorized recipient delivery decisions per second, including projected messages and retransmission passes. |
+| denied | Refused client publish decisions, including Wills. Excludes subscriptions and delivery filtering. |
+| logins, failedLogins | Auth admissions and classified credential failures or abandoned upgraded connections. |
+| queueFull | RMQTT queue-full events for authenticated sessions. Several events can belong to one client. |
+| addressLimited | Enforced per-address publish refusals included in denied. |
+| newKeysRefused | CONNECT attempts refused by the distinct-key window. |
+| clockAhead | Admitted observers with verified iat more than 300 seconds ahead. |
+| blocked | Explicit host or key blocklist refusals and revocations. Excludes temporary login holds. |
+| tracked | Current distinct JSON publishers active within seven days, subject to the bounded history. |
+| retained | Current retained-store entries. Expected to stay zero. |
+| cpu | Process CPU time over elapsed time. Multiple busy cores can exceed 100%. |
+| rss | Current resident memory in KiB from Linux procfs. |
+| simulated | Would-be socket, publication and registration refusals in observe mode. |
+| capacity | Publication budget evictions and registration capacity events. |
+
+The broker uses its own queue events and process metrics. It does not sample TCP backlogs, allocator internals or event-loop pauses. Statistics leave the WebSocket copy path and message payloads unchanged.

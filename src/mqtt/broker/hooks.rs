@@ -36,9 +36,10 @@ pub struct MeshcoreHandler {
 
 impl MeshcoreHandler {
     pub fn new(config: Arc<Config>, scx: ServerContext, observers: ObserverRegistry) -> Self {
+        let ingress = crate::ingress::Ingress::with_stats(config.ingress.clone(), config.stats_log);
         Self {
             sessions: Default::default(),
-            ingress: crate::ingress::Ingress::new(config.ingress.clone()),
+            ingress,
             auth: AuthService::new(config.clone()),
             config,
             scx: scx.clone(),
@@ -47,6 +48,12 @@ impl MeshcoreHandler {
             meshcore_io: None,
             notifications: DenialNotifier::new(scx.clone()),
         }
+    }
+
+    pub(crate) fn roles(&self) -> (usize, usize) {
+        let sessions = self.sessions.lock().expect("sessions");
+        let subscribers = sessions.values().filter(|s| s.subscriber).count();
+        (sessions.len() - subscribers, subscribers)
     }
 
     pub fn ingress(&self) -> crate::ingress::Ingress {
@@ -80,6 +87,7 @@ impl MeshcoreHandler {
             Type::MessagePublishCheckAcl,
             Type::MessagePublish,
             Type::BeforeDelivery,
+            Type::MessageDropped,
             Type::RetainAuthorize,
             Type::ClientDisconnected,
             Type::SessionTerminated,
@@ -159,6 +167,10 @@ impl MeshcoreHandler {
             self.ingress
                 .remember_publisher(public_key, std::time::Instant::now());
         }
+        self.ingress.stats().update(|e| {
+            e.incoming.add(1);
+            e.bytes.add(changed.payload.len() as u64);
+        });
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)
     }
@@ -279,6 +291,13 @@ impl MeshcoreHandler {
 impl Handler for MeshcoreHandler {
     async fn hook(&self, param: &Parameter, acc: Option<HookResult>) -> ReturnType {
         match param {
+            Parameter::MessageDropped(Some(id), _, _, rmqtt::types::Reason::MessageQueueFull) => {
+                if self.config.stats_log && self.sessions.lock().expect("sessions").contains_key(id)
+                {
+                    self.ingress.stats().update(|e| e.queue_full.add(1));
+                }
+                (true, acc)
+            }
             Parameter::ConnectAbandoned(addr) => {
                 self.ingress
                     .record_failure(addr.ip(), std::time::Instant::now());
@@ -316,11 +335,13 @@ impl Handler for MeshcoreHandler {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs() as i64;
-                match self
-                    .auth
-                    .authenticate(&info.id().to_string(), username, password, now)
-                {
-                    Ok(Principal::Publisher { .. })
+                match self.auth.authenticate_with_clock(
+                    &info.id().to_string(),
+                    username,
+                    password,
+                    now,
+                ) {
+                    Ok((Principal::Publisher { .. }, _))
                         if info
                             .last_will()
                             .and_then(|will| will.will_delay_interval())
@@ -333,7 +354,7 @@ impl Handler for MeshcoreHandler {
                             Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
                         )
                     }
-                    Ok(principal) => {
+                    Ok((principal, ahead)) => {
                         let key = match &principal {
                             Principal::Publisher { public_key } => Some(public_key.as_str()),
                             _ => None,
@@ -350,10 +371,16 @@ impl Handler for MeshcoreHandler {
                             self.auth.release(&info.id().to_string(), username);
                             return deny();
                         }
+                        let mut session = revocation::Session::default();
+                        session.subscriber = key.is_none();
                         self.sessions
                             .lock()
                             .expect("sessions")
-                            .insert(info.id().clone(), revocation::Session::default());
+                            .insert(info.id().clone(), session);
+                        self.ingress.stats().update(|e| {
+                            e.logins.add(1);
+                            e.ahead.add(u64::from(ahead));
+                        });
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
                         // ClientEstablished, after successful CONNACK transmission.
@@ -429,6 +456,7 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::MessagePublishCheckAcl(session, publish) => {
                 let Some(principal) = self.principal(session.id.username_ref()) else {
+                    self.ingress.stats().update(|e| e.denied.add(1));
                     return (
                         false,
                         Some(HookResult::PublishAclResult(PublishAclResult::rejected(
@@ -449,6 +477,7 @@ impl Handler for MeshcoreHandler {
                         Some(HookResult::PublishAclResult(PublishAclResult::allow())),
                     ),
                     Err(error) => {
+                        self.ingress.stats().update(|e| e.denied.add(1));
                         if error.code == crate::mqtt::errors::ObserverErrorCode::PublishRateLimited
                         {
                             return (
@@ -478,6 +507,7 @@ impl Handler for MeshcoreHandler {
                 if matches!(from.typ(), FromType::LastWill) =>
             {
                 let Some(principal) = self.principal(from.id.username_ref()) else {
+                    self.ingress.stats().update(|e| e.denied.add(1));
                     let mut denied = (*publish).clone();
                     denied.topic = DENIED_WILL_SINK_TOPIC.into();
                     denied.payload = Bytes::new();
@@ -494,6 +524,7 @@ impl Handler for MeshcoreHandler {
                     Ok(changed) => (false, Some(HookResult::Publish(changed))),
                     Err(error) => {
                         tracing::warn!(client = %from.id, code = %error.code, topic = ?publish.topic, "last will denied");
+                        self.ingress.stats().update(|e| e.denied.add(1));
                         let mut denied = (*publish).clone();
                         denied.topic = DENIED_WILL_SINK_TOPIC.into();
                         denied.payload = Bytes::new();
@@ -523,6 +554,12 @@ impl Handler for MeshcoreHandler {
                 } else {
                     self.delivery_decision(&session.id, from, publish)
                 };
+                if matches!(
+                    decision,
+                    DeliveryDecision::Unchanged | DeliveryDecision::Replace(_)
+                ) {
+                    self.ingress.stats().update(|e| e.outgoing.add(1));
+                }
                 (false, Some(HookResult::Delivery(decision)))
             }
             Parameter::RetainAuthorize(id, from, publish) => {
@@ -608,6 +645,7 @@ mod tests {
             ws_max_payload_bytes: 65_536,
             json_publish_max_bytes: 8_192,
             broker_name: "test".into(),
+            stats_log: false,
             expected_audience: "".into(),
             token_max_age_seconds: 0,
             require_exp: false,
@@ -697,6 +735,7 @@ mod tests {
             ws_max_payload_bytes: 65_536,
             json_publish_max_bytes: 8_192,
             broker_name: "test".into(),
+            stats_log: false,
             expected_audience: "".into(),
             token_max_age_seconds: 0,
             require_exp: false,

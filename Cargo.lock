@@ -1426,6 +1426,7 @@ dependencies = [
  "reqwest",
  "rmqtt",
  "rumqttc",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

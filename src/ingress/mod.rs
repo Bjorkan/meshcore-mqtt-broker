@@ -22,6 +22,7 @@ fn group(ip: IpAddr) -> IpAddr {
 pub struct Ingress(Arc<State>);
 struct State {
     config: IngressConfig,
+    stats: crate::stats::Stats,
     rules: tokio::sync::watch::Sender<Rules>,
     stopping: std::sync::atomic::AtomicBool,
     failures: Mutex<failures::Failures>,
@@ -53,9 +54,18 @@ impl Drop for Permit {
 }
 
 impl Ingress {
+    pub(crate) fn stats(&self) -> &crate::stats::Stats {
+        &self.0.stats
+    }
+
     pub fn new(config: IngressConfig) -> Self {
+        Self::with_stats(config, false)
+    }
+
+    pub(crate) fn with_stats(config: IngressConfig, enabled: bool) -> Self {
         Self(Arc::new(State {
             config,
+            stats: crate::stats::Stats::new(enabled),
             rules: tokio::sync::watch::Sender::new(Rules::default()),
             stopping: false.into(),
             failures: Mutex::default(),
@@ -91,6 +101,7 @@ impl Ingress {
         *count += 1;
         drop(sockets);
         if excess && config.mode == IngressMode::Observe {
+            self.0.stats.update(|e| e.simulated.add(1));
             tracing::debug!("would reject WebSocket over address limit");
         }
         Some(Permit {

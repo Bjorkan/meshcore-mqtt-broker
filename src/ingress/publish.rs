@@ -115,9 +115,16 @@ impl Ingress {
             (result, evicted)
         };
         if evicted > 0 {
-            tracing::debug!(evicted, "publication budget capacity reached");
+            self.0.stats.update(|e| e.capacity.add(evicted));
         }
         if let Err(reason) = result {
+            self.0.stats.update(|e| {
+                if c.mode == IngressMode::Observe {
+                    e.simulated.add(1);
+                } else if reason == Refusal::Address {
+                    e.address.add(1);
+                }
+            });
             tracing::debug!(?reason,mode=?c.mode,"publish quota reached");
             return c.mode == IngressMode::Observe;
         }

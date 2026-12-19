@@ -22,3 +22,5 @@ The status response includes aggregate retained usage and rejection counts, deri
 Reserve ingress capacity for the effective client address before opening a loopback WebSocket. Keep its permit through transport close. HTTP status remains outside this quota.
 
 Subscribe to blocklist updates before admission. Race each transport against address revocation, including sockets still waiting for CONNECT.
+
+Count one socket per successful HTTP 101 upgrade through transport drop. Use the same streaming copy path in both statistics modes.
