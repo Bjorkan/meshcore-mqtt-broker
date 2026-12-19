@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The broker reads its configuration only from this fixed path.
+config_path=/run/configs/meshcore-mqtt-broker-config.yaml
+if [ -w "$(dirname "${config_path}")" ] || { [ ! -e "$(dirname "${config_path}")" ] && [ -w /run ]; }; then
+  install -D -m 0644 config.yaml "${config_path}"
+else
+  sudo install -D -m 0644 config.yaml "${config_path}"
+fi
+
 target/release/meshcore-mqtt-broker >/tmp/mc-mqtt-smoke-server.log 2>&1 &
 broker_pid=$!
 trap 'kill "${broker_pid}" 2>/dev/null || true' EXIT

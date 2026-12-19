@@ -21,4 +21,6 @@ services:
     volumes:
       # Optional when ingress.blocklist_path is /run/meshcore-policy/blocked.txt
       # - ./policy:/run/meshcore-policy:ro
+      # The broker reads settings only from this fixed path (no environment
+      # variables). Change the host side to keep the file elsewhere.
       - ./config.yaml:/run/configs/meshcore-mqtt-broker-config.yaml:ro

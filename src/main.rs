@@ -1,268 +1,40 @@
-use meshcore_mqtt_broker::config::Config;
-use meshcore_mqtt_broker::config::{MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS};
-use meshcore_mqtt_broker::frontend::{
-    StatusState, handle_frontend_connection, run_healthcheck, shutdown_signal,
-};
-use meshcore_mqtt_broker::meshcore_io::MeshcoreIoRuntime;
-use meshcore_mqtt_broker::mqtt::broker::ObserverRegistry;
-use meshcore_mqtt_broker::mqtt::broker::{
-    HeartbeatPublisher, MemoryRetainStorage, MeshcoreHandler, PolicyRouter,
-};
-use meshcore_mqtt_broker::target_mqtt::TargetBridge;
-use rmqtt::context::ServerContext;
-use rmqtt::net::Builder;
-use rmqtt::server::MqttServer;
-use rmqtt::shared::DefaultShared;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use std::future::Future;
-use std::net::{Ipv4Addr, SocketAddr};
+use meshcore_mqtt_broker::config::{CONFIG_PATH, Config, ignored_environment};
+use meshcore_mqtt_broker::frontend::{run_healthcheck, shutdown_signal};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tracing_subscriber::EnvFilter;
-
-const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_FRONTEND_CONNECTIONS: usize = 4_096;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The configuration file is the only source of settings, including the
+    // log level, so load it before logging starts.
+    let config = match Config::discover() {
+        Ok(config) => Arc::new(config),
+        Err(error) => {
+            eprintln!("meshcore-mqtt-broker: cannot load {CONFIG_PATH}: {error}");
+            return Err(error.into());
+        }
+    };
     tracing_subscriber::fmt()
         // Production writes to a container log stream, not a terminal. Keep
         // every line plain text so collectors can parse levels and fields
         // without first stripping terminal control sequences.
         .with_ansi(false)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(EnvFilter::new(&config.log_level))
         .init();
+    for name in ignored_environment(std::env::vars_os().map(|(name, _)| name)) {
+        let hint = if name == "RUST_LOG" {
+            "set broker.log_level in the config file".to_owned()
+        } else {
+            format!("settings are read only from {CONFIG_PATH}")
+        };
+        tracing::warn!(variable = %name, "environment variable ignored: {hint}");
+    }
 
-    let config = Arc::new(Config::discover()?);
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         run_healthcheck(&config.healthcheck).await?;
         tracing::info!(url = %config.healthcheck.url, "healthcheck ok (stateless)");
         return Ok(());
     }
 
-    run_broker(config).await
-}
-
-async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error>> {
-    let (internal_reservation, internal_addr) = reserve_loopback_address()?;
-    let instance_id = format!("{}-{}", config.broker_name, uuid::Uuid::new_v4());
-    let scx = ServerContext::new().build().await;
-    *scx.extends.shared_mut().await =
-        Box::new(DefaultShared::new(Some(scx.clone())).with_max_sessions(MAX_FRONTEND_CONNECTIONS));
-    let observers = ObserverRegistry::default();
-    *scx.extends.router_mut().await = Box::new(PolicyRouter::new(
-        scx.clone(),
-        config.clone(),
-        observers.clone(),
-    ));
-
-    let retained = MemoryRetainStorage::new(scx.clone());
-    retained.install().await;
-    let handler = MeshcoreHandler::new(config.clone(), scx.clone(), observers);
-    if !config.ingress.blocklist_path.is_empty() {
-        handler
-            .reload_blocklist(std::path::Path::new(&config.ingress.blocklist_path))
-            .await?;
-    }
-    let frontend = TcpListener::bind(config.listener).await?;
-    let target = TargetBridge::start(
-        config.target_mqtt.clone(),
-        instance_id.clone(),
-        meshcore_mqtt_broker::mqtt::policy::max_accepted_payload_bytes(
-            config.json_publish_max_bytes,
-        ),
-    )
-    .map_err(std::io::Error::other)?;
-    let meshcore_io = match MeshcoreIoRuntime::start(config.meshcore_io.clone()) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            if let Some(target) = &target {
-                target.stop().await;
-            }
-            return Err(error.into());
-        }
-    };
-    let handler = handler.with_integrations(target.clone(), meshcore_io.clone());
-    let ingress = handler.ingress();
-    let _registration = handler.register().await;
-    let heartbeat_task = HeartbeatPublisher::spawn(scx.clone());
-    let status = StatusState::new(
-        instance_id.clone(),
-        handler.clone(),
-        retained.clone(),
-        target.clone(),
-        meshcore_io.clone(),
-        config.meshcore_io.enabled,
-    );
-    let trusted_proxies: Arc<[_]> = config.trusted_proxies.clone().into();
-
-    let listener = Builder::new()
-        .name(format!("{}/ws-internal", config.broker_name))
-        .laddr(internal_addr)
-        .reuseaddr(Some(true))
-        .reuseport(Some(true))
-        .proxy_protocol(true)
-        .allow_anonymous(false)
-        .max_packet_size(config.ws_max_payload_bytes)
-        .max_topic_levels(MAX_TOPIC_LEVELS)
-        .max_subscriptions(MAX_SUBSCRIPTIONS_PER_SESSION)
-        .message_expiry_interval(Duration::ZERO)
-        .session_expiry_interval(Duration::from_secs(300))
-        .max_session_expiry_interval(Duration::from_secs(300))
-        .bind()?
-        .ws()?;
-    // Both sockets use SO_REUSEPORT, so RMQTT binds while the reservation is
-    // still held. Dropping it only after bind eliminates the ephemeral-port
-    // close/rebind race without exposing the reservation to frontend traffic.
-    drop(internal_reservation);
-    let server = MqttServer::new(scx.clone()).listener(listener).build();
-    let mut mqtt_task = tokio::spawn(server.run());
-    let mut connections = JoinSet::new();
-    let frontend_slots = Arc::new(Semaphore::new(MAX_FRONTEND_CONNECTIONS));
-    let stats = meshcore_mqtt_broker::stats::run(&handler, &retained);
-    tokio::pin!(stats);
-    let maintenance = handler.maintain_blocklist();
-    tokio::pin!(maintenance);
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-
-    tracing::info!(
-        address = %config.listener,
-        instance_id,
-        "RMQTT MQTT-over-WebSocket and HTTP status listener starting"
-    );
-    let mut run_error = None;
-    let mut mqtt_task_completed = false;
-    loop {
-        tokio::select! {
-            () = &mut stats, if config.stats_log => {
-                run_error=Some(std::io::Error::other("statistics reporter stopped"));
-                break;
-            }
-            ()=&mut maintenance=>{
-                run_error=Some(std::io::Error::other("blocklist maintenance stopped"));
-                break;
-            }
-            signal = &mut shutdown => {
-                if let Err(error) = signal {
-                    run_error = Some(std::io::Error::other(error));
-                } else {
-                    tracing::info!("shutdown signal received");
-                }
-                break;
-            }
-            result = &mut mqtt_task => {
-                mqtt_task_completed = true;
-                run_error = Some(match result {
-                    Ok(Ok(())) => std::io::Error::other("RMQTT listener stopped unexpectedly"),
-                    Ok(Err(error)) => std::io::Error::other(error),
-                    Err(error) => std::io::Error::other(error),
-                });
-                break;
-            }
-            accepted = frontend.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let Ok(slot) = frontend_slots.clone().try_acquire_owned() else {
-                            tracing::warn!(limit = MAX_FRONTEND_CONNECTIONS, "frontend connection limit reached");
-                            drop(stream);
-                            continue;
-                        };
-                        let ingress = ingress.clone();
-                        let status = status.clone();
-                        let ws_max_payload_bytes = config.ws_max_payload_bytes as usize;
-                        let trusted_proxies = trusted_proxies.clone();
-                        connections.spawn(async move {
-                            let _slot = slot;
-                            if let Err(error) = handle_frontend_connection(
-                                stream,
-                                internal_addr,
-                                status,
-                                ws_max_payload_bytes,
-                                trusted_proxies,
-                                ingress,
-                            ).await {
-                                tracing::debug!(%error, "frontend connection closed");
-                            }
-                        });
-                    }
-                    Err(error) => {
-                        run_error = Some(error);
-                        break;
-                    }
-                }
-            }
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = result {
-                    tracing::debug!(%error, "frontend task ended");
-                }
-            }
-        }
-    }
-
-    ingress.stop();
-    tracing::info!("shutdown: stopping listener and MQTT sessions");
-    drop(frontend);
-    heartbeat_task.abort();
-    if let Err(error) = heartbeat_task.await
-        && !error.is_cancelled()
-    {
-        tracing::warn!(%error, "shutdown: heartbeat task did not join cleanly");
-    }
-    if !mqtt_task_completed {
-        mqtt_task.abort();
-        if let Err(error) = mqtt_task.await
-            && !error.is_cancelled()
-        {
-            tracing::warn!(%error, "shutdown: MQTT task did not join cleanly");
-        }
-    }
-    timed_shutdown(
-        "MQTT sessions",
-        meshcore_mqtt_broker::mqtt::broker::close_all_sessions(&scx),
-    )
-    .await;
-    connections.shutdown().await;
-    handler.stop_delayed_closes().await;
-    if let Some(runtime) = &meshcore_io {
-        timed_shutdown("MeshCore.io", runtime.stop()).await;
-    }
-    if let Some(bridge) = &target {
-        // The bridge owns its drain deadline and must finish abort/join cleanup.
-        bridge.stop().await;
-    }
-    tracing::info!("shutdown: broker stopped");
-
-    if let Some(error) = run_error {
-        Err(error.into())
-    } else {
-        Ok(())
-    }
-}
-
-fn reserve_loopback_address() -> std::io::Result<(Socket, SocketAddr)> {
-    let reservation = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    reservation.set_reuse_address(true)?;
-    reservation.set_reuse_port(true)?;
-    reservation.bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))?;
-    reservation.listen(128)?;
-    let address = reservation
-        .local_addr()?
-        .as_socket()
-        .ok_or_else(|| std::io::Error::other("loopback reservation has no socket address"))?;
-    Ok((reservation, address))
-}
-
-async fn timed_shutdown(label: &str, operation: impl Future<Output = ()>) {
-    if tokio::time::timeout(SHUTDOWN_STEP_TIMEOUT, operation)
-        .await
-        .is_err()
-    {
-        tracing::warn!(label, "shutdown step timed out; continuing");
-    }
+    meshcore_mqtt_broker::runtime::run(config, shutdown_signal()).await
 }

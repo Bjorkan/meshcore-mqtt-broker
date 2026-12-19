@@ -55,6 +55,8 @@ pub struct Config {
     pub broker_name: String,
     /// Print the per-minute [STATS] line and sample what only it reports.
     pub stats_log: bool,
+    /// Log verbosity, one of `LOG_LEVELS`.
+    pub log_level: String,
     pub expected_audience: String,
     pub token_max_age_seconds: i64,
     pub require_exp: bool,
@@ -345,6 +347,7 @@ impl fmt::Debug for Config {
             .field("json_publish_max_bytes", &self.json_publish_max_bytes)
             .field("broker_name", &self.broker_name)
             .field("stats_log", &self.stats_log)
+            .field("log_level", &self.log_level)
             .field("expected_audience", &self.expected_audience)
             .field("token_max_age_seconds", &self.token_max_age_seconds)
             .field("require_exp", &self.require_exp)

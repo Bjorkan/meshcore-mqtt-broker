@@ -2,15 +2,14 @@
 
 [Source map](../README.md) · [Configuration reference](../../docs/configuration.md) · [Policy guide](../../docs/policies.md)
 
-The configuration module converts untrusted deployment input into a validated immutable runtime model. The rest of the broker receives `Arc<Config>`; it does not parse YAML or environment variables during message delivery.
+The configuration module converts untrusted deployment input into a validated immutable runtime model. The rest of the broker receives `Arc<Config>`; it does not parse YAML during message delivery, and no part of the broker reads settings from environment variables.
 
 ## Files
 
 | File | Responsibility |
 | --- | --- |
-| [mod.rs](mod.rs) | `Config::discover`, `Config::load`, overrides and assembly |
+| [mod.rs](mod.rs) | `CONFIG_PATH`, `Config::discover`, `Config::load`, log level and assembly |
 | [document.rs](document.rs) | Serde input structs, defaults, legacy aliases and strict subscriber deserializers |
-| [environment.rs](environment.rs) | Typed environment parsing |
 | [iata.rs](iata.rs) | IATA normalization and friendly-name validation |
 | [validation.rs](validation.rs) | Listener, healthcheck, integration URL/range/key validation |
 | [types.rs](types.rs) | `Config`, `Subscriber`, `IpNetwork`, integration types and `ConfigError` |
@@ -20,9 +19,9 @@ The configuration module converts untrusted deployment input into a validated im
 
 ## Loading sequence
 
-`Config::discover` chooses the explicit environment path or first existing supported path. `Config::load` reads text and deserializes a `Document` using yaml_serde. Serde input types intentionally differ from runtime types: optional/raw values preserve the distinction between absent and explicit empty input, aliases are resolved, and invalid combinations become `ConfigError` before startup.
+`Config::discover` loads the one fixed path, `CONFIG_PATH` (`/run/configs/meshcore-mqtt-broker-config.yaml`); no environment variable changes it or any setting. `Config::load` reads text and deserializes a `Document` using yaml_serde. Serde input types intentionally differ from runtime types: optional/raw values preserve the distinction between absent and explicit empty input, aliases are resolved, and invalid combinations become `ConfigError` before startup.
 
-The loader resolves the mandatory allowlist, listener settings and supported overrides; validates integrations; normalizes primary/secondary IATA sets; compiles every policy; then resolves each subscriber's policy and connection limit. `Subscriber` usernames are checked for case-insensitive duplicates but indexed by exact spelling. Secret-bearing runtime types use redacted Debug implementations. No config file is written or reloaded dynamically.
+The loader resolves the mandatory allowlist and listener settings; validates integrations; normalizes primary/secondary IATA sets; compiles every policy; then resolves each subscriber's policy and connection limit. `Subscriber` usernames are checked for case-insensitive duplicates but indexed by exact spelling. Secret-bearing runtime types use redacted Debug implementations. No config file is written or reloaded dynamically.
 
 ## Compiled policies
 
@@ -38,7 +37,7 @@ Tests are in mod.rs, policies.rs and the broker wire suite. Follow [AGENTS.md](A
 
 Integration validation requires TLS for non-loopback destinations unless the operator explicitly opts into plaintext. Target MQTT exports the original three telemetry topics by default; `forward_public_extensions` is an explicit opt-in.
 
-Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.
+Validate trusted proxies with IpNetwork::trusted_proxy. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.
 
 Resolve ingress overrides and limits in ingress.rs. Keep state outside Config.
 

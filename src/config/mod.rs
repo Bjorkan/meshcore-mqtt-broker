@@ -1,5 +1,4 @@
 mod document;
-mod environment;
 mod iata;
 mod ingress;
 pub use ingress::{IngressConfig, IngressMode};
@@ -13,11 +12,49 @@ mod validation;
 pub use types::*;
 
 use document::*;
-use environment::{env_bool, env_int, env_string};
 use iata::{normalize_iata, validate_friendly_name};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+
+/// The one place the broker reads its configuration from. Mount the file
+/// here (Docker Compose maps it from the host); no environment variable
+/// changes this path or any setting.
+pub const CONFIG_PATH: &str = "/run/configs/meshcore-mqtt-broker-config.yaml";
+
+/// Accepted `broker.log_level` values.
+pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+
+fn validate_log_level(raw: String) -> Result<String, ConfigError> {
+    let level = raw.trim().to_ascii_lowercase();
+    if LOG_LEVELS.contains(&level.as_str()) {
+        Ok(level)
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "broker.log_level must be one of {}, got {raw:?}",
+            LOG_LEVELS.join(", ")
+        )))
+    }
+}
+
+/// Environment variables the broker used to read and now ignores, sorted:
+/// every `MESHCORE_*` name (former setting overrides and `MESHCORE_CONFIG`)
+/// and `RUST_LOG`. Startup warns about each one so a setting is never
+/// dropped silently.
+pub fn ignored_environment<I, K>(vars: I) -> Vec<String>
+where
+    I: IntoIterator<Item = K>,
+    K: AsRef<std::ffi::OsStr>,
+{
+    let mut names: Vec<String> = vars
+        .into_iter()
+        .filter_map(|name| name.as_ref().to_str().map(str::to_owned))
+        .filter(|name| name.starts_with("MESHCORE_") || name == "RUST_LOG")
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
 use validation::{
     resolve_expected_audience, resolve_listener, validate_healthcheck, validate_meshcore_io,
     validate_target_mqtt,
@@ -32,20 +69,11 @@ pub(crate) fn builtin(id: &str) -> std::sync::Arc<AccessPolicy> {
 }
 
 impl Config {
+    /// Load the broker configuration from its one fixed location. The broker
+    /// reads no settings from the environment; mount the file at this path
+    /// (Docker Compose decides where it lives on the host).
     pub fn discover() -> Result<Self, ConfigError> {
-        if let Ok(path) = std::env::var("MESHCORE_CONFIG") {
-            return Self::load(path);
-        }
-        for path in [
-            "config.yaml",
-            "/run/configs/meshcore-mqtt-broker-config.yaml",
-            "/run/configs/config.yaml",
-        ] {
-            if Path::new(path).exists() {
-                return Self::load(path);
-            }
-        }
-        Err(ConfigError::Invalid("no config.yaml found".into()))
+        Self::load(CONFIG_PATH)
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -69,15 +97,13 @@ impl Config {
         } else {
             "allowed_regions"
         };
-        let enabled = env_bool(&["iata", "allowlist_enabled"])?
-            .or(doc.iata.allowlist_enabled)
-            .or_else(|| {
-                if doc.allowed_iata.is_none() {
-                    doc.iata_whitelist
-                } else {
-                    None
-                }
-            });
+        let enabled = doc.iata.allowlist_enabled.or_else(|| {
+            if doc.allowed_iata.is_none() {
+                doc.iata_whitelist
+            } else {
+                None
+            }
+        });
         if enabled == Some(false) {
             return Err(ConfigError::Invalid(
                 "iata.allowlist_enabled must be true".into(),
@@ -92,31 +118,17 @@ impl Config {
             )));
         }
 
-        let ws_port = match env_int(&["mqtt", "ws_port"], 0, 65_535)? {
-            Some(port) => port as u16,
-            None => doc.mqtt.ws_port.ok_or_else(|| {
-                ConfigError::Invalid("Configuration value mqtt.ws_port is missing or empty".into())
-            })?,
-        };
-        let host = env_string(&["mqtt", "host"])
-            .or(doc.mqtt.host)
-            .ok_or_else(|| {
-                ConfigError::Invalid("Configuration value mqtt.host is missing or empty".into())
-            })?;
+        let ws_port = doc.mqtt.ws_port.ok_or_else(|| {
+            ConfigError::Invalid("Configuration value mqtt.ws_port is missing or empty".into())
+        })?;
+        let host = doc.mqtt.host.ok_or_else(|| {
+            ConfigError::Invalid("Configuration value mqtt.host is missing or empty".into())
+        })?;
         let listener = resolve_listener(&host, ws_port)?;
-        let trusted_proxy_values = env_string(&["mqtt", "trusted_proxies"])
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or(doc.mqtt.trusted_proxies);
-        let strict_proxies = env_bool(&["mqtt", "reject_universal_trusted_proxies"])?
-            .unwrap_or(doc.mqtt.reject_universal_trusted_proxies);
-        let trusted_proxies = trusted_proxy_values
+        let strict_proxies = doc.mqtt.reject_universal_trusted_proxies;
+        let trusted_proxies = doc
+            .mqtt
+            .trusted_proxies
             .into_iter()
             .map(|value| {
                 IpNetwork::trusted_proxy(&value, strict_proxies).map_err(|error| {
@@ -133,16 +145,8 @@ impl Config {
                  or set mqtt.reject_universal_trusted_proxies to refuse this at startup."
             );
         }
-        let ws_max_payload_bytes =
-            match env_int(&["mqtt", "ws_max_payload_bytes"], 1, i64::from(u32::MAX))? {
-                Some(value) => value as u32,
-                None => doc.mqtt.ws_max_payload_bytes,
-            };
-        let json_publish_max_bytes =
-            match env_int(&["mqtt", "json_publish_max_bytes"], 1, i64::MAX)? {
-                Some(value) => value as usize,
-                None => doc.mqtt.json_publish_max_bytes,
-            };
+        let ws_max_payload_bytes = doc.mqtt.ws_max_payload_bytes;
+        let json_publish_max_bytes = doc.mqtt.json_publish_max_bytes;
         if ws_max_payload_bytes == 0 {
             return Err(ConfigError::Invalid(
                 "mqtt.ws_max_payload_bytes must be > 0".into(),
@@ -153,34 +157,23 @@ impl Config {
                 "mqtt.json_publish_max_bytes must be > 0".into(),
             ));
         }
-        let token_max_age_seconds = match env_int(&["auth", "token_max_age_seconds"], 0, i64::MAX)?
-        {
-            Some(value) => value,
-            None => doc.auth.token_max_age_seconds,
-        };
+        let token_max_age_seconds = doc.auth.token_max_age_seconds;
         if token_max_age_seconds < 0 {
             return Err(ConfigError::Invalid(
                 "auth.token_max_age_seconds must be >= 0".into(),
             ));
         }
-        let expected_audience = match env_string(&["auth", "expected_audience"]) {
-            Some(value) => value,
-            None => resolve_expected_audience(doc.auth.expected_audience)?,
-        };
-        let default_max_connections =
-            match env_int(&["subscribers", "default_max_connections"], 1, i64::MAX)? {
-                Some(value) => value as usize,
-                None => doc.subscribers.default_max_connections.ok_or_else(|| {
-                    ConfigError::Invalid(
-                    "Configuration value subscribers.default_max_connections is missing or empty"
-                        .into(),
-                )
-                })?,
-            };
-        let broker_name = env_string(&["broker", "name"]).unwrap_or(doc.broker.name);
-        let stats_log = env_bool(&["broker", "stats_log"])?.unwrap_or(doc.broker.stats_log);
-        let allow_test_ingress =
-            env_bool(&["iata", "allow_test_ingress"])?.unwrap_or(doc.iata.allow_test_ingress);
+        let expected_audience = resolve_expected_audience(doc.auth.expected_audience)?;
+        let default_max_connections = doc.subscribers.default_max_connections.ok_or_else(|| {
+            ConfigError::Invalid(
+                "Configuration value subscribers.default_max_connections is missing or empty"
+                    .into(),
+            )
+        })?;
+        let broker_name = doc.broker.name;
+        let stats_log = doc.broker.stats_log;
+        let log_level = validate_log_level(doc.broker.log_level)?;
+        let allow_test_ingress = doc.iata.allow_test_ingress;
 
         let target_mqtt = validate_target_mqtt(doc.target_mqtt)?;
         let meshcore_io = validate_meshcore_io(doc.meshcore_io)?;
@@ -288,26 +281,13 @@ impl Config {
             json_publish_max_bytes,
             broker_name,
             stats_log,
+            log_level,
             expected_audience,
             ingress: doc.ingress.resolve()?,
             token_max_age_seconds,
-            require_exp: env_bool(&["auth", "require_exp"])?.unwrap_or(doc.auth.require_exp),
-            max_iat_ahead_seconds: env_string(&["auth", "max_iat_ahead_seconds"])
-                .map(|v| v.parse::<u64>())
-                .transpose()
-                .map_err(|_| {
-                    ConfigError::Invalid("auth.max_iat_ahead_seconds must be nonnegative".into())
-                })?
-                .unwrap_or(doc.auth.max_iat_ahead_seconds),
-            token_max_lifetime_seconds: env_string(&["auth", "token_max_lifetime_seconds"])
-                .map(|v| v.parse::<u64>())
-                .transpose()
-                .map_err(|_| {
-                    ConfigError::Invalid(
-                        "auth.token_max_lifetime_seconds must be nonnegative".into(),
-                    )
-                })?
-                .unwrap_or(doc.auth.token_max_lifetime_seconds),
+            require_exp: doc.auth.require_exp,
+            max_iat_ahead_seconds: doc.auth.max_iat_ahead_seconds,
+            token_max_lifetime_seconds: doc.auth.token_max_lifetime_seconds,
             subscribers,
             allowed_iata,
             secondary_iata,
@@ -326,8 +306,8 @@ impl Config {
 mod tests {
     use super::*;
 
-    /// Serializes every test that reads configuration, because the env
-    /// override test mutates process-wide MESHCORE_* variables.
+    /// Serializes every test that reads configuration, because one test sets
+    /// process-wide MESHCORE_* variables to prove they are ignored.
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn write_config(text: &str) -> tempfile::TempDir {
@@ -597,16 +577,23 @@ mod tests {
     }
 
     #[test]
-    fn stats_log_environment_override_disables_reporting() {
-        let _lock = ENV_LOCK.lock().unwrap();
+    fn stats_log_and_log_level_come_from_the_broker_section() {
         let base = minimal_document("expected_audience: aud");
-        let dir = write_config(&format!("{base}broker:\n  stats_log: true\n"));
-        let path = dir.path().join("config.yaml");
-        // SAFETY: ENV_LOCK serializes environment changes across config tests.
-        unsafe { std::env::set_var("MESHCORE_BROKER_STATS_LOG", "false") };
-        let cfg = Config::load(&path);
-        unsafe { std::env::remove_var("MESHCORE_BROKER_STATS_LOG") };
-        assert!(!cfg.unwrap().stats_log);
+        let dir = write_config(&base);
+        let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+        assert!(cfg.stats_log);
+        assert_eq!(cfg.log_level, "info");
+        let dir = write_config(&format!(
+            "{base}broker:\n  stats_log: false\n  log_level: ' DEBUG '\n"
+        ));
+        let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+        assert!(!cfg.stats_log);
+        assert_eq!(cfg.log_level, "debug");
+        for bad in ["verbose", "", "info,rmqtt=trace"] {
+            let dir = write_config(&format!("{base}broker:\n  log_level: '{bad}'\n"));
+            let error = Config::load(dir.path().join("config.yaml")).unwrap_err();
+            assert!(error.to_string().contains("broker.log_level"), "{bad}");
+        }
     }
 
     #[test]
@@ -621,10 +608,12 @@ mod tests {
             let dir = write_config(&doc);
             let config = Config::load(dir.path().join("config.yaml")).unwrap();
             assert!(config.trusted_proxies[0].is_universal(), "{entry}");
-            // The same file refuses to start once rejection is enabled by env.
-            unsafe { std::env::set_var("MESHCORE_MQTT_REJECT_UNIVERSAL_TRUSTED_PROXIES", "true") };
-            let refused = Config::load(dir.path().join("config.yaml"));
-            unsafe { std::env::remove_var("MESHCORE_MQTT_REJECT_UNIVERSAL_TRUSTED_PROXIES") };
+            // The same range refuses to start once rejection is enabled.
+            let strict = write_config(&doc.replace(
+                "  host: 127.0.0.1",
+                "  host: 127.0.0.1\n  reject_universal_trusted_proxies: true",
+            ));
+            let refused = Config::load(strict.path().join("config.yaml"));
             assert!(
                 refused.unwrap_err().to_string().contains("trusted_proxies"),
                 "{entry}"
@@ -864,21 +853,15 @@ mod tests {
     }
 
     #[test]
-    fn env_overrides_win_over_yaml_values() {
+    fn environment_variables_never_change_settings() {
         let _lock = ENV_LOCK.lock().unwrap();
-        const NAMES: [&str; 12] = [
+        const NAMES: [&str; 6] = [
             "MESHCORE_MQTT_WS_PORT",
-            "MESHCORE_MQTT_HOST",
             "MESHCORE_AUTH_EXPECTED_AUDIENCE",
-            "MESHCORE_AUTH_TOKEN_MAX_AGE_SECONDS",
             "MESHCORE_BROKER_NAME",
-            "MESHCORE_SUBSCRIBERS_DEFAULT_MAX_CONNECTIONS",
-            "MESHCORE_MQTT_JSON_PUBLISH_MAX_BYTES",
-            "MESHCORE_MESHCORE_IO_ENABLED",
+            "MESHCORE_INGRESS_MODE",
             "MESHCORE_TARGET_MQTT_URL",
-            "MESHCORE_TARGET_MQTT_USERNAME",
-            "MESHCORE_HEALTHCHECK_HTTP_TIMEOUT_MS",
-            "MESHCORE_AUTH_REQUIRE_EXP",
+            "MESHCORE_CONFIG",
         ];
         struct Cleanup;
         impl Drop for Cleanup {
@@ -890,35 +873,45 @@ mod tests {
                 }
             }
         }
-        // SAFETY: the dedicated MESHCORE_* names are only read by this test
-        // (serialized by ENV_LOCK) and removed by the Cleanup guard.
+        // SAFETY: these names are only touched by this test (serialized by
+        // ENV_LOCK) and removed by the Cleanup guard.
         unsafe {
             std::env::set_var(NAMES[0], "1885");
-            std::env::set_var(NAMES[1], "127.0.0.1");
-            std::env::set_var(NAMES[2], "env-aud");
-            std::env::set_var(NAMES[3], "60");
-            std::env::set_var(NAMES[4], "EnvBroker");
-            std::env::set_var(NAMES[5], "9");
-            std::env::set_var(NAMES[6], "4000");
-            std::env::set_var(NAMES[7], "true");
-            std::env::set_var(NAMES[8], "mqtts://env.example.com:8883");
-            std::env::set_var(NAMES[9], "'envuser'");
-            std::env::set_var(NAMES[10], "5000");
-            std::env::set_var(NAMES[11], "true");
+            std::env::set_var(NAMES[1], "env-aud");
+            std::env::set_var(NAMES[2], "EnvBroker");
+            std::env::set_var(NAMES[3], "enforce");
+            std::env::set_var(NAMES[4], "mqtts://env.example.com:8883");
+            std::env::set_var(NAMES[5], "/tmp/elsewhere.yaml");
         }
         let _cleanup = Cleanup;
         let dir = write_config(&minimal_document("  expected_audience: yaml-aud\n"));
         let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
-        assert_eq!(cfg.listener.port(), 1885);
-        assert_eq!(cfg.expected_audience, "env-aud");
-        assert_eq!(cfg.token_max_age_seconds, 60);
-        assert!(cfg.require_exp);
-        assert_eq!(cfg.broker_name, "EnvBroker");
-        assert_eq!(cfg.json_publish_max_bytes, 4_000);
-        assert_eq!(cfg.healthcheck.timeout_ms, 5_000);
-        assert!(cfg.target_mqtt.enabled);
-        // Surrounding quotes are stripped from target credentials.
-        assert_eq!(cfg.target_mqtt.username, "envuser");
-        assert!(cfg.meshcore_io.enabled);
+        assert_eq!(cfg.listener.port(), 1883);
+        assert_eq!(cfg.expected_audience, "yaml-aud");
+        assert_eq!(cfg.broker_name, "");
+        assert_eq!(cfg.ingress.mode, IngressMode::Observe);
+        assert!(!cfg.target_mqtt.enabled);
+    }
+
+    #[test]
+    fn ignored_environment_lists_former_overrides_and_rust_log() {
+        let names = ignored_environment([
+            "PATH",
+            "RUST_LOG",
+            "MESHCORE_MQTT_WS_PORT",
+            "MESHCORE_CONFIG",
+            "MESHCORE_MQTT_WS_PORT",
+            "meshcore_lowercase",
+            "RUST_BACKTRACE",
+        ]);
+        assert_eq!(
+            names,
+            ["MESHCORE_CONFIG", "MESHCORE_MQTT_WS_PORT", "RUST_LOG"]
+        );
+    }
+
+    #[test]
+    fn the_config_path_is_fixed() {
+        assert_eq!(CONFIG_PATH, "/run/configs/meshcore-mqtt-broker-config.yaml");
     }
 }

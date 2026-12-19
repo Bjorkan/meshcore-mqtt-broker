@@ -130,8 +130,7 @@ impl Default for MeshcoreIoDocument {
 
 #[derive(Deserialize)]
 pub(super) struct Mqtt {
-    /// Required at resolution time, but the legacy deployment allows the
-    /// `MESHCORE_MQTT_WS_PORT` environment override to provide it.
+    /// Required at resolution time.
     pub(super) ws_port: Option<u16>,
     /// Hostnames (e.g. `localhost`) are resolved like the legacy broker.
     pub(super) host: Option<String>,
@@ -160,6 +159,8 @@ pub(super) struct Broker {
     pub(super) name: String,
     /// Print one [STATS] line to stdout per minute by default.
     pub(super) stats_log: bool,
+    /// Log verbosity: error, warn, info, debug or trace.
+    pub(super) log_level: String,
 }
 
 impl Default for Broker {
@@ -168,6 +169,7 @@ impl Default for Broker {
             // An absent broker section keeps the legacy empty name.
             name: String::new(),
             stats_log: true,
+            log_level: "info".into(),
         }
     }
 }

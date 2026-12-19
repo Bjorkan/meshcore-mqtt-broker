@@ -20,6 +20,7 @@ async fn status_state() -> StatusState {
         json_publish_max_bytes: 8_192,
         broker_name: "test".into(),
         stats_log: false,
+        log_level: "info".into(),
         expected_audience: "test".into(),
         token_max_age_seconds: 0,
         require_exp: false,

@@ -153,6 +153,7 @@ async fn start_listener(
         json_publish_max_bytes: 8_192,
         broker_name: "integration".into(),
         stats_log: false,
+        log_level: "info".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
         require_exp: false,
@@ -5034,9 +5035,11 @@ fn shutdown_cancels_pending_blocklist_installation() {
     });
 }
 
-/// Run the real broker binary, optionally leave a live or persistent offline
-/// MQTT session behind, send SIGTERM, and require a clean exit that reaches
-/// the end of shutdown (after integration cleanup) within an external limit.
+/// Run the production broker service (`runtime::run`, as `main` does),
+/// optionally leave a live or persistent offline MQTT session behind, then
+/// trigger shutdown and require `run` to return Ok (after integration
+/// cleanup) within an external limit. The service runs on its own runtime
+/// thread, so a lock held inside one poll cannot also stall the timeout.
 async fn sigterm_case(session: Option<bool>) {
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -5046,9 +5049,9 @@ async fn sigterm_case(session: Option<bool>) {
     // Runtime-generated credential: no secret literal in test code.
     let password = format!("shutdown-{}", uuid::Uuid::new_v4());
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.yaml");
+    let path = dir.path().join("config.yaml");
     std::fs::write(
-        &config,
+        &path,
         format!(
             "mqtt:\n  ws_port: {port}\n  host: 127.0.0.1\n\
              broker:\n  stats_log: false\n\
@@ -5060,14 +5063,21 @@ async fn sigterm_case(session: Option<bool>) {
         ),
     )
     .unwrap();
-    let log = dir.path().join("broker.log");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_meshcore-mqtt-broker"))
-        .env("MESHCORE_CONFIG", &config)
-        .env("RUST_LOG", "info")
-        .stdout(std::fs::File::create(&log).unwrap())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let config = Arc::new(Config::load(&path).unwrap());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(meshcore_mqtt_broker::runtime::run(config, async {
+            let _ = stop_rx.await;
+            Ok(())
+        }));
+        let _ = done_tx.send(result.map_err(|error| error.to_string()));
+    });
     let ready = async {
         while tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
@@ -5105,36 +5115,18 @@ async fn sigterm_case(session: Option<bool>) {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     }
-    let status = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let exited = tokio::task::spawn_blocking(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                return Some(status);
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    })
-    .await
-    .unwrap();
+    stop_tx.send(()).unwrap();
+    let finished =
+        tokio::task::spawn_blocking(move || done_rx.recv_timeout(Duration::from_secs(20)))
+            .await
+            .unwrap();
     drop(live);
-    let output = std::fs::read_to_string(&log).unwrap();
-    let status =
-        exited.unwrap_or_else(|| panic!("broker hung after SIGTERM ({session:?}):\n{output}"));
-    assert!(status.success(), "exit {status:?} ({session:?}):\n{output}");
-    assert!(
-        output.contains("shutdown: broker stopped"),
-        "shutdown did not finish ({session:?}):\n{output}"
-    );
+    match finished {
+        Ok(result) => {
+            result.unwrap_or_else(|error| panic!("shutdown failed ({session:?}): {error}"))
+        }
+        Err(_) => panic!("broker hung during shutdown ({session:?})"),
+    }
 }
 
 #[tokio::test]

@@ -9,9 +9,9 @@ overrides and builds the validated runtime configuration. Follow
   `maxConnections`, numeric-string compatibility and the `role` alias unless an incompatible change is explicitly approved. `policy` is canonical, both keys together fail, neither selects policy 3.
 - `builtin-policies.yaml` defines immutable IDs 1/2/3. `policies.rs` compiles each policy once into shared `Arc<AccessPolicy>`; all three fields (`subscribe`, `publish`, `redact`) are required. Reject normalized ID collisions, unknown subscriber/policy fields, nulls, unknown references and altered built-ins. Preserve case-sensitive policy IDs and exact username lookup with case-insensitive duplicate detection.
 - Preserve ordinary MQTT wildcard matching, protected-root literal checks and bounds: 128 combined filters, 256 selectors, 16 selector segments, 256 selector bytes, 65536 traversal units, 32 topic levels. Shared filters are forbidden. Keep `redaction.rs` duplicate-key rejection and two-pass shape validation in `policies.rs`. Matched malformed/incompatible JSON must fail closed; incoming RETAIN never bypasses validation. Never project storage or integration input.
-- Environment values override YAML. Missing or whitespace-only variables do
-  not override file values; malformed booleans and numbers must be explicit
-  configuration errors.
+- The YAML file at `CONFIG_PATH` is the only configuration source. Never read
+  settings or the config path from environment variables; `ignored_environment`
+  exists only so startup can warn about leftover `MESHCORE_*` and `RUST_LOG`.
 - `validation.rs` owns listener/URL/range checks and mandatory outbound TLS
   verification. Raw legacy options that are always denied belong in
   `document.rs`, not in validated runtime types.
@@ -21,12 +21,12 @@ overrides and builds the validated runtime configuration. Follow
   credentials, subscriber passwords or MeshCore.io private keys in errors or
   logs.
 - Update config unit tests and `tests/fixtures/` together for schema changes.
-  Test YAML, environment precedence, invalid input, policy compile/projection bounds, built-in equivalence, legacy alias conflicts and secret redaction. Do
+  Test YAML, ignored environment variables, invalid input, policy compile/projection bounds, built-in equivalence, legacy alias conflicts and secret redaction. Do
   not write back to the mounted configuration or add dynamic reload state.
 
 Remote plaintext integration URLs require an explicit `allow_insecure_transport` override; localhost and literal loopback are allowed for tests. Target MQTT public-extension export is opt-in.
 
-Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.
+Validate trusted proxies with IpNetwork::trusted_proxy. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.
 
 Resolve ingress overrides and limits in ingress.rs. Keep state outside Config.
 
