@@ -1,36 +1,28 @@
 use super::{Ingress, IngressMode};
-use std::{
-    collections::HashMap,
-    hash::Hash,
-    time::{Duration, Instant},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 const TOKEN: u128 = 1_000_000_000;
 
-struct Bucket {
-    at: Instant,
-    credit: u128,
-}
-
-impl Bucket {
-    fn available(&self, now: Instant, rate: u32) -> u128 {
-        let elapsed = now.saturating_duration_since(self.at).as_nanos();
-        self.credit
-            .saturating_add(elapsed.saturating_mul(rate.into()))
-    }
+// Each table has one immutable rate. In units of rate * nanoseconds, a
+// successful debit moves the full-refill time forward by exactly TOKEN.
+// Equal deadlines are ordered by key. Both indexes have one row per key.
+struct Buckets<K> {
+    origin: Option<Instant>,
+    entries: BTreeMap<K, u128>,
+    refill: BTreeSet<(u128, K)>,
+    evicted: u64,
 }
 
 impl<K> Default for Buckets<K> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            last_prune: None,
+            origin: None,
+            entries: BTreeMap::new(),
+            refill: BTreeSet::new(),
+            evicted: 0,
         }
     }
-}
-struct Buckets<K> {
-    entries: HashMap<K, Bucket>,
-    last_prune: Option<Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +31,7 @@ enum Refusal {
     Key,
 }
 
-impl<K: Eq + Hash + Clone> Buckets<K> {
+impl<K: Ord + Copy> Buckets<K> {
     fn spend(
         &mut self,
         key: K,
@@ -52,45 +44,30 @@ impl<K: Eq + Hash + Clone> Buckets<K> {
         if rate == 0 {
             return Ok(());
         }
-        let capacity = u128::from(burst) * TOKEN;
-        let full = self.entries.len() >= limit && !self.entries.contains_key(&key);
-        if full
-            || self
-                .last_prune
-                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
-        {
-            self.entries
-                .retain(|_, b| b.available(now, rate) < capacity);
-            self.last_prune = Some(now);
-        }
-        if self.entries.len() >= limit && !self.entries.contains_key(&key) {
-            // Never lock out a newcomer because the table is full: that would
-            // let anyone who fills it with spent buckets refuse every observer
-            // whose idle bucket was pruned. Evict the bucket closest to full
-            // instead. Its owner regains at most the credit it was missing.
-            if let Some(idlest) = self
-                .entries
-                .iter()
-                .max_by_key(|(_, b)| b.available(now, rate))
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&idlest);
-            }
-            tracing::debug!(
-                limit,
-                "publication budget table full, evicted the idlest bucket"
-            );
-        }
-        let b = self.entries.entry(key).or_insert(Bucket {
-            at: now,
-            credit: capacity,
-        });
-        let available = b.available(now, rate).min(capacity);
-        if available < TOKEN {
+        let origin = *self.origin.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(origin).as_nanos();
+        let clock = elapsed.saturating_mul(rate.into());
+        let old = self.entries.get(&key).copied();
+        let deadline = old.unwrap_or(clock).max(clock).saturating_add(TOKEN);
+        if deadline - clock > u128::from(burst) * TOKEN {
             return Err(reason);
         }
-        b.at = now.max(b.at);
-        b.credit = available - TOKEN;
+
+        if let Some(previous) = old {
+            self.refill.remove(&(previous, key));
+        }
+        // Reclaim at most one other entry per debit, even after long idle
+        // periods. At capacity the earliest deadline has the least debt.
+        let full = old.is_none() && self.entries.len() >= limit;
+        if let Some(&(first, id)) = self.refill.first()
+            && (full || first <= clock)
+        {
+            self.refill.pop_first();
+            self.entries.remove(&id);
+            self.evicted += u64::from(first > clock);
+        }
+        self.entries.insert(key, deadline);
+        self.refill.insert((deadline, key));
         Ok(())
     }
 }
@@ -111,9 +88,9 @@ impl Ingress {
         if hex::decode_to_slice(key, &mut bytes).is_err() {
             return false;
         }
-        let result = {
+        let (result, evicted) = {
             let mut budgets = self.0.publish.lock().expect("publication budgets");
-            budgets
+            let result = budgets
                 .addresses
                 .spend(
                     super::group(ip),
@@ -132,8 +109,14 @@ impl Ingress {
                         now,
                         Refusal::Key,
                     )
-                })
+                });
+            let evicted = std::mem::take(&mut budgets.addresses.evicted)
+                + std::mem::take(&mut budgets.keys.evicted);
+            (result, evicted)
         };
+        if evicted > 0 {
+            tracing::debug!(evicted, "publication budget capacity reached");
+        }
         if let Err(reason) = result {
             tracing::debug!(?reason,mode=?c.mode,"publish quota reached");
             return c.mode == IngressMode::Observe;
@@ -145,6 +128,8 @@ impl Ingress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
     #[test]
     fn address_is_spent_first_even_when_key_is_empty() {
         let t = Instant::now();
@@ -195,5 +180,51 @@ mod tests {
             buckets.spend(2, 50, 2, 2, at(30), Refusal::Key),
             Err(Refusal::Key)
         );
+    }
+
+    #[test]
+    fn refill_index_stays_bounded_under_churn() {
+        let t = Instant::now();
+        let mut b = Buckets::default();
+        for key in 0..10_000 {
+            assert_eq!(b.spend(key, 1, 2, 128, t, Refusal::Key), Ok(()));
+            assert_eq!(b.spend(key, 1, 2, 128, t, Refusal::Key), Ok(()));
+            assert_eq!(b.entries.len(), b.refill.len());
+            assert!(b.entries.len() <= 128);
+        }
+        assert_eq!(b.evicted, 10_000 - 128);
+        for (&key, &deadline) in &b.entries {
+            assert!(b.refill.contains(&(deadline, key)));
+        }
+        let later = t + Duration::from_secs(3);
+        assert_eq!(b.spend(10_000, 1, 2, 128, later, Refusal::Key), Ok(()));
+        assert_eq!(b.evicted, 10_000 - 128);
+        assert_eq!(b.spend(10_001, 0, 2, 128, later, Refusal::Key), Ok(()));
+        assert!(!b.entries.contains_key(&10_001));
+    }
+
+    #[test]
+    fn concurrent_keys_share_one_address_burst() {
+        let gate = Ingress::new(crate::config::IngressConfig {
+            mode: IngressMode::Enforce,
+            publish_burst_per_ip: 4,
+            publish_rate_per_key: 0,
+            ..Default::default()
+        });
+        let ip = "192.0.2.1".parse().unwrap();
+        let now = Instant::now();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0u8..16)
+                .map(|i| {
+                    let gate = &gate;
+                    scope.spawn(move || gate.spend_publish(ip, &hex::encode([i; 32]), now))
+                })
+                .collect();
+            let accepted = jobs.into_iter().map(|j| j.join().unwrap()).filter(|ok| *ok);
+            assert_eq!(accepted.count(), 4);
+        });
+        let budgets = gate.0.publish.lock().unwrap();
+        assert_eq!(budgets.addresses.entries.len(), 1);
+        assert!(budgets.keys.entries.is_empty());
     }
 }

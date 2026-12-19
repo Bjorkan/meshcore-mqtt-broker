@@ -30,6 +30,6 @@ No retained replay or detached per-SUBSCRIBE replay tasks.
 
 Keep one reserved kick control slot independent of data saturation. Close mailbox admission before draining for takeover; restore pending inflight entries and offline backlog in existing queues, not in the mailbox.
 
-Charge observer PUBLISH and Wills once, before payload validation and integration offers. Reconnects do not reset credit. Exhaustion in enforce mode rejects the publication and closes the sender. An over-budget Will is suppressed. Subscriber commands and outbound delivery are exempt.
+Charge observer PUBLISH and Wills once, before payload validation and integration offers. Reconnects do not reset credit. Exhaustion in enforce mode rejects the publication and closes the sender. An over-budget Will is suppressed. Subscriber commands and outbound delivery are exempt. Keep one refill deadline per bucket and bound cleanup work per debit.
 
 Use the RMQTT generation’s effective PROXY address for the shared IP publication budget. Apply it before observer credit, including on Wills.
