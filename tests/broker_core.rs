@@ -133,6 +133,7 @@ async fn start_configured(
         broker_name: "integration".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
+        require_exp: false,
         ingress,
         max_iat_ahead_seconds: 0,
         token_max_lifetime_seconds: 604_800,
