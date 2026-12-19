@@ -55,6 +55,7 @@ pub struct Config {
     pub broker_name: String,
     pub expected_audience: String,
     pub token_max_age_seconds: i64,
+    pub require_exp: bool,
     pub max_iat_ahead_seconds: u64,
     pub token_max_lifetime_seconds: u64,
     pub subscribers: HashMap<String, Subscriber>,
@@ -339,6 +340,7 @@ impl fmt::Debug for Config {
             .field("broker_name", &self.broker_name)
             .field("expected_audience", &self.expected_audience)
             .field("token_max_age_seconds", &self.token_max_age_seconds)
+            .field("require_exp", &self.require_exp)
             .field("subscribers", &self.subscribers)
             .field("allowed_iata", &self.allowed_iata)
             .field("secondary_iata", &self.secondary_iata)

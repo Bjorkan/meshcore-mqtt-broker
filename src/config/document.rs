@@ -171,6 +171,8 @@ pub(super) struct Auth {
     #[serde(default)]
     pub(super) token_max_age_seconds: i64,
     #[serde(default)]
+    pub(super) require_exp: bool,
+    #[serde(default)]
     pub(super) max_iat_ahead_seconds: u64,
     #[serde(default = "week")]
     pub(super) token_max_lifetime_seconds: u64,
