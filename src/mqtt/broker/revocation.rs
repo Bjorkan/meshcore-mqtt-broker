@@ -5,8 +5,12 @@ use std::{
     collections::HashMap,
     io,
     net::IpAddr,
+    ops::Deref,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -14,26 +18,53 @@ use std::{
 pub(super) struct Session {
     revoked: bool,
 }
-pub(super) type Sessions = Arc<Mutex<HashMap<Id, Session>>>;
+/// Authenticated generations. `revoked` counts entries whose flag is set,
+/// so the per-delivery check can skip the shared lock when nothing is
+/// revoked. Both are changed together under the map lock.
+#[derive(Default)]
+pub(super) struct SessionTable {
+    map: Mutex<HashMap<Id, Session>>,
+    pub(super) revoked: AtomicUsize,
+}
+impl Deref for SessionTable {
+    type Target = Mutex<HashMap<Id, Session>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+pub(super) type Sessions = Arc<SessionTable>;
 
 impl MeshcoreHandler {
     pub(super) fn blocked_login(&self, ip: IpAddr, key: Option<&str>, rules: &Rules) -> bool {
         rules.ip(ip) || rules.key(key)
     }
     fn key_blocked(&self, id: &Id, rules: &Rules) -> bool {
+        if !rules.has_keys() {
+            return false;
+        }
         let user = id.username_ref();
         !self.config.subscribers.contains_key(user)
             && rules.key(crate::mqtt::auth::observer_key(user).as_deref())
     }
+    /// Runs for every recipient of every message: no allocation and no
+    /// shared lock unless a key rule or a revoked generation exists.
     pub(super) fn revoked(&self, id: &Id, rules: &Rules) -> bool {
         id.remote_addr.is_some_and(|a| rules.ip(a.ip()))
             || self.key_blocked(id, rules)
-            || self
-                .sessions
-                .lock()
-                .expect("sessions")
-                .get(id)
-                .is_some_and(|s| s.revoked)
+            || self.sessions.revoked.load(Ordering::Acquire) > 0
+                && self
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .get(id)
+                    .is_some_and(|s| s.revoked)
+    }
+    /// Drop one generation's entry, keeping the revoked count exact.
+    pub(super) fn forget_session(&self, id: &Id) {
+        let mut map = self.sessions.lock().expect("sessions");
+        if map.remove(id).is_some_and(|s| s.revoked) {
+            self.sessions.revoked.fetch_sub(1, Ordering::Release);
+        }
     }
 
     /// Build the entire replacement off the runtime. Never publish a partial file.
@@ -49,6 +80,7 @@ impl MeshcoreHandler {
                         || self.key_blocked(id, rules))
                 {
                     s.revoked = true;
+                    self.sessions.revoked.fetch_add(1, Ordering::Release);
                 }
             }
         });

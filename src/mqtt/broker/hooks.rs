@@ -261,7 +261,7 @@ impl MeshcoreHandler {
     }
 
     fn release(&self, id: &rmqtt::types::Id) {
-        self.sessions.lock().expect("sessions").remove(id);
+        self.forget_session(id);
         self.auth.release(&id.to_string(), id.username_ref());
         if let Some(Principal::Publisher { public_key }) = self.principal(id.username_ref()) {
             // Pinned to the exact generation: a stale disconnect can never
@@ -638,6 +638,41 @@ mod tests {
         assert_eq!(handler.notifications.delayed_close_count(), 1);
         handler.stop_delayed_closes().await;
         assert_eq!(handler.notifications.delayed_close_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoked_count_tracks_flagged_generations_exactly() {
+        use std::sync::atomic::Ordering;
+        let handler = test_handler().await;
+        let id = rmqtt::types::Id::new(
+            0,
+            0,
+            None,
+            Some("192.0.2.1:1000".parse().unwrap()),
+            "client".into(),
+            Some("viewer".into()),
+        );
+        handler
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id.clone(), revocation::Session::default());
+        assert!(!handler.revoked(&id, &handler.ingress.rules()));
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked.txt");
+        std::fs::write(&path, "192.0.2.1\n").unwrap();
+        handler.reload_blocklist(&path).await.unwrap();
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 1);
+        // A reload that no longer matches keeps the flag and the count.
+        std::fs::write(&path, "").unwrap();
+        handler.reload_blocklist(&path).await.unwrap();
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 1);
+        assert!(handler.revoked(&id, &handler.ingress.rules()));
+        handler.forget_session(&id);
+        handler.forget_session(&id);
+        assert_eq!(handler.sessions.revoked.load(Ordering::Acquire), 0);
+        assert!(!handler.revoked(&id, &handler.ingress.rules()));
     }
 
     #[tokio::test]

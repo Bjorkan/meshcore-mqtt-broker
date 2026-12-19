@@ -31,6 +31,9 @@ impl Rules {
             .iter()
             .any(|(&(v4, len), set)| v4 == ip.is_ipv4() && set.contains(&network(ip, len)))
     }
+    pub fn has_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
     pub fn key(&self, key: Option<&str>) -> bool {
         if self.keys.is_empty() {
             return false;
