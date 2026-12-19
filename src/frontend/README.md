@@ -32,3 +32,5 @@ For a trusted TCP peer, `forwarded_source` parses all `X-Forwarded-For` values a
 See [frontend invariants](AGENTS.md) before changing proxy trust, buffering or admission.
 
 Reserve ingress capacity for the effective client address before opening a loopback WebSocket. Keep its permit through transport close. HTTP status remains outside this quota.
+
+Subscribe to blocklist updates before admission. Race each transport against address revocation, including sockets still waiting for CONNECT.

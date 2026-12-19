@@ -4768,10 +4768,75 @@ async fn abandoned_upgrades_use_the_verified_source_once() {
     tasks.shutdown().await;
 }
 
-async fn check_will_budget(
+#[tokio::test]
+async fn blocklist_reload_revokes_live_keys_and_keeps_last_good_rules() {
+    let cfg = meshcore_mqtt_broker::config::IngressConfig {
+        mode: meshcore_mqtt_broker::config::IngressMode::Off,
+        ..Default::default()
+    };
+    let broker = start_listener(None, None, None, None, 4096, cfg, false).await;
+    let (key, token) = observer_with_seed(1);
+    let a = format!("v1_{key}");
+    let mut peer = connect(broker.port, "live", &a, &token).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocked");
+    std::fs::write(&path, key.to_ascii_lowercase()).unwrap();
+    broker.handler.reload_blocklist(&path).await.unwrap();
+    assert_socket_closed(&mut peer, "key revoked").await;
+    std::fs::write(&path, "bad rule").unwrap();
+    assert!(broker.handler.reload_blocklist(&path).await.is_err());
+    std::fs::remove_file(&path).unwrap();
+    assert!(broker.handler.reload_blocklist(&path).await.is_err());
+    let (_, ack) = refused_observer_attempt(broker.port, true, "later", &a, &token).await;
+    assert_eq!(ack[3], 0x87);
+    let empty = dir.path().join("next");
+    std::fs::write(&empty, "").unwrap();
+    std::fs::rename(empty, &path).unwrap();
+    broker.handler.reload_blocklist(&path).await.unwrap();
+    let _next = connect(broker.port, "live", &a, &token).await;
+}
+
+#[tokio::test]
+async fn blocklist_cancels_idle_and_subscriber_transports_by_host() {
+    let broker = start_listener(None, None, None, None, 4096, Default::default(), true).await;
+    let mut tasks = tokio::task::JoinSet::new();
+    let ip = "2001:db8::1";
+    let mut idle = forwarded_socket(&broker, ip, true, &mut tasks).await;
+    let mut sub = forwarded_socket(&broker, ip, true, &mut tasks).await;
+    sub.send(Message::Binary(
+        mqtt_connect("read", "full", &broker.password).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read_packet(&mut sub).await, [0x20, 2, 0, 0]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocked");
+    // The observer matches both rules, the subscriber and idle socket only IP.
+    let mut observer = forwarded_socket(&broker, ip, true, &mut tasks).await;
+    let (key, token) = observer_identity();
+    let packet = mqtt_connect("both", &format!("v1_{key}"), &token);
+    observer.send(Message::Binary(packet.into())).await.unwrap();
+    assert_eq!(read_packet(&mut observer).await, [0x20, 2, 0, 0]);
+    std::fs::write(&path, format!("{ip}\n{key}\n")).unwrap();
+    broker.handler.reload_blocklist(&path).await.unwrap();
+    assert_socket_closed(&mut observer, "both rules").await;
+    assert_socket_closed(&mut idle, "idle").await;
+    assert_socket_closed(&mut sub, "subscriber").await;
+    assert_eq!(
+        try_forwarded_socket(&broker, ip, true, &mut tasks)
+            .await
+            .err(),
+        Some(403)
+    );
+    let _other = forwarded_socket(&broker, "2001:db8::2", true, &mut tasks).await;
+    tasks.shutdown().await;
+}
+
+async fn check_will_delivery(
     v5: bool,
     cfg: meshcore_mqtt_broker::config::IngressConfig,
     expect_will: bool,
+    revoke: bool,
 ) {
     let sink = Arc::new(RecordingTarget::default());
     sink.connected.store(true, Ordering::Release);
@@ -4812,6 +4877,26 @@ async fn check_will_budget(
     assert_eq!(read_packet(&mut peer).await[3], 0);
     publish_observer(&mut peer, v5, &topic, &online).await;
     assert_eq!(decode_publish(&read_packet(&mut sub).await).1, online);
+    if revoke {
+        // Keep the entry busy through both reloads. Revocation must persist
+        // after removing the matching key and before the retry can kick.
+        let guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "owner".into()))
+            .try_lock()
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked");
+        std::fs::write(&path, &key).unwrap();
+        broker.handler.reload_blocklist(&path).await.unwrap();
+        std::fs::write(&path, "").unwrap();
+        broker.handler.reload_blocklist(&path).await.unwrap();
+        drop(guard);
+    }
     drop(peer);
     timeout(Duration::from_secs(5), async {
         while broker.handler.observer_count() != 0 {
@@ -4842,7 +4927,7 @@ async fn key_budget_charges_publish_and_will_once_each() {
                 publish_burst_per_key: burst,
                 ..Default::default()
             };
-            check_will_budget(v5, cfg, burst == 2).await;
+            check_will_delivery(v5, cfg, burst == 2, false).await;
         }
     }
 }
@@ -4858,7 +4943,92 @@ async fn address_budget_charges_publish_and_will_once_each() {
                 publish_burst_per_ip: burst,
                 ..Default::default()
             };
-            check_will_budget(v5, cfg, burst == 2).await;
+            check_will_delivery(v5, cfg, burst == 2, false).await;
         }
     }
+}
+
+#[tokio::test]
+async fn blocklist_suppresses_will_even_after_rule_removal() {
+    for v5 in [false, true] {
+        check_will_delivery(v5, Default::default(), false, true).await;
+    }
+}
+
+#[tokio::test]
+async fn revoked_pending_generation_cannot_activate_or_displace_its_replacement() {
+    for v5 in [false, true] {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (key, token) = observer_identity();
+        let user = format!("v1_{key}");
+        let gate = PostAuthGate::post_auth("pending", &user);
+        let _registration = gate.install(&broker).await;
+        let mut pending = websocket(broker.port).await;
+        let packet = if v5 {
+            raw_connect_v5("pending", &user, &token)
+        } else {
+            mqtt_connect("pending", &user, &token)
+        };
+        pending.send(Message::Binary(packet.into())).await.unwrap();
+        timeout(Duration::from_secs(5), gate.entered.wait())
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked");
+        std::fs::write(&path, &key).unwrap();
+        broker.handler.reload_blocklist(&path).await.unwrap();
+        std::fs::write(&path, "").unwrap();
+        broker.handler.reload_blocklist(&path).await.unwrap();
+        gate.disarm();
+        timeout(Duration::from_secs(5), gate.release.wait())
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut pending).await[3], 0);
+        let filter = format!("meshcore/STO/{key}/error");
+        assert!(protocol_subscribe(&mut pending, &filter, v5, 0).await >= 128);
+        assert_eq!(broker.handler.observer_count(), 0);
+
+        // A fresh generation with the same client ID must survive a retry.
+        let mut next = connect_observer(broker.port, v5, "pending", &user, &token).await;
+        assert_socket_closed(&mut pending, "replacement").await;
+        broker.handler.reload_blocklist(&path).await.unwrap();
+        assert_eq!(protocol_subscribe(&mut next, &filter, v5, 0).await, 0);
+        assert_eq!(broker.handler.observer_count(), 1);
+    }
+}
+
+#[test]
+fn shutdown_cancels_pending_blocklist_installation() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let broker = start_broker_with_heartbeat(None).await;
+        let (key, token) = observer_identity();
+        let user = format!("v1_{key}");
+        let mut peer = connect(broker.port, "live", &user, &token).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocked");
+        std::fs::write(&path, &key).unwrap();
+
+        // Occupy the only blocking worker so shutdown wins before file I/O.
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || wait.recv());
+        let reload = broker.handler.reload_blocklist(&path);
+        tokio::pin!(reload);
+        assert!(futures_util::poll!(&mut reload).is_pending());
+        broker.handler.ingress().stop();
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        assert_eq!(
+            reload.await.unwrap_err().kind(),
+            std::io::ErrorKind::Interrupted
+        );
+        let filter = format!("meshcore/STO/{key}/error");
+        assert_eq!(subscribe(&mut peer, 1, &filter).await, 0);
+        peer.close(None).await.unwrap();
+        wait_session_ended(&broker, "live").await;
+    });
 }

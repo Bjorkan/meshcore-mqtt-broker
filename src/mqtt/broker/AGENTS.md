@@ -37,3 +37,5 @@ Use the RMQTT generation’s effective PROXY address for the shared IP publicati
 Check registration before verification and recheck after Will Delay policy. Never reserve a key on a credential failure or activate ownership here.
 
 Only credential errors and pre-ID ConnectAbandoned events count as failed attempts. HandshakeFailed releases reservations only.
+
+revocation.rs pins the policy revision while marking exact generations, including pending handshakes. Revocation is permanent until release. Retry busy exact-ID closes outside locks. Discard a pending file read if shutdown has begun.

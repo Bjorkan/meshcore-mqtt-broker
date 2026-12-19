@@ -1,4 +1,6 @@
 //! Process-local admission for the external WebSocket listener.
+mod blocklist;
+pub(crate) use blocklist::Rules;
 mod failures;
 mod keys;
 mod publish;
@@ -20,6 +22,7 @@ fn group(ip: IpAddr) -> IpAddr {
 pub struct Ingress(Arc<State>);
 struct State {
     config: IngressConfig,
+    rules: tokio::sync::watch::Sender<Rules>,
     stopping: std::sync::atomic::AtomicBool,
     failures: Mutex<failures::Failures>,
     history: Mutex<keys::History>,
@@ -53,6 +56,7 @@ impl Ingress {
     pub fn new(config: IngressConfig) -> Self {
         Self(Arc::new(State {
             config,
+            rules: tokio::sync::watch::Sender::new(Rules::default()),
             stopping: false.into(),
             failures: Mutex::default(),
             history: Mutex::default(),
@@ -61,8 +65,12 @@ impl Ingress {
         }))
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        self.0.stopping.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn admit(&self, ip: IpAddr) -> Option<Permit> {
-        if self.held(ip, std::time::Instant::now()) {
+        if self.rules().ip(ip) || self.held(ip, std::time::Instant::now()) {
             return None;
         }
         let config = &self.0.config;

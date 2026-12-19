@@ -18,6 +18,7 @@ mqtt:
 
 ingress:
   mode: observe  # off, observe (debug diagnostics), enforce
+  blocklist_path: ""
   max_connections_per_ip: 100
   failed_login_block_seconds: 300
   failed_logins_per_minute: 10
