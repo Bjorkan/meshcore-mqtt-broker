@@ -27,9 +27,13 @@ pub fn principal_from_username(config: &Config, username: &str) -> Option<Princi
             policy: subscriber.policy.clone(),
         });
     }
+    observer_key(username).map(|public_key| Principal::Publisher { public_key })
+}
+
+pub(crate) fn observer_key(username: &str) -> Option<String> {
     let public_key = username.strip_prefix("v1_")?.trim().to_ascii_uppercase();
     (public_key.len() == 64 && public_key.bytes().all(|value| value.is_ascii_hexdigit()))
-        .then_some(Principal::Publisher { public_key })
+        .then_some(public_key)
 }
 
 #[derive(Clone)]
@@ -69,16 +73,15 @@ impl AuthService {
                 format!("Username must be v1_<64-hex-public-key>, got {username:?}."),
             ));
         };
-        let public_key = raw_key.trim().to_ascii_uppercase();
-        if public_key.len() != 64 || !public_key.bytes().all(|v| v.is_ascii_hexdigit()) {
+        let Some(public_key) = observer_key(username) else {
             return Err(ObserverError::new(
                 Code::AuthInvalidPublicKey,
                 format!(
                     "Username public key must be 64 hex characters, got length {}.",
-                    public_key.len()
+                    raw_key.trim().len()
                 ),
             ));
-        }
+        };
         if password.is_empty() {
             return Err(ObserverError::new(
                 Code::AuthMissingToken,

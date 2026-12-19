@@ -16,6 +16,7 @@ pub enum IngressMode {
 #[serde(default, deny_unknown_fields)]
 pub struct IngressConfig {
     pub mode: IngressMode,
+    pub new_keys_per_ip_per_hour: u32,
     pub publish_rate_per_ip: u32,
     pub publish_burst_per_ip: u32,
     pub publish_rate_per_key: u32,
@@ -27,6 +28,7 @@ impl Default for IngressConfig {
     fn default() -> Self {
         Self {
             mode: IngressMode::Observe,
+            new_keys_per_ip_per_hour: 20,
             publish_rate_per_ip: 50,
             publish_burst_per_ip: 5000,
             publish_rate_per_key: 50,
@@ -82,6 +84,12 @@ impl IngressConfig {
         )?;
         self.publish_rate_per_ip =
             number("publish_rate_per_ip", self.publish_rate_per_ip, 0, u32::MAX)?;
+        self.new_keys_per_ip_per_hour = number(
+            "new_keys_per_ip_per_hour",
+            self.new_keys_per_ip_per_hour,
+            0,
+            65_536,
+        )?;
         Ok(self)
     }
 }

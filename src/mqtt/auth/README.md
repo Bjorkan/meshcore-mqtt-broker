@@ -33,3 +33,5 @@ Unit tests exercise credential failures, clock/audience validation and generatio
 Weak Ed25519 keys and signatures are rejected.
 
 Observer tokens are limited to 4096 bytes. Require a positive integer iat. Set auth.require_exp to true to require exp. When supplied, exp must be an integer at least as large as iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. By default a token without exp has no age cutoff unless auth.token_max_age_seconds is positive. Explicit null is always invalid. Missing exp with auth.require_exp enabled returns AUTH_INVALID_TOKEN.
+
+Use observer_key for candidate lookups only. Successful authentication is required before committing an admission.

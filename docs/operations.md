@@ -147,3 +147,9 @@ Retained storage is disabled; all retained counters remain zero. Incoming RETAIN
 Session state is retained for at most five minutes after disconnect. Delayed observer Wills are not supported; configure immediate Wills. The broker deduplicates scheduled denial closes per connection generation.
 
 The 4096 total-session limit includes offline sessions. RMQTT's per-session mailbox is bounded to 1024 buffered entries plus one sender slot. At saturation, messages may be dropped and a new connection refused; reduce fan-out/publish rates and check slow consumers.
+
+### Observer registration
+
+Set ingress.new_keys_per_ip_per_hour to 20 by default, or 0 to disable. The first verified admission of an unfamiliar key starts its hour. Reconnecting does not extend it. Accepted JSON, including status Wills, makes a key familiar across addresses for seven idle days. Serial responses and commands do not count. The oldest of 65,536 recent keys is evicted first. At 16,384 registration address groups or 65,536 pairs, enforce mode refuses new state only.
+
+Every restart clears history. Measure the largest shared fleet before enforcement. A cold start with 25 keys behind one NAT and a limit of 20 leaves five waiting up to an hour. Use observe mode while sizing the threshold.

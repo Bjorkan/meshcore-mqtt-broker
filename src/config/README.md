@@ -41,3 +41,5 @@ Integration validation requires TLS for non-loopback destinations unless the ope
 Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.
 
 Resolve ingress overrides and limits in ingress.rs. Keep state outside Config.
+
+ingress.new_keys_per_ip_per_hour accepts 0 (disabled) through 65536 and defaults to 20.

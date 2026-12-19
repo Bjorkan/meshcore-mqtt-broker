@@ -4631,6 +4631,28 @@ async fn frontend_proxy_address_governs_real_publish_acl() {
     }
 }
 
+#[tokio::test]
+async fn registration_counts_only_verified_distinct_keys() {
+    for v5 in [false, true] {
+        let cfg = meshcore_mqtt_broker::config::IngressConfig {
+            mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+            new_keys_per_ip_per_hour: 1,
+            ..Default::default()
+        };
+        let broker = start_listener(None, None, None, None, 4096, cfg, false).await;
+        let (first, token) = observer_with_seed(1);
+        let (second, other) = observer_with_seed(2);
+        let a = format!("v1_{first}");
+        let b = format!("v1_{second}");
+        let (_, bad) = refused_observer_attempt(broker.port, v5, "invalid", &b, &token).await;
+        assert_eq!(bad[3], if v5 { 0x87 } else { 5 });
+        let _one = connect_observer(broker.port, v5, "first", &a, &token).await;
+        let (_, full) = refused_observer_attempt(broker.port, v5, "second", &b, &other).await;
+        assert_eq!(full[3], if v5 { 0x87 } else { 5 });
+        let _again = connect_observer(broker.port, v5, "again", &a, &token).await;
+    }
+}
+
 async fn check_will_budget(
     v5: bool,
     cfg: meshcore_mqtt_broker::config::IngressConfig,
