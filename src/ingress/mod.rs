@@ -1,4 +1,5 @@
 //! Process-local admission for the external WebSocket listener.
+mod keys;
 mod publish;
 use crate::config::{IngressConfig, IngressMode};
 use std::{
@@ -18,6 +19,7 @@ fn group(ip: IpAddr) -> IpAddr {
 pub struct Ingress(Arc<State>);
 struct State {
     config: IngressConfig,
+    history: Mutex<keys::History>,
     publish: Mutex<publish::Budgets>,
     sockets: Mutex<HashMap<IpAddr, u32>>,
 }
@@ -48,6 +50,7 @@ impl Ingress {
     pub fn new(config: IngressConfig) -> Self {
         Self(Arc::new(State {
             config,
+            history: Mutex::default(),
             publish: Mutex::default(),
             sockets: Mutex::default(),
         }))

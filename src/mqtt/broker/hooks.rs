@@ -131,6 +131,15 @@ impl MeshcoreHandler {
         changed.retain = false;
         changed.retained_clear = false;
 
+        if let Principal::Publisher { public_key } = principal
+            && !changed
+                .topic
+                .to_ascii_lowercase()
+                .ends_with("/serial/responses")
+        {
+            self.ingress
+                .remember_publisher(public_key, std::time::Instant::now());
+        }
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)
     }
@@ -252,6 +261,28 @@ impl Handler for MeshcoreHandler {
         match param {
             Parameter::ClientAuthenticate(info) => {
                 let username = info.username().map(AsRef::as_ref).unwrap_or_default();
+                let deny = || {
+                    (
+                        false,
+                        Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
+                    )
+                };
+                let Some(addr) = info.ipaddress() else {
+                    return deny();
+                };
+                let candidate = if self.config.subscribers.contains_key(username) {
+                    None
+                } else {
+                    crate::mqtt::auth::observer_key(username)
+                };
+                if !self.ingress.login_allowed(
+                    addr.ip(),
+                    candidate.as_deref(),
+                    std::time::Instant::now(),
+                    false,
+                ) {
+                    return deny();
+                }
                 let password = info.password().map(AsRef::as_ref).unwrap_or_default();
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -274,7 +305,20 @@ impl Handler for MeshcoreHandler {
                             Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
                         )
                     }
-                    Ok(_) => {
+                    Ok(principal) => {
+                        let key = match &principal {
+                            Principal::Publisher { public_key } => Some(public_key.as_str()),
+                            _ => None,
+                        };
+                        if !self.ingress.login_allowed(
+                            addr.ip(),
+                            key,
+                            std::time::Instant::now(),
+                            true,
+                        ) {
+                            self.auth.release(&info.id().to_string(), username);
+                            return deny();
+                        }
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
                         // ClientEstablished, after successful CONNACK transmission.
