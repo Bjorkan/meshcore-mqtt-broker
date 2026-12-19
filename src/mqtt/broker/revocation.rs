@@ -41,7 +41,7 @@ impl MeshcoreHandler {
             return true;
         }
         if rules.key(key) {
-            self.ingress.stats().update(|e| e.blocked += 1);
+            self.ingress.stats().update(|e| e.blocked.add(1));
             return true;
         }
         false
@@ -79,6 +79,9 @@ impl MeshcoreHandler {
     pub async fn reload_blocklist(&self, path: &Path) -> io::Result<()> {
         let path = path.to_owned();
         let rules = tokio::task::spawn_blocking(move || Rules::load(&path)).await??;
+        if self.ingress.stopping() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         self.ingress.install(rules, |rules| {
             // Lock order is policy then generations. A successful login is either
             // in this snapshot or sees the replacement before it can commit.
@@ -88,7 +91,7 @@ impl MeshcoreHandler {
                         || self.key_blocked(id, rules))
                 {
                     if !id.remote_addr.is_some_and(|a| rules.ip(a.ip())) {
-                        self.ingress.stats().update(|e| e.blocked += 1);
+                        self.ingress.stats().update(|e| e.blocked.add(1));
                     }
                     s.revoked = true;
                     self.sessions.revoked.fetch_add(1, Ordering::Release);
@@ -100,6 +103,9 @@ impl MeshcoreHandler {
     }
 
     async fn close_revoked(&self) {
+        if self.sessions.revoked.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let pending: Vec<_> = self
             .sessions
             .lock()

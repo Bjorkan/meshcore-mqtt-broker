@@ -179,10 +179,10 @@ Limit files to 1 MiB, 10,000 rules and 512 bytes per line. Write a temporary fil
 With `broker.stats_log: true` (or `MESHCORE_BROKER_STATS_LOG=true`), the broker writes a plain [STATS] line to stdout every 60 seconds. It is off by default, so existing log pipelines see no new lines until you enable it. Look in the normal container logs starting one minute after startup. HTTP status, MQTT topics, heartbeat and the healthcheck remain unchanged. The following example uses synthetic values.
 
 ~~~text
-[STATS] publishers=12 subscribers=3 sockets=16 in=12.5/s (6.2KB/s) out=24.0/s denied=4 logins=7 failedLogins=2 slowClients=1 addressLimited=2 newKeysRefused=1 clockAhead=1 blocked=3 tracked=28 retained=0 cpu=3.5% rss=42MB heap=16MB buffers=4MB maxPause=23ms
+[STATS] publishers=12 subscribers=3 sockets=16 in=12.5/s (6.2KB/s) out=24.0/s denied=4 logins=7 failedLogins=2 queueFull=1 addressLimited=2 newKeysRefused=1 clockAhead=1 blocked=3 tracked=28 retained=0 simulated=0 capacity=0 cpu=3.5% rss=43008KiB
 ~~~
 
-Rates use actual elapsed time. Missed intervals are skipped. Counts describe the interval unless listed as current values. Missing process or transport measurements produce NA and a separate diagnostic.
+Rates use actual elapsed time. Missed intervals are skipped. Counts describe the interval unless listed as current values. Linux process measurements show NA when unavailable. Each counter rotates independently, so a publication and its byte count can fall into adjacent intervals.
 
 | Fields | Interpretation |
 | --- | --- |
@@ -192,7 +192,7 @@ Rates use actual elapsed time. Missed intervals are skipped. Counts describe the
 | out | Authorized recipient delivery decisions per second, including projected messages and retransmission passes. |
 | denied | Refused client publish decisions, including Wills. Excludes subscriptions and delivery filtering. |
 | logins, failedLogins | Auth admissions and classified credential failures or abandoned upgraded connections. |
-| slowClients | First observed live output backlog above 32 MiB for a subscriber or 1 MiB otherwise, once per transport. Linux measures unread loopback data plus pending frontend TCP output and the next write, sampled after a blocked or partial write and at least every 64 KiB written. The subscriber budget applies only when exactly one authenticated subscriber generation has the transport's address. This includes kernel buffering and differs from Node WebSocket buffering. It does not force disconnects. |
+| queueFull | RMQTT queue-full events for authenticated sessions. Several events can belong to one client. |
 | addressLimited | Enforced per-address publish refusals included in denied. |
 | newKeysRefused | CONNECT attempts refused by the distinct-key window. |
 | clockAhead | Admitted observers with verified iat more than 300 seconds ahead. |
@@ -200,7 +200,8 @@ Rates use actual elapsed time. Missed intervals are skipped. Counts describe the
 | tracked | Current distinct JSON publishers active within seven days, subject to the bounded history. |
 | retained | Current retained-store entries. Expected to stay zero. |
 | cpu | Process CPU time over elapsed time. Multiple busy cores can exceed 100%. |
-| rss, heap, buffers | Current resident memory from Linux procfs, glibc allocated arena and mapped bytes, and tracked shared client payloads plus outbound copy buffers. Units are rounded MiB. Buffers overlap heap. Rust allocator and buffer measurements differ from V8 heap and ArrayBuffer figures. |
-| maxPause | Longest gap between 20 ms Tokio probe wakeups, including the scheduled interval. |
+| rss | Current resident memory in KiB from Linux procfs. |
+| simulated | Would-be socket, publication and registration refusals in observe mode. |
+| capacity | Publication budget evictions and registration capacity events. |
 
-Separate interval diagnostics summarize simulated limits, exhausted state capacity and online MQTT queue-full events. Check CPU and maxPause alongside those counters before tuning thresholds.
+The broker uses its own queue events and process metrics. It does not sample TCP backlogs, allocator internals or event-loop pauses. Statistics leave the WebSocket copy path and message payloads unchanged.

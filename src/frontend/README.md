@@ -35,4 +35,4 @@ Reserve ingress capacity for the effective client address before opening a loopb
 
 Subscribe to blocklist updates before admission. Race each transport against address revocation, including sockets still waiting for CONNECT.
 
-Count one socket per successful HTTP 101 upgrade through transport drop. Measure pending encoded bytes including the next write, and preserve streaming backpressure and the existing status schema.
+Count one socket per successful HTTP 101 upgrade through transport drop. Use the same streaming copy path in both statistics modes.

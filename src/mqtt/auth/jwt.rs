@@ -14,14 +14,10 @@ pub(super) struct Claims {
     #[serde(rename = "publicKey")]
     public_key: String,
     pub(super) iat: i64,
-    #[serde(default, deserialize_with = "present_expiry")]
-    pub(super) exp: Option<i64>,
+    pub(super) exp: i64,
     pub(super) aud: Option<String>,
 }
 
-fn present_expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
-    i64::deserialize(d).map(Some)
-}
 pub(super) fn verify_token(
     token: &str,
     expected_key: &str,
@@ -50,13 +46,13 @@ pub(super) fn verify_token(
             ObserverError::new(Code::AuthInvalidToken, "Auth token payload is invalid.")
         })?;
     if claims.public_key.eq_ignore_ascii_case(expected_key) {
-        if claims.exp.is_some_and(|exp| now > exp) {
+        if now > claims.exp {
             return Err(ObserverError::new(
                 Code::AuthStaleToken,
                 "Auth token is expired.",
             ));
         }
-        if claims.iat <= 0 || claims.exp.is_some_and(|exp| exp < claims.iat) {
+        if claims.iat <= 0 || claims.exp < claims.iat {
             return Err(ObserverError::new(
                 Code::AuthStaleToken,
                 "Invalid issue time or expiry.",
@@ -114,7 +110,7 @@ mod tests {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
         let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::json!({"publicKey": key, "iat": 100}).to_string());
+            .encode(serde_json::json!({"publicKey": key, "iat": 100, "exp": 200}).to_string());
         let mut signature = [0u8; 64];
         signature[0] = 1;
         let token = format!("{header}.{claims}.{}", hex::encode(signature));

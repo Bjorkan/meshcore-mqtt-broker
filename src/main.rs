@@ -118,16 +118,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let mut mqtt_task = tokio::spawn(server.run());
     let mut connections = JoinSet::new();
     let frontend_slots = Arc::new(Semaphore::new(MAX_FRONTEND_CONNECTIONS));
-    // The reporter, its pause probe and process sampling run only when the
-    // [STATS] line is enabled; otherwise this branch never completes.
-    let stats_log = handler.stats_log();
-    let stats = async {
-        if stats_log {
-            meshcore_mqtt_broker::stats::run(&handler, &retained).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
-    };
+    let stats = meshcore_mqtt_broker::stats::run(&handler, &retained);
     tokio::pin!(stats);
     let maintenance = handler.maintain_blocklist();
     tokio::pin!(maintenance);
@@ -143,7 +134,7 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let mut mqtt_task_completed = false;
     loop {
         tokio::select! {
-            ()=&mut stats=>{
+            () = &mut stats, if config.stats_log => {
                 run_error=Some(std::io::Error::other("statistics reporter stopped"));
                 break;
             }

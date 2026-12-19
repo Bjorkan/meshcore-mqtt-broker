@@ -86,14 +86,14 @@ impl Ingress {
         if full || capacity {
             drop(h);
             self.0.stats.update(|e| {
-                if capacity {
-                    e.capacity += 1;
+                if capacity && (commit || cfg.mode == IngressMode::Enforce) {
+                    e.capacity.add(1);
                 }
                 if cfg.mode == IngressMode::Enforce && full {
-                    e.new_keys += 1;
+                    e.new_keys.add(1);
                 }
                 if cfg.mode == IngressMode::Observe && commit {
-                    e.simulated += 1;
+                    e.simulated.add(1);
                 }
             });
             tracing::debug!(capacity,mode=?cfg.mode,"observer registration limit");

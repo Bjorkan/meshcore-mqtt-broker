@@ -1,5 +1,5 @@
 # Broker statistics
 
-The main loop owns the reporter and 20 ms scheduler probe. Keep the stdout contract in [operations](../../docs/operations.md) and its byte-for-byte test synchronized. Never include identifiers. Rotate interval events under one short lock. Keep process sampling and output off Tokio workers.
+The main loop polls the optional reporter once per minute. Ingress owns the counters shared by the frontend and MQTT hooks. Each event counter rotates independently using a relaxed atomic swap. Socket guards count successful upgrades until transport drop. Read current roles from the generation table and retained entries from the broker store.
 
-Process measurements target the glibc Linux production image. Test queue sampling with a stalled transport, retain clone-aware byte accounting, and never convert missing measurements to zero. A slow-client event is observational and does not change delivery or termination policy.
+Keep [operations](../../docs/operations.md) synchronized with the emitted fields. Use the existing WebSocket copy path and original payloads in both modes. Keep file access and stdout writes off Tokio workers. Never log client identifiers or credentials in statistics.

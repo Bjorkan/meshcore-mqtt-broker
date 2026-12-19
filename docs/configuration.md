@@ -44,7 +44,7 @@ Defaults below are parser defaults rather than merely template values. Required 
 | `mqtt.ws_max_payload_bytes` | positive integer, 65536 | complete WebSocket message and MQTT packet; up to u32 max | Yes |
 | `mqtt.json_publish_max_bytes` | positive integer, 8192 | JSON byte limit; neighbors messages allow at least 10240 bytes; env up to i64 max | Yes |
 | `broker.name` | string | instance ID prefix; Broker if section present and key omitted; empty if section absent | Yes |
-| `broker.stats_log` | bool, false | Opt in to the per-minute [STATS] stdout line. When off, its reporter, pause probe and per-socket queue sampling do not run. See [operations](operations.md). | Yes |
+| `broker.stats_log` | bool, false | Opt in to the per-minute [STATS] stdout line. When off, counters are not allocated and the reporter is never polled. See [operations](operations.md). | Yes |
 
 Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent frontend connections, 32 topic levels, 128 unique subscriptions per session.
 
@@ -54,7 +54,7 @@ Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent fronten
 | --- | --- | --- | --- |
 | `auth.expected_audience` | string, required | exact audience; explicit empty YAML string disables audience check; whitespace-only YAML rejected | Yes |
 | `auth.token_max_age_seconds` | integer, 0 | nonnegative; 0 disables additional max-age check | Yes |
-| `auth.token_max_lifetime_seconds` | unsigned, 604800 | Maximum exp minus iat if supplied. Zero disables the duration bound. | Yes |
+| `auth.token_max_lifetime_seconds` | unsigned, 604800 | Maximum exp minus iat. Zero disables only the duration bound. An integer exp is required even with both age and duration checks disabled. | Yes |
 | `auth.max_iat_ahead_seconds` | unsigned, 0 | Maximum future skew. Zero permits fast clocks. Set 300 to preserve the previous policy. | Yes |
 | `subscribers.default_max_connections` | positive integer, required | simultaneous connections per account | Yes |
 | `subscribers.policies` | mapping, {} | named definitions; built-ins supplied | No |
@@ -164,6 +164,6 @@ The optional ingress section defaults to mode `observe`. Use `off` to disable qu
 
 `max_connections_per_ip` defaults to 100 (0 disables, maximum 4096). All WebSocket upgrades share the effective IPv4 or IPv6 /64 cap until close, including pending handshakes. Excess upgrades receive HTTP 429. The global 4096 slots still cover all HTTP and WebSocket traffic. Verify trusted proxy settings before enforcement.
 
-Under ingress, publish_rate_per_key (50 messages/s, 0 disables) and publish_burst_per_key (1000 messages, positive) govern each public key across connections and regions. Up to 65,536 keys are tracked. Fully refilled idle entries expire during use. When the table is full, a new key evicts the entry closest to full instead of being refused, so filling the table cannot lock out observers.
+Under ingress, publish_rate_per_key (50 messages/s, 0 disables) and publish_burst_per_key (1000 messages, positive) govern each public key across connections and regions. Up to 65,536 keys are tracked. An ordered refill index reclaims at most one other idle entry per successful debit. When the table is full, a new key evicts the entry closest to full instead of being refused, so filling the table cannot lock out observers.
 
-All observers behind the same IPv4 address or IPv6 /64 share ingress.publish_rate_per_ip (50 messages/s, 0 disables) and ingress.publish_burst_per_ip (5000, positive). At most 16,384 address buckets are kept, with the same eviction at capacity. Address credit is charged before key credit even when the key is exhausted.
+All observers behind the same IPv4 address or IPv6 /64 share ingress.publish_rate_per_ip (50 messages/s, 0 disables) and ingress.publish_burst_per_ip (5000, positive). At most 16,384 address buckets are kept, using the same ordered refill index as key budgets. Address credit is charged before key credit even when the key is exhausted.

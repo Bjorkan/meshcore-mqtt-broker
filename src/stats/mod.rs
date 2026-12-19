@@ -1,322 +1,211 @@
-//! One process-local interval and a plain stdout record for operators.
+//! Opt-in counters owned by the broker process.
 mod process;
-mod transport;
+
 use crate::mqtt::broker::{MemoryRetainStorage, MeshcoreHandler};
-use bytes::Bytes;
-use process::Sample;
-use std::{
-    io::{self, Write},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::{Duration, Instant},
-};
-pub(crate) use transport::Output;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-#[derive(Default, Debug)]
+#[derive(Default)]
+pub(crate) struct Counter(AtomicU64);
+
+impl Counter {
+    pub fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Events {
-    pub incoming: u64,
-    pub bytes: u64,
-    pub outgoing: u64,
-    pub denied: u64,
-    pub logins: u64,
-    pub failed: u64,
-    pub slow: u64,
-    pub address: u64,
-    pub new_keys: u64,
-    pub ahead: u64,
-    pub blocked: u64,
-    pub pause: Duration,
-    pub queue_full: u64,
-    pub simulated: u64,
-    pub capacity: u64,
-    pub socket_error: bool,
+    pub incoming: Counter,
+    pub bytes: Counter,
+    pub outgoing: Counter,
+    pub denied: Counter,
+    pub logins: Counter,
+    pub failed: Counter,
+    pub address: Counter,
+    pub new_keys: Counter,
+    pub ahead: Counter,
+    pub blocked: Counter,
+    pub queue_full: Counter,
+    pub simulated: Counter,
+    pub capacity: Counter,
+    sockets: AtomicU64,
 }
-#[derive(Default)]
-struct Counters {
-    events: Mutex<Events>,
-    buffers: AtomicUsize,
-    sockets: AtomicUsize,
-}
-#[derive(Default, Clone)]
-pub(crate) struct Stats(Arc<Counters>);
-pub(crate) struct Socket(Stats);
-impl Drop for Socket {
+
+pub(crate) struct Stats(Option<Box<Events>>);
+pub(crate) struct Socket<'a>(&'a AtomicU64);
+
+impl Drop for Socket<'_> {
     fn drop(&mut self) {
-        self.0.0.sockets.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-pub(crate) struct Allocation {
-    stats: Stats,
-    size: usize,
-}
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        self.stats.0.buffers.fetch_sub(self.size, Ordering::Relaxed);
-    }
-}
-struct Payload {
-    data: Bytes,
-    _allocation: Allocation,
-}
-impl AsRef<[u8]> for Payload {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
-}
+
 impl Stats {
-    pub(crate) fn update(&self, f: impl FnOnce(&mut Events)) {
-        f(&mut self.0.events.lock().expect("statistics"));
+    pub fn new(enabled: bool) -> Self {
+        Self(enabled.then(Box::default))
     }
-    pub(crate) fn socket(&self) -> Socket {
-        self.0.sockets.fetch_add(1, Ordering::Relaxed);
-        Socket(self.clone())
-    }
-    pub(crate) fn reserve(&self, size: usize) -> Allocation {
-        self.0.buffers.fetch_add(size, Ordering::Relaxed);
-        Allocation {
-            stats: self.clone(),
-            size,
+
+    pub fn update(&self, record: impl FnOnce(&Events)) {
+        if let Some(events) = &self.0 {
+            record(events);
         }
     }
-    pub(crate) fn track(&self, data: Bytes) -> Bytes {
-        if data.is_empty() {
-            return data;
-        }
-        let allocation = self.reserve(data.len());
-        Bytes::from_owner(Payload {
-            data,
-            _allocation: allocation,
-        })
-    }
-    fn snapshot_interval(&self, now: Instant, previous: &mut Instant) -> Snapshot {
-        let elapsed = now.saturating_duration_since(*previous);
-        *previous = now;
-        Snapshot {
-            events: std::mem::take(&mut *self.0.events.lock().expect("statistics")),
-            elapsed,
-            sockets: self.0.sockets.load(Ordering::Relaxed),
-            buffers: self.0.buffers.load(Ordering::Relaxed),
-            ..Default::default()
-        }
+
+    pub fn socket(&self) -> Option<Socket<'_>> {
+        let sockets = &self.0.as_ref()?.sockets;
+        sockets.fetch_add(1, Ordering::Relaxed);
+        Some(Socket(sockets))
     }
 }
 
 #[derive(Default)]
-struct Snapshot {
-    elapsed: Duration,
-    events: Events,
+struct Gauges {
     publishers: usize,
     subscribers: usize,
-    sockets: usize,
     tracked: usize,
     retained: usize,
-    buffers: usize,
-    rss: Option<usize>,
-    heap: Option<usize>,
     cpu: Option<Duration>,
-}
-fn decimal(n: f64) -> String {
-    // Only odd quarter units can be exact binary ties at one decimal.
-    if n.fract() == 0.25 {
-        format!("{:.1}", n + 0.05)
-    } else {
-        format!("{n:.1}")
-    }
-}
-fn mb(bytes: usize) -> usize {
-    bytes.saturating_add(524288) / 1048576
-}
-fn memory(value: Option<usize>) -> String {
-    value.map_or_else(|| "NA".into(), |v| format!("{}MB", mb(v)))
-}
-fn format_stats(s: &Snapshot) -> String {
-    let t = s.elapsed.as_secs_f64();
-    let rate = |n: u64| decimal(n as f64 / t);
-    let e = &s.events;
-    let cpu = s.cpu.map_or_else(
-        || "NA".into(),
-        |v| format!("{}%", decimal(v.as_secs_f64() * 100.0 / t)),
-    );
-    let slow = if e.socket_error {
-        "NA".into()
-    } else {
-        e.slow.to_string()
-    };
-    format!(
-        "[STATS] publishers={} subscribers={} sockets={} in={}/s ({}KB/s) out={}/s denied={} logins={} failedLogins={} slowClients={} addressLimited={} newKeysRefused={} clockAhead={} blocked={} tracked={} retained={} cpu={} rss={} heap={} buffers={}MB maxPause={}ms\n",
-        s.publishers,
-        s.subscribers,
-        s.sockets,
-        rate(e.incoming),
-        decimal(e.bytes as f64 / 1024.0 / t),
-        rate(e.outgoing),
-        e.denied,
-        e.logins,
-        e.failed,
-        slow,
-        e.address,
-        e.new_keys,
-        e.ahead,
-        e.blocked,
-        s.tracked,
-        s.retained,
-        cpu,
-        memory(s.rss),
-        memory(s.heap),
-        mb(s.buffers),
-        (e.pause.as_nanos() + 500_000) / 1_000_000
-    )
+    rss: Option<u64>,
 }
 
-fn report(mut writer: impl Write, s: &Snapshot) -> io::Result<()> {
-    writer.write_all(format_stats(s).as_bytes())?;
-    writer.flush()
-}
-
-async fn sample(sampler: fn() -> Sample) -> Sample {
-    tokio::task::spawn_blocking(sampler)
-        .await
-        .unwrap_or_default()
-}
-
-async fn probe(stats: Stats) {
-    let mut timer = tokio::time::interval(Duration::from_millis(20));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = Instant::now();
-    loop {
-        timer.tick().await;
-        let now = Instant::now();
-        stats.update(|e| e.pause = e.pause.max(now.duration_since(last)));
-        last = now;
+impl Events {
+    // Each event belongs to exactly one window. Related counters can straddle
+    // a rotation, so no worker needs to wait for the reporter or another client.
+    fn rotate(&self, elapsed: Duration, g: Gauges) -> String {
+        let seconds = elapsed.as_secs_f64();
+        let rate = |n: u64| n as f64 / seconds;
+        let cpu = g.cpu.map_or_else(
+            || "NA".into(),
+            |d| format!("{:.1}%", d.as_secs_f64() * 100.0 / seconds),
+        );
+        let rss = g.rss.map_or_else(|| "NA".into(), |kb| format!("{kb}KiB"));
+        format!(
+            concat!(
+                "[STATS] publishers={} subscribers={} sockets={} ",
+                "in={:.1}/s ({:.1}KB/s) out={:.1}/s denied={} logins={} failedLogins={} ",
+                "queueFull={} addressLimited={} newKeysRefused={} clockAhead={} blocked={} ",
+                "tracked={} retained={} simulated={} capacity={} cpu={} rss={}"
+            ),
+            g.publishers,
+            g.subscribers,
+            self.sockets.load(Ordering::Relaxed),
+            rate(self.incoming.take()),
+            rate(self.bytes.take()) / 1024.0,
+            rate(self.outgoing.take()),
+            self.denied.take(),
+            self.logins.take(),
+            self.failed.take(),
+            self.queue_full.take(),
+            self.address.take(),
+            self.new_keys.take(),
+            self.ahead.take(),
+            self.blocked.take(),
+            g.tracked,
+            g.retained,
+            self.simulated.take(),
+            self.capacity.take(),
+            cpu,
+            rss,
+        )
     }
 }
 
-async fn reporter(
-    handler: &MeshcoreHandler,
-    retained: &MemoryRetainStorage,
-    sampler: fn() -> Sample,
-) {
-    let stats = handler.ingress().stats();
-    let mut last = Instant::now();
-    let mut timer = tokio::time::interval_at(
-        tokio::time::Instant::from_std(last + Duration::from_secs(60)),
-        Duration::from_secs(60),
-    );
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut baseline = sample(sampler).await.cpu;
-    loop {
-        timer.tick().await;
-        let current = sample(sampler).await;
-        let now = Instant::now();
-        let mut s = stats.snapshot_interval(now, &mut last);
-        (s.publishers, s.subscribers) = handler.roles();
-        s.tracked = handler.ingress().tracked(now);
-        s.retained = retained.stats().await.entries;
-        s.rss = current.rss;
-        s.heap = current.heap;
-        s.cpu = baseline
-            .zip(current.cpu)
-            .and_then(|(old, new)| new.checked_sub(old));
-        baseline = current.cpu;
-        if s.cpu.is_none() || s.rss.is_none() || s.heap.is_none() || s.events.socket_error {
-            tracing::warn!("one or more broker process measurements unavailable");
-        }
-        let e = &s.events;
-        if e.simulated + e.capacity + e.queue_full > 0 {
-            tracing::info!(
-                simulated = e.simulated,
-                capacity = e.capacity,
-                queue_full = e.queue_full,
-                "broker interval diagnostics"
-            );
-        }
-        if !matches!(
-            tokio::task::spawn_blocking(move || report(io::stdout().lock(), &s)).await,
-            Ok(Ok(()))
-        ) {
-            let _ = writeln!(io::stderr(), "broker statistics write failed");
-        }
-    }
-}
-
-/// Both futures belong to the broker select loop and stop when it exits.
+/// Polled by the main loop only with broker.stats_log enabled.
 pub async fn run(handler: &MeshcoreHandler, retained: &MemoryRetainStorage) {
-    tokio::join!(
-        probe(handler.ingress().stats()),
-        reporter(handler, retained, process::measure)
-    );
+    let ingress = handler.ingress();
+    let Some(events) = &ingress.stats().0 else {
+        return;
+    };
+    let period = Duration::from_secs(60);
+    let mut timer = tokio::time::interval(period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer.tick().await;
+    let mut last = Instant::now();
+    let mut baseline = process::cpu();
+    loop {
+        timer.tick().await;
+        let rss = process::rss().await;
+        let retained = retained.stats().await.entries;
+        let (publishers, subscribers) = handler.roles();
+        let now = Instant::now();
+        let current = process::cpu();
+        let cpu = baseline
+            .zip(current)
+            .and_then(|(old, new)| new.checked_sub(old));
+        let gauges = Gauges {
+            publishers,
+            subscribers,
+            tracked: ingress.tracked(now),
+            retained,
+            cpu,
+            rss,
+        };
+        let line = events.rotate(now.duration_since(last), gauges);
+        last = now;
+        baseline = current;
+        let write = tokio::task::spawn_blocking(move || writeln!(io::stdout().lock(), "{line}"));
+        if !matches!(write.await, Ok(Ok(()))) {
+            tracing::warn!("could not write broker statistics");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn golden_and_rotation() {
-        let stats = Stats::default();
-        let mut at = Instant::now();
-        let _sockets: Vec<_> = (0..16).map(|_| stats.socket()).collect();
-        let _allocation = stats.reserve(4 * 1048576);
-        stats.update(|e| {
-            *e = Events {
-                incoming: 750,
-                bytes: 380928,
-                outgoing: 1440,
-                denied: 4,
-                logins: 7,
-                failed: 2,
-                slow: 1,
-                address: 2,
-                new_keys: 1,
-                ahead: 1,
-                blocked: 3,
-                pause: Duration::from_millis(23),
-                ..Default::default()
-            }
-        });
-        let mut s = stats.snapshot_interval(at + Duration::from_secs(60), &mut at);
-        s.publishers = 12;
-        s.subscribers = 3;
-        s.tracked = 28;
-        s.cpu = Some(Duration::from_millis(2100));
-        s.rss = Some(42 << 20);
-        s.heap = Some(16 << 20);
-        let mut captured = vec![];
-        report(&mut captured, &s).unwrap();
-        assert_eq!(
-            String::from_utf8(captured).unwrap(),
-            "[STATS] publishers=12 subscribers=3 sockets=16 in=12.5/s (6.2KB/s) out=24.0/s denied=4 logins=7 failedLogins=2 slowClients=1 addressLimited=2 newKeysRefused=1 clockAhead=1 blocked=3 tracked=28 retained=0 cpu=3.5% rss=42MB heap=16MB buffers=4MB maxPause=23ms\n"
-        );
-        let idle = stats.snapshot_interval(at + Duration::from_secs(60), &mut at);
-        assert!(format_stats(&idle).contains("sockets=16 in=0.0/s (0.0KB/s) out=0.0/s denied=0"));
-        assert!(format_stats(&idle).ends_with("buffers=4MB maxPause=0ms\n"));
-        assert_eq!(decimal(1.25), "1.3");
-        assert_eq!(decimal(1.75), "1.8");
-        assert_eq!(decimal(2.55), "2.5");
+    fn disabled_collection_skips_updates_and_socket_tracking() {
+        let stats = Stats::new(false);
+        stats.update(|_| panic!("disabled"));
+        assert!(stats.socket().is_none());
     }
+
     #[test]
-    fn concurrent_events_and_shared_buffers() {
-        let stats = Stats::default();
-        let mut at = Instant::now();
-        let data = stats.track(Bytes::from_static(b"content"));
-        let clone = data.clone();
-        drop(data);
-        assert_eq!(stats.0.buffers.load(Ordering::Relaxed), 7);
-        drop(clone);
-        std::thread::scope(|scope| {
-            for _ in 0..5 {
+    fn interval_rates_use_elapsed_time_and_keep_live_sockets() {
+        let stats = Stats::new(true);
+        let socket = stats.socket().unwrap();
+        let events = stats.0.as_ref().unwrap();
+        events.incoming.add(750);
+        events.bytes.add(768_000);
+        events.outgoing.add(1500);
+        events.queue_full.add(2);
+        let gauges = Gauges {
+            cpu: Some(Duration::from_secs(3)),
+            rss: Some(4096),
+            ..Default::default()
+        };
+        let line = events.rotate(Duration::from_secs(75), gauges);
+        assert!(line.contains("sockets=1 in=10.0/s (10.0KB/s) out=20.0/s"));
+        assert!(line.contains("queueFull=2"));
+        assert!(line.ends_with("cpu=4.0% rss=4096KiB"));
+        let idle = events.rotate(Duration::from_secs(60), Gauges::default());
+        assert!(idle.contains("sockets=1 in=0.0/s (0.0KB/s) out=0.0/s"));
+        assert!(idle.contains("queueFull=0"));
+        assert!(idle.ends_with("cpu=NA rss=NA"));
+        drop(socket);
+        assert_eq!(events.sockets.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn rotation_preserves_concurrent_updates() {
+        let counter = Counter::default();
+        let during = std::thread::scope(|scope| {
+            for _ in 0..4 {
                 scope.spawn(|| {
-                    for _ in 0..150 {
-                        stats.update(|e| e.incoming += 1);
+                    for _ in 0..1000 {
+                        counter.add(1);
                     }
                 });
             }
+            counter.take()
         });
-        let mut s = stats.snapshot_interval(at + Duration::from_secs(75), &mut at);
-        assert_eq!(s.buffers, 0);
-        s.cpu = Some(Duration::from_secs(150));
-        assert!(format_stats(&s).contains("in=10.0/s"));
-        assert!(format_stats(&s).contains("cpu=200.0% rss=NA"));
+        assert_eq!(during + counter.take(), 4000);
     }
 }

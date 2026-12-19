@@ -49,10 +49,10 @@ impl Ingress {
         held && c.mode == IngressMode::Enforce
     }
     pub(crate) fn record_failure(&self, ip: IpAddr, now: Instant) {
-        if self.rules().ip(ip) || self.0.stopping.load(Ordering::Acquire) {
+        if self.rules().ip(ip) || self.stopping() {
             return;
         }
-        self.0.stats.update(|e| e.failed += 1);
+        self.0.stats.update(|e| e.failed.add(1));
         let c = &self.0.config;
         if c.mode == IngressMode::Off || c.failed_logins_per_minute == 0 {
             return;
@@ -60,20 +60,24 @@ impl Ingress {
         let ip = super::group(ip);
         let mut f = self.0.failures.lock().expect("login windows");
         f.expire(now);
-        let (mut end, n) = match f.windows.get(&ip).copied() {
-            Some((_, n)) if n >= c.failed_logins_per_minute => return,
-            Some((end, n)) => {
-                f.expiry.remove(&(end, ip));
-                (end, n)
-            }
-            None if f.windows.len() >= MAX => return,
-            None => (now + Duration::from_secs(60), 0),
-        };
-        if n + 1 >= c.failed_logins_per_minute {
-            end = now + Duration::from_secs(c.failed_login_block_seconds.into());
+        let Failures { windows, expiry } = &mut *f;
+        if windows.len() >= MAX && !windows.contains_key(&ip) {
+            return;
         }
-        f.windows.insert(ip, (end, n + 1));
-        f.expiry.insert((end, ip));
+        let (end, count) = windows.entry(ip).or_insert_with(|| {
+            let end = now + Duration::from_secs(60);
+            expiry.insert((end, ip));
+            (end, 0)
+        });
+        if *count >= c.failed_logins_per_minute {
+            return;
+        }
+        *count += 1;
+        if *count == c.failed_logins_per_minute {
+            expiry.remove(&(*end, ip));
+            *end = now + Duration::from_secs(c.failed_login_block_seconds.into());
+            expiry.insert((*end, ip));
+        }
     }
 }
 #[cfg(test)]

@@ -1,54 +1,39 @@
 use std::time::Duration;
-#[derive(Default)]
-pub(super) struct Sample {
-    pub cpu: Option<Duration>,
-    pub rss: Option<usize>,
-    pub heap: Option<usize>,
+
+#[cfg(target_os = "linux")]
+pub(super) fn cpu() -> Option<Duration> {
+    use rustix::time::{ClockId, clock_gettime};
+    clock_gettime(ClockId::ProcessCPUTime).try_into().ok()
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub(super) fn measure() -> Sample {
-    let mut clock = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    // SAFETY: the live, aligned timespec is fully initialized on success.
-    let cpu = if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, clock.as_mut_ptr()) }
-        == 0
-    {
-        // SAFETY: clock_gettime returned success above.
-        let ts = unsafe { clock.assume_init() };
-        Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
-    } else {
-        None
-    };
-    let rss = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| {
-            let mut fields = text
-                .lines()
-                .find_map(|s| s.strip_prefix("VmRSS:"))?
-                .split_whitespace();
-            let kb = fields.next()?.parse::<usize>().ok()?;
-            if fields.next()? != "kB" {
-                return None;
-            }
-            kb.checked_mul(1024)
-        });
-    // SAFETY: glibc returns a value snapshot, with no pointer or lifetime preconditions.
-    let arena = unsafe { libc::mallinfo2() };
-    Sample {
-        cpu,
-        rss,
-        heap: arena.uordblks.checked_add(arena.hblkhd),
-    }
-}
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub(super) fn measure() -> Sample {
-    Sample::default()
+#[cfg(target_os = "linux")]
+pub(super) async fn rss() -> Option<u64> {
+    tokio::task::spawn_blocking(|| {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let row = status.lines().find_map(|s| s.strip_prefix("VmRSS:"))?;
+        let mut fields = row.split_whitespace();
+        let value = fields.next()?.parse().ok()?;
+        (fields.next()? == "kB").then_some(value)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-#[test]
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn production_sampler() {
-    let first = measure();
-    assert!(first.rss.unwrap() > 0 && first.heap.unwrap() > 0);
-    assert!(measure().cpu.unwrap() >= first.cpu.unwrap());
+#[cfg(not(target_os = "linux"))]
+pub(super) fn cpu() -> Option<Duration> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn rss() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn process_gauges() {
+    let first = cpu().unwrap();
+    assert!(rss().await.unwrap() > 0);
+    assert!(cpu().unwrap() >= first);
 }

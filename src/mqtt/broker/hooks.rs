@@ -36,9 +36,10 @@ pub struct MeshcoreHandler {
 
 impl MeshcoreHandler {
     pub fn new(config: Arc<Config>, scx: ServerContext, observers: ObserverRegistry) -> Self {
+        let ingress = crate::ingress::Ingress::with_stats(config.ingress.clone(), config.stats_log);
         Self {
             sessions: Default::default(),
-            ingress: crate::ingress::Ingress::new(config.ingress.clone()),
+            ingress,
             auth: AuthService::new(config.clone()),
             config,
             scx: scx.clone(),
@@ -49,32 +50,12 @@ impl MeshcoreHandler {
         }
     }
 
-    /// Whether the per-minute [STATS] line (and what only it samples) is on.
-    pub fn stats_log(&self) -> bool {
-        self.config.stats_log
-    }
-
     pub(crate) fn roles(&self) -> (usize, usize) {
         let sessions = self.sessions.lock().expect("sessions");
         let subscribers = sessions.values().filter(|s| s.subscriber).count();
         (sessions.len() - subscribers, subscribers)
     }
-    /// Role of the authenticated generation behind one frontend transport,
-    /// matched by its effective PROXY address. `Some(false)` when no
-    /// generation matches (pre-authentication or already released), and
-    /// `None` when several do, so the caller never guesses between them.
-    pub(crate) fn transport_role(&self, addr: std::net::SocketAddr) -> Option<bool> {
-        let sessions = self.sessions.lock().expect("sessions");
-        let mut matches = sessions
-            .iter()
-            .filter(|(id, _)| id.remote_addr == Some(addr))
-            .map(|(_, s)| s.subscriber);
-        match (matches.next(), matches.next()) {
-            (None, _) => Some(false),
-            (Some(subscriber), None) => Some(subscriber),
-            (Some(_), Some(_)) => None,
-        }
-    }
+
     pub fn ingress(&self) -> crate::ingress::Ingress {
         self.ingress.clone()
     }
@@ -187,8 +168,8 @@ impl MeshcoreHandler {
                 .remember_publisher(public_key, std::time::Instant::now());
         }
         self.ingress.stats().update(|e| {
-            e.incoming += 1;
-            e.bytes += changed.payload.len() as u64;
+            e.incoming.add(1);
+            e.bytes.add(changed.payload.len() as u64);
         });
         self.forward_accepted(principal, generation, &changed);
         Ok(changed)
@@ -311,8 +292,9 @@ impl Handler for MeshcoreHandler {
     async fn hook(&self, param: &Parameter, acc: Option<HookResult>) -> ReturnType {
         match param {
             Parameter::MessageDropped(Some(id), _, _, rmqtt::types::Reason::MessageQueueFull) => {
-                if self.sessions.lock().expect("sessions").contains_key(id) {
-                    self.ingress.stats().update(|e| e.queue_full += 1);
+                if self.config.stats_log && self.sessions.lock().expect("sessions").contains_key(id)
+                {
+                    self.ingress.stats().update(|e| e.queue_full.add(1));
                 }
                 (true, acc)
             }
@@ -396,8 +378,8 @@ impl Handler for MeshcoreHandler {
                             .expect("sessions")
                             .insert(info.id().clone(), session);
                         self.ingress.stats().update(|e| {
-                            e.logins += 1;
-                            e.ahead += u64::from(ahead);
+                            e.logins.add(1);
+                            e.ahead.add(u64::from(ahead));
                         });
                         tracing::info!(client = %info.id(), "client authenticated");
                         // Ownership and takeover activate only at
@@ -474,7 +456,7 @@ impl Handler for MeshcoreHandler {
             }
             Parameter::MessagePublishCheckAcl(session, publish) => {
                 let Some(principal) = self.principal(session.id.username_ref()) else {
-                    self.ingress.stats().update(|e| e.denied += 1);
+                    self.ingress.stats().update(|e| e.denied.add(1));
                     return (
                         false,
                         Some(HookResult::PublishAclResult(PublishAclResult::rejected(
@@ -495,7 +477,7 @@ impl Handler for MeshcoreHandler {
                         Some(HookResult::PublishAclResult(PublishAclResult::allow())),
                     ),
                     Err(error) => {
-                        self.ingress.stats().update(|e| e.denied += 1);
+                        self.ingress.stats().update(|e| e.denied.add(1));
                         if error.code == crate::mqtt::errors::ObserverErrorCode::PublishRateLimited
                         {
                             return (
@@ -525,7 +507,7 @@ impl Handler for MeshcoreHandler {
                 if matches!(from.typ(), FromType::LastWill) =>
             {
                 let Some(principal) = self.principal(from.id.username_ref()) else {
-                    self.ingress.stats().update(|e| e.denied += 1);
+                    self.ingress.stats().update(|e| e.denied.add(1));
                     let mut denied = (*publish).clone();
                     denied.topic = DENIED_WILL_SINK_TOPIC.into();
                     denied.payload = Bytes::new();
@@ -538,16 +520,11 @@ impl Handler for MeshcoreHandler {
                     }
                     _ => true,
                 };
-                let mut will = (*publish).clone();
-                will.payload = self
-                    .ingress
-                    .stats()
-                    .track(std::mem::take(&mut will.payload));
-                match self.transform_and_forward(&principal, owns, &from.id, &will) {
+                match self.transform_and_forward(&principal, owns, &from.id, publish) {
                     Ok(changed) => (false, Some(HookResult::Publish(changed))),
                     Err(error) => {
                         tracing::warn!(client = %from.id, code = %error.code, topic = ?publish.topic, "last will denied");
-                        self.ingress.stats().update(|e| e.denied += 1);
+                        self.ingress.stats().update(|e| e.denied.add(1));
                         let mut denied = (*publish).clone();
                         denied.topic = DENIED_WILL_SINK_TOPIC.into();
                         denied.payload = Bytes::new();
@@ -561,10 +538,6 @@ impl Handler for MeshcoreHandler {
                 // No ownership decision or integration side effect is allowed here.
                 // Leave an unparseable topic intact for ACL to reject with its code.
                 let mut changed = (*publish).clone();
-                changed.payload = self
-                    .ingress
-                    .stats()
-                    .track(std::mem::take(&mut changed.payload));
                 changed.retain = false;
                 changed.retained_clear = false;
                 if crate::config::valid_topic_text(publish.topic.as_ref())
@@ -585,7 +558,7 @@ impl Handler for MeshcoreHandler {
                     decision,
                     DeliveryDecision::Unchanged | DeliveryDecision::Replace(_)
                 ) {
-                    self.ingress.stats().update(|e| e.outgoing += 1);
+                    self.ingress.stats().update(|e| e.outgoing.add(1));
                 }
                 (false, Some(HookResult::Delivery(decision)))
             }
@@ -703,26 +676,6 @@ mod tests {
         assert_eq!(handler.notifications.delayed_close_count(), 1);
         handler.stop_delayed_closes().await;
         assert_eq!(handler.notifications.delayed_close_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn transport_role_never_guesses_between_generations() {
-        let handler = test_handler().await;
-        let addr: std::net::SocketAddr = "192.0.2.1:1000".parse().unwrap();
-        let id = |client: &str| {
-            rmqtt::types::Id::new(0, 0, None, Some(addr), client.into(), Some(client.into()))
-        };
-        assert_eq!(handler.transport_role(addr), Some(false));
-        let mut subscriber = revocation::Session::default();
-        subscriber.subscriber = true;
-        handler.sessions.lock().unwrap().insert(id("a"), subscriber);
-        assert_eq!(handler.transport_role(addr), Some(true));
-        handler
-            .sessions
-            .lock()
-            .unwrap()
-            .insert(id("b"), revocation::Session::default());
-        assert_eq!(handler.transport_role(addr), None);
     }
 
     #[tokio::test]

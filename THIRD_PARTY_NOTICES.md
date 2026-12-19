@@ -42,4 +42,4 @@ The patch additionally reserves one dedicated kick control slot, stops mailbox a
 
 The optional ConnectAbandoned hook reports a failed WS protocol detection or failed CONNECT read before an identified handshake. The two paths are mutually exclusive. Local overload and failed WebSocket upgrades bypass it.
 
-The statistics sampler uses the existing locked libc crate (MIT OR Apache-2.0) directly for Linux socket queues, process CPU time and glibc allocator figures. It does not replace the allocator or add an image service.
+The optional Linux process CPU gauge uses rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), already in Cargo.lock.

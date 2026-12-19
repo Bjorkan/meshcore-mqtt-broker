@@ -54,13 +54,18 @@ impl Drop for Permit {
 }
 
 impl Ingress {
-    pub(crate) fn stats(&self) -> crate::stats::Stats {
-        self.0.stats.clone()
+    pub(crate) fn stats(&self) -> &crate::stats::Stats {
+        &self.0.stats
     }
+
     pub fn new(config: IngressConfig) -> Self {
+        Self::with_stats(config, false)
+    }
+
+    pub(crate) fn with_stats(config: IngressConfig, enabled: bool) -> Self {
         Self(Arc::new(State {
             config,
-            stats: Default::default(),
+            stats: crate::stats::Stats::new(enabled),
             rules: tokio::sync::watch::Sender::new(Rules::default()),
             stopping: false.into(),
             failures: Mutex::default(),
@@ -68,6 +73,10 @@ impl Ingress {
             publish: Mutex::default(),
             sockets: Mutex::default(),
         }))
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        self.0.stopping.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn admit(&self, ip: IpAddr) -> Option<Permit> {
@@ -92,7 +101,7 @@ impl Ingress {
         *count += 1;
         drop(sockets);
         if excess && config.mode == IngressMode::Observe {
-            self.0.stats.update(|e| e.simulated += 1);
+            self.0.stats.update(|e| e.simulated.add(1));
             tracing::debug!("would reject WebSocket over address limit");
         }
         Some(Permit {

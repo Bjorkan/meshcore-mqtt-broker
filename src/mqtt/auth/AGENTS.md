@@ -5,7 +5,7 @@ connection limits. Established observer ownership lives in the broker
 layer's single registry; authentication only verifies credentials.
 
 - Observer usernames are `v1_<64-hex-public-key>`. JWT header is exactly
-  Ed25519/JWT; use unpadded base64url header and claims, hexadecimal 64-byte signature, and verify the literal header.claims bytes. Claims bind `publicKey` and enforce integer `iat`, optional `exp`, exact configured audience (explicit empty disables only audience check), configurable future skew and declared lifetime and optional positive maximum age. Preserve stable `AUTH_*` errors.
+  Ed25519/JWT; use unpadded base64url header and claims, hexadecimal 64-byte signature, and verify the literal header.claims bytes. Claims bind `publicKey` and enforce integer `iat`, required `exp`, exact configured audience (explicit empty disables only audience check), configurable future skew and declared lifetime and optional positive maximum age. Preserve stable `AUTH_*` errors.
 - Subscriber passwords use constant-time byte comparison after checking length. Exact username lookup and `SubscriberConnections` admission must check the limit and reserve the exact generation under one lock. Subscriber names cannot shadow the `v1_` namespace. Failed auth must not reserve or erase a valid slot; failed post-auth handshakes, disconnect and session termination release only their own reservation.
 - `principal_from_username` reconstructs a principal from an already authenticated session identity; it is not credential verification. Pending observer authentication must never activate ownership. The broker registry handles establishment, takeover and generation-aware cleanup; do not reintroduce auth-side ownership maps or restoration logic.
 - Review `jwt.rs`, `subscribers.rs` and `mod.rs` together when changing auth
@@ -14,7 +14,7 @@ layer's single registry; authentication only verifies credentials.
 
 Use Ed25519 `verify_strict` for observer JWT verification; cover weak-key rejection with a negative regression.
 
-Observer tokens are limited to 4096 bytes. Require positive integer iat and optional integer exp at least iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. A token without exp has no age cutoff unless token_max_age_seconds is positive.
+Observer tokens are limited to 4096 bytes. Require positive integer iat and required integer exp at least iat. Reject now > exp. By default exp minus iat may be at most seven days. The future clock ceiling defaults to unlimited. Set auth.max_iat_ahead_seconds to 300 to retain the previous policy. With unlimited skew, future-dated credentials may remain valid past seven days from login. Upgrade older observers that omit exp before deployment. Missing or null exp returns AUTH_INVALID_TOKEN.
 
 Use observer_key for candidate lookups only. Successful authentication is required before committing an admission.
 
