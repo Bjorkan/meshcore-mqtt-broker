@@ -49,6 +49,11 @@ impl MeshcoreHandler {
         }
     }
 
+    /// Whether the per-minute [STATS] line (and what only it samples) is on.
+    pub fn stats_log(&self) -> bool {
+        self.config.stats_log
+    }
+
     pub(crate) fn roles(&self) -> (usize, usize) {
         let sessions = self.sessions.lock().expect("sessions");
         let subscribers = sessions.values().filter(|s| s.subscriber).count();
@@ -667,6 +672,7 @@ mod tests {
             ws_max_payload_bytes: 65_536,
             json_publish_max_bytes: 8_192,
             broker_name: "test".into(),
+            stats_log: false,
             expected_audience: "".into(),
             token_max_age_seconds: 0,
             ingress: Default::default(),
@@ -775,6 +781,7 @@ mod tests {
             ws_max_payload_bytes: 65_536,
             json_publish_max_bytes: 8_192,
             broker_name: "test".into(),
+            stats_log: false,
             expected_audience: "".into(),
             token_max_age_seconds: 0,
             ingress: Default::default(),

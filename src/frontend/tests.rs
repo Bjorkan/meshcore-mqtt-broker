@@ -13,12 +13,17 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 async fn status_state() -> StatusState {
+    status_state_with(false).await
+}
+
+async fn status_state_with(stats_log: bool) -> StatusState {
     let config = Arc::new(Config {
         listener: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         trusted_proxies: Vec::new(),
         ws_max_payload_bytes: 65_536,
         json_publish_max_bytes: 8_192,
         broker_name: "test".into(),
+        stats_log,
         expected_audience: "test".into(),
         token_max_age_seconds: 0,
         ingress: Default::default(),
@@ -317,8 +322,21 @@ async fn trusted_upgrade_checks_the_effective_address_before_connecting() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn stalled_websocket_output_counts_one_slow_transport() {
+    assert_eq!(stalled_output_slow_count(true).await, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn stalled_output_is_not_sampled_without_the_stats_line() {
+    assert_eq!(stalled_output_slow_count(false).await, 0);
+}
+
+/// Stall one transport behind a 4 MiB send buffer and a 4 KiB receiver,
+/// and return the slowClients count after it has had time to register.
+#[cfg(target_os = "linux")]
+async fn stalled_output_slow_count(stats_log: bool) -> u64 {
     use std::time::Duration;
-    let state = status_state().await;
+    let state = status_state_with(stats_log).await;
     let stats = state.handler.ingress().stats();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -348,14 +366,19 @@ async fn stalled_websocket_output_counts_one_slow_transport() {
         ()=transfer=>panic!("transport ended"),
         ()=feed=>panic!("sender ended"),
         r=tokio::time::timeout(Duration::from_secs(5),async{
+            // Without sampling nothing is ever counted: give it the time a
+            // sampled transport needs, then stop.
+            let deadline=tokio::time::Instant::now()+Duration::from_millis(1500);
             loop{
                 let mut count=0;
                 stats.update(|e|count=e.slow);
-                if count>0{break}
+                if count>0||(!stats_log&&tokio::time::Instant::now()>=deadline){break}
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             tokio::time::sleep(Duration::from_millis(220)).await;
         })=>r.unwrap(),
     }
-    stats.update(|e| assert_eq!(e.slow, 1));
+    let mut count = 0;
+    stats.update(|e| count = e.slow);
+    count
 }

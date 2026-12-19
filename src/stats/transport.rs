@@ -14,6 +14,8 @@ pub(crate) struct Output {
     source: SocketAddr,
     stats: Stats,
     counted: bool,
+    /// Queue sampling only feeds slowClients in the [STATS] line.
+    sample: bool,
     /// Cached once a single authenticated subscriber generation matches.
     subscriber: bool,
 }
@@ -23,6 +25,7 @@ const SAMPLE_BYTES: usize = 64 << 10;
 impl Output {
     pub(crate) fn new(handler: MeshcoreHandler, source: SocketAddr) -> Self {
         Self {
+            sample: handler.stats_log(),
             stats: handler.ingress().stats(),
             handler,
             source,
@@ -74,7 +77,7 @@ impl Output {
             }
             let mut chunk = &buf[..n];
             while !chunk.is_empty() {
-                if unsampled >= SAMPLE_BYTES {
+                if self.sample && unsampled >= SAMPLE_BYTES {
                     self.observe(reader.as_ref(), writer.as_ref(), chunk.len());
                     unsampled = 0;
                 }

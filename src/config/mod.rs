@@ -178,6 +178,7 @@ impl Config {
                 })?,
             };
         let broker_name = env_string(&["broker", "name"]).unwrap_or(doc.broker.name);
+        let stats_log = env_bool(&["broker", "stats_log"])?.unwrap_or(doc.broker.stats_log);
         let allow_test_ingress =
             env_bool(&["iata", "allow_test_ingress"])?.unwrap_or(doc.iata.allow_test_ingress);
 
@@ -286,6 +287,7 @@ impl Config {
             ws_max_payload_bytes,
             json_publish_max_bytes,
             broker_name,
+            stats_log,
             expected_audience,
             ingress: doc.ingress.resolve()?,
             token_max_age_seconds,
@@ -566,6 +568,18 @@ mod tests {
         ));
         assert!(Config::load(dir.path().join("config.yaml")).is_err());
     }
+    #[test]
+    fn stats_log_is_opt_in() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = write_config(&minimal_document("  expected_audience: aud\n"));
+        let path = dir.path().join("config.yaml");
+        assert!(!Config::load(&path).unwrap().stats_log);
+        unsafe { std::env::set_var("MESHCORE_BROKER_STATS_LOG", "true") };
+        let enabled = Config::load(&path);
+        unsafe { std::env::remove_var("MESHCORE_BROKER_STATS_LOG") };
+        assert!(enabled.unwrap().stats_log);
+    }
+
     #[test]
     fn universal_trust_ranges_load_unless_rejection_is_enabled() {
         let _lock = ENV_LOCK.lock().unwrap();

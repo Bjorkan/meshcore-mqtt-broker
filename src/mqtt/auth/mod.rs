@@ -179,6 +179,7 @@ mod tests {
             ws_max_payload_bytes: 65536,
             json_publish_max_bytes: 8192,
             broker_name: "test".into(),
+            stats_log: false,
             expected_audience: "aud".into(),
             token_max_age_seconds: 0,
             ingress: Default::default(),
