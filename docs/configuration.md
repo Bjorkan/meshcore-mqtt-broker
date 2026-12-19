@@ -53,7 +53,7 @@ Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent fronten
 | --- | --- | --- | --- |
 | `auth.expected_audience` | string, required | exact audience; explicit empty YAML string disables audience check; whitespace-only YAML rejected | Yes |
 | `auth.token_max_age_seconds` | integer, 0 | nonnegative; 0 disables additional max-age check | Yes |
-| `auth.token_max_lifetime_seconds` | unsigned, 604800 | Maximum exp minus iat if supplied. Zero disables the duration bound. | Yes |
+| `auth.token_max_lifetime_seconds` | unsigned, 604800 | Maximum exp minus iat. Zero disables only the duration bound. An integer exp is required even with both age and duration checks disabled. | Yes |
 | `auth.max_iat_ahead_seconds` | unsigned, 0 | Maximum future skew. Zero permits fast clocks. Set 300 to preserve the previous policy. | Yes |
 | `subscribers.default_max_connections` | positive integer, required | simultaneous connections per account | Yes |
 | `subscribers.policies` | mapping, {} | named definitions; built-ins supplied | No |

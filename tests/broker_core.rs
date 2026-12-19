@@ -530,10 +530,12 @@ fn observer_with_seed(seed: u8) -> (String, String) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let exp = now + 3600;
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-        format!(r#"{{"publicKey":"{public_key}","iat":{now},"aud":"integration"}}"#).as_bytes(),
+        format!(r#"{{"publicKey":"{public_key}","iat":{now},"exp":{exp},"aud":"integration"}}"#)
+            .as_bytes(),
     );
     let input = format!("{header}.{payload}");
     let signature = signing_key.sign(input.as_bytes());
