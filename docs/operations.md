@@ -192,7 +192,7 @@ Rates use actual elapsed time. Missed intervals are skipped. Counts describe the
 | out | Authorized recipient delivery decisions per second, including projected messages and retransmission passes. |
 | denied | Refused client publish decisions, including Wills. Excludes subscriptions and delivery filtering. |
 | logins, failedLogins | Auth admissions and classified credential failures or abandoned upgraded connections. |
-| slowClients | First observed live output backlog above 32 MiB for a subscriber or 1 MiB otherwise, once per transport. Linux measures unread loopback data plus pending frontend TCP output and the next write. This includes kernel buffering and differs from Node WebSocket buffering. It does not force disconnects. |
+| slowClients | First observed live output backlog above 32 MiB for a subscriber or 1 MiB otherwise, once per transport. Linux measures unread loopback data plus pending frontend TCP output and the next write, sampled after a blocked or partial write and at least every 64 KiB written. The subscriber budget applies only when exactly one authenticated subscriber generation has the transport's address. This includes kernel buffering and differs from Node WebSocket buffering. It does not force disconnects. |
 | addressLimited | Enforced per-address publish refusals included in denied. |
 | newKeysRefused | CONNECT attempts refused by the distinct-key window. |
 | clockAhead | Admitted observers with verified iat more than 300 seconds ahead. |

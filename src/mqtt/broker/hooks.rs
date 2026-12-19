@@ -54,12 +54,21 @@ impl MeshcoreHandler {
         let subscribers = sessions.values().filter(|s| s.subscriber).count();
         (sessions.len() - subscribers, subscribers)
     }
-    pub(crate) fn subscriber_transport(&self, addr: std::net::SocketAddr) -> bool {
-        self.sessions
-            .lock()
-            .expect("sessions")
+    /// Role of the authenticated generation behind one frontend transport,
+    /// matched by its effective PROXY address. `Some(false)` when no
+    /// generation matches (pre-authentication or already released), and
+    /// `None` when several do, so the caller never guesses between them.
+    pub(crate) fn transport_role(&self, addr: std::net::SocketAddr) -> Option<bool> {
+        let sessions = self.sessions.lock().expect("sessions");
+        let mut matches = sessions
             .iter()
-            .any(|(id, s)| s.subscriber && id.remote_addr == Some(addr))
+            .filter(|(id, _)| id.remote_addr == Some(addr))
+            .map(|(_, s)| s.subscriber);
+        match (matches.next(), matches.next()) {
+            (None, _) => Some(false),
+            (Some(subscriber), None) => Some(subscriber),
+            (Some(_), Some(_)) => None,
+        }
     }
     pub fn ingress(&self) -> crate::ingress::Ingress {
         self.ingress.clone()
@@ -688,6 +697,26 @@ mod tests {
         assert_eq!(handler.notifications.delayed_close_count(), 1);
         handler.stop_delayed_closes().await;
         assert_eq!(handler.notifications.delayed_close_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn transport_role_never_guesses_between_generations() {
+        let handler = test_handler().await;
+        let addr: std::net::SocketAddr = "192.0.2.1:1000".parse().unwrap();
+        let id = |client: &str| {
+            rmqtt::types::Id::new(0, 0, None, Some(addr), client.into(), Some(client.into()))
+        };
+        assert_eq!(handler.transport_role(addr), Some(false));
+        let mut subscriber = revocation::Session::default();
+        subscriber.subscriber = true;
+        handler.sessions.lock().unwrap().insert(id("a"), subscriber);
+        assert_eq!(handler.transport_role(addr), Some(true));
+        handler
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(id("b"), revocation::Session::default());
+        assert_eq!(handler.transport_role(addr), None);
     }
 
     #[tokio::test]
