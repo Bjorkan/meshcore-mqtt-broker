@@ -51,6 +51,7 @@ mod tests {
             stats_log: false,
             expected_audience: "".into(),
             token_max_age_seconds: 0,
+            require_exp: false,
             ingress: Default::default(),
             max_iat_ahead_seconds: 0,
             token_max_lifetime_seconds: 604_800,
