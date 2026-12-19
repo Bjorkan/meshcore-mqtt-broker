@@ -38,4 +38,4 @@ Tests are in mod.rs, policies.rs and the broker wire suite. Follow [AGENTS.md](A
 
 Integration validation requires TLS for non-loopback destinations unless the operator explicitly opts into plaintext. Target MQTT exports the original three telemetry topics by default; `forward_public_extensions` is an explicit opt-in.
 
-Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Generic network parsing remains independent of the trust restriction.
+Validate trusted proxies with IpNetwork::trusted_proxy after environment overrides. Strict rejection of universal and oddly spelled ranges is opt-in through mqtt.reject_universal_trusted_proxies; otherwise universal ranges load with a warning. Generic network parsing remains independent of the trust restriction.

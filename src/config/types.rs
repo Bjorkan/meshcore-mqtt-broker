@@ -85,18 +85,27 @@ pub enum IpNetworkParseError {
 }
 
 impl IpNetwork {
-    pub(super) fn trusted_proxy(raw: &str) -> Result<Self, IpNetworkParseError> {
-        if raw
-            .split_once('/')
-            .is_some_and(|(_, p)| !p.trim().bytes().all(|b| b.is_ascii_digit()))
+    /// Parse one trusted-proxy entry. With `strict`, universal (/0) ranges
+    /// and prefixes that are not plain positive decimals are refused. Without
+    /// it, entries parse exactly like any other network, as before.
+    pub(super) fn trusted_proxy(raw: &str, strict: bool) -> Result<Self, IpNetworkParseError> {
+        if strict
+            && raw
+                .split_once('/')
+                .is_some_and(|(_, p)| !p.trim().bytes().all(|b| b.is_ascii_digit()))
         {
             return Err(IpNetworkParseError::InvalidTrustRange);
         }
         let network: Self = raw.parse()?;
-        if network.prefix_len == 0 {
+        if strict && network.is_universal() {
             return Err(IpNetworkParseError::InvalidTrustRange);
         }
         Ok(network)
+    }
+
+    /// Whether this range matches every address of its family.
+    pub fn is_universal(&self) -> bool {
+        self.prefix_len == 0
     }
 
     pub fn contains(&self, candidate: IpAddr) -> bool {

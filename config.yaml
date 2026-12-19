@@ -9,8 +9,10 @@ mqtt:
   # Forwarded client addresses are accepted only when the TCP peer is in one
   # of these exact IP/CIDR ranges. Keep empty if the port is directly exposed.
   # Walk X-Forwarded-For right-to-left and stop at the first untrusted hop.
-  # Prefixes must be positive. Universal /0 ranges are rejected.
+  # A universal /0 range lets any peer choose the client address; it loads
+  # with a startup warning unless reject_universal_trusted_proxies is true.
   trusted_proxies: []
+  reject_universal_trusted_proxies: false
   ws_max_payload_bytes: 65536
   json_publish_max_bytes: 8192
 

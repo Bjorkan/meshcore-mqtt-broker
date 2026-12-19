@@ -136,6 +136,9 @@ pub(super) struct Mqtt {
     /// Only peers in these IP/CIDR ranges may supply X-Forwarded-For.
     #[serde(default, deserialize_with = "csv_or_vec")]
     pub(super) trusted_proxies: Vec<String>,
+    /// Opt in to failing startup on universal (/0) or oddly spelled ranges.
+    #[serde(default)]
+    pub(super) reject_universal_trusted_proxies: bool,
     #[serde(default = "default_ws_max")]
     pub(super) ws_max_payload_bytes: u32,
     #[serde(default = "default_json_max")]

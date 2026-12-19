@@ -112,16 +112,25 @@ impl Config {
                     .collect()
             })
             .unwrap_or(doc.mqtt.trusted_proxies);
+        let strict_proxies = env_bool(&["mqtt", "reject_universal_trusted_proxies"])?
+            .unwrap_or(doc.mqtt.reject_universal_trusted_proxies);
         let trusted_proxies = trusted_proxy_values
             .into_iter()
             .map(|value| {
-                IpNetwork::trusted_proxy(&value).map_err(|error| {
+                IpNetwork::trusted_proxy(&value, strict_proxies).map_err(|error| {
                     ConfigError::Invalid(format!(
                         "Configuration value mqtt.trusted_proxies contains {value:?}: {error}"
                     ))
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if trusted_proxies.iter().any(IpNetwork::is_universal) {
+            tracing::warn!(
+                "mqtt.trusted_proxies contains a universal /0 range: any TCP peer can set \
+                 the client address through X-Forwarded-For. List the controlled proxies, \
+                 or set mqtt.reject_universal_trusted_proxies to refuse this at startup."
+            );
+        }
         let ws_max_payload_bytes =
             match env_int(&["mqtt", "ws_max_payload_bytes"], 1, i64::from(u32::MAX))? {
                 Some(value) => value as u32,
@@ -516,9 +525,35 @@ mod tests {
     }
 
     #[test]
-    fn universal_and_malformed_trust_ranges_fail_startup() {
+    fn universal_trust_ranges_load_unless_rejection_is_enabled() {
         let _lock = ENV_LOCK.lock().unwrap();
         let base = minimal_document("  expected_audience: aud\n");
+        for entry in ["0.0.0.0/0", "::/0"] {
+            let doc = base.replace(
+                "  host: 127.0.0.1",
+                &format!("  host: 127.0.0.1\n  trusted_proxies: ['{entry}']"),
+            );
+            let dir = write_config(&doc);
+            let config = Config::load(dir.path().join("config.yaml")).unwrap();
+            assert!(config.trusted_proxies[0].is_universal(), "{entry}");
+            // The same file refuses to start once rejection is enabled by env.
+            unsafe { std::env::set_var("MESHCORE_MQTT_REJECT_UNIVERSAL_TRUSTED_PROXIES", "true") };
+            let refused = Config::load(dir.path().join("config.yaml"));
+            unsafe { std::env::remove_var("MESHCORE_MQTT_REJECT_UNIVERSAL_TRUSTED_PROXIES") };
+            assert!(
+                refused.unwrap_err().to_string().contains("trusted_proxies"),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn universal_and_malformed_trust_ranges_fail_startup_when_rejected() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = minimal_document("  expected_audience: aud\n").replace(
+            "  host: 127.0.0.1",
+            "  host: 127.0.0.1\n  reject_universal_trusted_proxies: true",
+        );
         for entry in [
             "0.0.0.0/0",
             "10.0.0.1/00",
