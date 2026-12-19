@@ -39,7 +39,8 @@ Defaults below are parser defaults rather than merely template values. Required 
 | --- | --- | --- | --- |
 | `mqtt.host` | string, required | resolvable host; IPv4 preferred | Yes |
 | `mqtt.ws_port` | integer, required | 0–65535; use fixed nonzero port in deployment | Yes |
-| `mqtt.trusted_proxies` | list or CSV, [] | IPv4/IPv6 addresses or CIDRs; env CSV | Yes |
+| `mqtt.trusted_proxies` | list or CSV, [] | IPv4/IPv6 addresses or CIDRs. A universal /0 range loads with a startup warning, because any peer could then choose the client address. Environment accepts CSV. | Yes |
+| `mqtt.reject_universal_trusted_proxies` | bool, false | Opt in to failing startup on universal /0 trusted-proxy ranges and on prefixes that are not plain positive decimals (1–32 or 1–128). Recommended once explicit proxies are listed. | Yes |
 | `mqtt.ws_max_payload_bytes` | positive integer, 65536 | complete WebSocket message and MQTT packet; up to u32 max | Yes |
 | `mqtt.json_publish_max_bytes` | positive integer, 8192 | JSON byte limit; neighbors messages allow at least 10240 bytes; env up to i64 max | Yes |
 | `broker.name` | string | instance ID prefix; Broker if section present and key omitted; empty if section absent | Yes |
