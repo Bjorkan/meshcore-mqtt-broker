@@ -571,10 +571,12 @@ fn observer_with_seed(seed: u8) -> (String, String) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let exp = now + 3600;
     let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(br#"{"alg":"Ed25519","typ":"JWT"}"#);
     let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-        format!(r#"{{"publicKey":"{public_key}","iat":{now},"aud":"integration"}}"#).as_bytes(),
+        format!(r#"{{"publicKey":"{public_key}","iat":{now},"exp":{exp},"aud":"integration"}}"#)
+            .as_bytes(),
     );
     let input = format!("{header}.{payload}");
     let signature = signing_key.sign(input.as_bytes());
@@ -4677,6 +4679,19 @@ async fn failed_login_hold_does_not_close_established_peers() {
         let broker = start_listener(None, None, None, None, 4096, cfg, false).await;
         let (key, token) = observer_with_seed(1);
         let a = format!("v1_{key}");
+        // A post-auth local refusal must leave both failure credits intact.
+        let guard = broker
+            .scx
+            .extends
+            .shared()
+            .await
+            .entry(rmqtt::types::Id::from(0, "busy".into()))
+            .try_lock()
+            .await
+            .unwrap();
+        let (_, ack) = refused_observer_attempt(broker.port, v5, "busy", &a, &token).await;
+        assert_post_auth_refusal(&ack, v5, "busy");
+        drop(guard);
         // Runtime-generated wrong token: no credential literal in test code.
         let wrong = format!("wrong-{}", uuid::Uuid::new_v4());
         let _ = refused_observer_attempt(broker.port, v5, "invalid", &a, &wrong).await;
@@ -4692,6 +4707,23 @@ async fn failed_login_hold_does_not_close_established_peers() {
         }
     }
 }
+
+struct AbandonNotice(tokio::sync::mpsc::Sender<IpAddr>);
+
+#[async_trait]
+impl Handler for AbandonNotice {
+    async fn hook(
+        &self,
+        param: &rmqtt::hook::Parameter,
+        acc: Option<rmqtt::hook::HookResult>,
+    ) -> rmqtt::hook::ReturnType {
+        if let rmqtt::hook::Parameter::ConnectAbandoned(addr) = param {
+            self.0.try_send(addr.ip()).unwrap();
+        }
+        (true, acc)
+    }
+}
+
 #[tokio::test]
 async fn abandoned_upgrades_use_the_verified_source_once() {
     let mut tasks = tokio::task::JoinSet::new();
@@ -4701,11 +4733,23 @@ async fn abandoned_upgrades_use_the_verified_source_once() {
         ..Default::default()
     };
     let broker = start_listener(None, None, None, None, 4096, cfg, true).await;
+    // The production handler runs at maximum priority. Observe its completion.
+    let register = broker.scx.extends.hook_mgr().register();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    register
+        .add(
+            rmqtt::hook::Type::ConnectAbandoned,
+            Box::new(AbandonNotice(tx)),
+        )
+        .await;
+    register.start().await;
     for _ in 0..2 {
         drop(forwarded_socket(&broker, "192.0.2.1", true, &mut tasks).await);
         tasks.join_next().await.unwrap().unwrap().ok();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let source = timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert_eq!(source, Some("192.0.2.1".parse().unwrap()));
     }
+    assert!(rx.try_recv().is_err());
     assert_eq!(
         try_forwarded_socket(&broker, "192.0.2.1", true, &mut tasks)
             .await
@@ -4721,4 +4765,99 @@ async fn abandoned_upgrades_use_the_verified_source_once() {
     .unwrap();
     assert_eq!(read_packet(&mut s).await, [0x20, 2, 0, 0]);
     tasks.shutdown().await;
+}
+
+async fn check_will_budget(
+    v5: bool,
+    cfg: meshcore_mqtt_broker::config::IngressConfig,
+    expect_will: bool,
+) {
+    let sink = Arc::new(RecordingTarget::default());
+    sink.connected.store(true, Ordering::Release);
+    let target = TargetBridge::with_sink(sink.clone());
+    let mesh = MeshcoreIoRuntime::with_poster(
+        MeshcoreIoConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        Arc::new(NoopPoster),
+        false,
+    );
+    let broker = start_configured(
+        None,
+        Some(target.clone()),
+        Some(mesh.clone()),
+        None,
+        4096,
+        cfg,
+    )
+    .await;
+    let (key, token) = observer_identity();
+    let user = format!("v1_{key}");
+    let topic = format!("meshcore/STO/{key}/status");
+    let status = |s: &str| format!(r#"{{"origin_id":"{key}","status":"{s}"}}"#).into_bytes();
+    let online = status("online");
+    let offline = status("offline");
+    let mut sub = connect(broker.port, "reader", "full", &broker.password).await;
+    assert_eq!(subscribe(&mut sub, 1, &topic).await, 0);
+    let mut peer = websocket(broker.port).await;
+    let connect = if v5 {
+        mqtt_connect_v5_with_will
+    } else {
+        mqtt_connect_with_will
+    };
+    let packet = connect("owner", &user, &token, &topic, &offline, true);
+    peer.send(Message::Binary(packet.into())).await.unwrap();
+    assert_eq!(read_packet(&mut peer).await[3], 0);
+    publish_observer(&mut peer, v5, &topic, &online).await;
+    assert_eq!(decode_publish(&read_packet(&mut sub).await).1, online);
+    drop(peer);
+    timeout(Duration::from_secs(5), async {
+        while broker.handler.observer_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut expected = vec![(topic.clone(), online, false)];
+    if expect_will {
+        assert_eq!(decode_publish(&read_packet(&mut sub).await).1, offline);
+        expected.push((topic, offline, false));
+    }
+    assert_no_packet(&mut sub).await;
+    assert_eq!(mesh.stats().ingress_pending, expected.len());
+    target.stop().await;
+    assert_eq!(*sink.writes.lock().unwrap(), expected);
+    mesh.stop().await;
+}
+
+#[tokio::test]
+async fn key_budget_charges_publish_and_will_once_each() {
+    for v5 in [false, true] {
+        for burst in [1, 2] {
+            let cfg = meshcore_mqtt_broker::config::IngressConfig {
+                mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+                publish_rate_per_key: 1,
+                publish_burst_per_key: burst,
+                ..Default::default()
+            };
+            check_will_budget(v5, cfg, burst == 2).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn address_budget_charges_publish_and_will_once_each() {
+    for v5 in [false, true] {
+        for burst in [1, 2] {
+            let cfg = meshcore_mqtt_broker::config::IngressConfig {
+                mode: meshcore_mqtt_broker::config::IngressMode::Enforce,
+                publish_rate_per_key: 0,
+                publish_rate_per_ip: 1,
+                publish_burst_per_ip: burst,
+                ..Default::default()
+            };
+            check_will_budget(v5, cfg, burst == 2).await;
+        }
+    }
 }

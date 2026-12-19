@@ -61,9 +61,9 @@ meshcore_io:
 auth:
   expected_audience: mqtt.yourdomain.com
   # 0 disables token-age enforcement (default). Set seconds to also reject
-  # tokens older than this, even when the token itself carries no exp.
+  # tokens older than this, independently of the required exp claim.
   token_max_age_seconds: 0
-  # Maximum exp minus iat when exp is present. Zero disables this check.
+  # Maximum exp minus iat. Zero disables only the lifetime limit.
   token_max_lifetime_seconds: 604800
   # Zero allows fast device clocks. Use 300 for the previous five-minute limit.
   max_iat_ahead_seconds: 0
