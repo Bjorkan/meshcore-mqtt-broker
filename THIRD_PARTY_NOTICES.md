@@ -44,4 +44,6 @@ The optional ConnectAbandoned hook reports a failed WS protocol detection or fai
 
 An MQTT 5 PUBREC with a reason code of 0x80 or greater ends an outbound QoS 2 exchange: the inflight entry, its packet identifier and its delivery credit are released without sending PUBREL or scheduling a retry.
 
+An MQTT 5 DISCONNECT with reason code 0x04 (Disconnect with Will Message) keeps the Last Will instead of suppressing it; every other DISCONNECT reason still discards it.
+
 The optional Linux process CPU gauge uses rustix 1.1.6 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), already in Cargo.lock.
