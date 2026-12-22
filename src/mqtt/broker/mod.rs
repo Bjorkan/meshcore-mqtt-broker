@@ -11,6 +11,29 @@ pub use observer::ObserverRegistry;
 pub use retained::{MemoryRetainStorage, RetainedStats};
 pub use router::PolicyRouter;
 
+/// Run `operation` while holding the per-client entry lock for `id`.
+/// A busy lock (another delayed close, sweep or handshake on the same client
+/// ID) is retried `attempts` times, `retry` apart; no lock is held across a
+/// sleep. Returns `None` if the lock never became free.
+async fn with_entry_lock<T>(
+    scx: &rmqtt::context::ServerContext,
+    id: &rmqtt::types::Id,
+    attempts: u32,
+    retry: std::time::Duration,
+    mut operation: impl FnMut(&dyn rmqtt::shared::Entry) -> T,
+) -> Option<T> {
+    for attempt in 0..attempts {
+        let entry = scx.extends.shared().await.entry(id.clone());
+        if let Ok(locked) = entry.try_lock().await {
+            return Some(operation(locked.as_ref()));
+        }
+        if attempt + 1 < attempts {
+            tokio::time::sleep(retry).await;
+        }
+    }
+    None
+}
+
 /// A delayed disconnect or observer takeover targets one connection generation.
 enum CloseResult {
     Closed,
@@ -68,5 +91,44 @@ pub async fn close_all_sessions(scx: &rmqtt::context::ServerContext) {
         }
         pending = busy;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_entry_lock;
+    use rmqtt::context::ServerContext;
+    use rmqtt::types::Id;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn entry_lock_is_retried_until_free_and_gives_up_when_held() {
+        let scx = ServerContext::new().build().await;
+        let id = Id::from(0, "busy-client".into());
+        let held = scx
+            .extends
+            .shared()
+            .await
+            .entry(id.clone())
+            .try_lock()
+            .await
+            .expect("test lock");
+        // Held for the whole budget: no operation runs.
+        let mut ran = false;
+        let outcome = with_entry_lock(&scx, &id, 3, Duration::from_millis(5), |_| ran = true).await;
+        assert!(outcome.is_none());
+        assert!(!ran);
+        // Released while the caller is retrying: the operation then runs
+        // exactly once, under the lock.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(held);
+        });
+        let mut runs = 0;
+        let outcome =
+            with_entry_lock(&scx, &id, 100, Duration::from_millis(5), |_| runs += 1).await;
+        release.await.unwrap();
+        assert_eq!(outcome, Some(()));
+        assert_eq!(runs, 1);
     }
 }

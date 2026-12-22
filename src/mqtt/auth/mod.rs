@@ -57,20 +57,29 @@ impl AuthService {
         password: &[u8],
         now: i64,
     ) -> Result<Principal, ObserverError> {
-        self.authenticate_with_clock(connection_id, username, password, now)
+        self.authenticate_with_clock(connection_id, connection_id, username, password, now)
             .map(|(principal, _)| principal)
     }
+
+    /// Authenticate one handshake. `connection_id` identifies this exact
+    /// generation; `client_id` is its MQTT client ID, which lets a subscriber
+    /// reconnect take over its own session at `max_connections`.
     pub(crate) fn authenticate_with_clock(
         &self,
         connection_id: &str,
+        client_id: &str,
         username: &str,
         password: &[u8],
         now: i64,
     ) -> Result<(Principal, bool), ObserverError> {
         if let Some(subscriber) = self.config.subscribers.get(username) {
-            let policy =
-                self.subscribers
-                    .authenticate(connection_id, username, password, subscriber)?;
+            let policy = self.subscribers.authenticate(
+                connection_id,
+                client_id,
+                username,
+                password,
+                subscriber,
+            )?;
             return Ok((
                 Principal::Subscriber {
                     username: username.to_owned(),
@@ -128,6 +137,10 @@ impl AuthService {
                 ),
             ));
         }
+        let max_age = self.config.token_max_age_seconds;
+        // Like the reference broker, a future iat is limited only by
+        // max_iat_ahead_seconds (0 permits fast device clocks). Age counts
+        // from iat, so a future-dated token only starts ageing at its iat.
         let ahead = self.config.max_iat_ahead_seconds;
         let lifetime = self.config.token_max_lifetime_seconds;
         let stale = ahead > 0 && claims.iat > now && claims.iat.abs_diff(now) > ahead
@@ -135,8 +148,7 @@ impl AuthService {
                 && claims
                     .exp
                     .is_some_and(|exp| exp.abs_diff(claims.iat) > lifetime)
-            || self.config.token_max_age_seconds > 0
-                && now.saturating_sub(claims.iat) > self.config.token_max_age_seconds;
+            || max_age > 0 && now.saturating_sub(claims.iat) > max_age;
         if stale {
             return Err(ObserverError::new(
                 Code::AuthStaleToken,
@@ -244,6 +256,59 @@ mod tests {
             .unwrap_err()
             .code,
             Code::AuthInvalidPassword
+        );
+    }
+
+    #[test]
+    fn subscriber_reconnect_with_the_same_client_id_takes_over_at_the_limit() {
+        let auth = AuthService::new(config());
+        let password = test_password();
+        let connect = |connection: &str, client: &str| {
+            auth.authenticate_with_clock(connection, client, "viewer", password.as_bytes(), 0)
+        };
+        assert!(connect("gen-1", "beacon").is_ok());
+        // A different client ID at the limit is still refused.
+        assert_eq!(
+            connect("other", "intruder").unwrap_err().code,
+            Code::SubscriberConnectionLimit
+        );
+        // The same client ID replaces its old, possibly half-open, session.
+        assert!(connect("gen-2", "beacon").is_ok());
+        // The old generation's disconnect frees only its own reservation;
+        // the account is then back at its limit with gen-2.
+        auth.release("gen-1", "viewer");
+        assert_eq!(
+            connect("other", "intruder").unwrap_err().code,
+            Code::SubscriberConnectionLimit
+        );
+        auth.release("gen-2", "viewer");
+        assert!(connect("other", "intruder").is_ok());
+    }
+
+    #[test]
+    fn max_age_counts_from_iat_and_future_skew_is_limited_only_by_its_setting() {
+        let now = 1_000_000;
+        let far_future = format!(r#""iat":{}"#, now + 100_000_000);
+        // With a max age but zero skew limit, a future iat is still accepted
+        // (fast device clocks); age only starts counting at its iat.
+        let mut aged = (*config()).clone();
+        aged.token_max_age_seconds = 3600;
+        aged.max_iat_ahead_seconds = 0;
+        let auth = AuthService::new(Arc::new(aged.clone()));
+        let (key, token) = signed_observer_token(&far_future);
+        assert!(
+            auth.authenticate("fast", &format!("v1_{key}"), token.as_bytes(), now)
+                .is_ok()
+        );
+        // Pairing the max age with a skew limit refuses far-future tokens.
+        aged.max_iat_ahead_seconds = 300;
+        let auth = AuthService::new(Arc::new(aged));
+        let (key, token) = signed_observer_token(&far_future);
+        assert_eq!(
+            auth.authenticate("bounded", &format!("v1_{key}"), token.as_bytes(), now)
+                .unwrap_err()
+                .code,
+            Code::AuthStaleToken
         );
     }
 
