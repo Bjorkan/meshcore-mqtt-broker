@@ -15,12 +15,25 @@ use document::*;
 use iata::{normalize_iata, validate_friendly_name};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// The one place the broker reads its configuration from. Mount the file
-/// here (Docker Compose maps it from the host); no environment variable
-/// changes this path or any setting.
+/// Where the broker reads its configuration file by default. Mount the file
+/// here (Docker Compose maps it from the host).
 pub const CONFIG_PATH: &str = "/run/configs/meshcore-mqtt-broker-config.yaml";
+
+/// The one environment variable the broker reads: an optional path to the
+/// configuration file, replacing [`CONFIG_PATH`]. It changes only where the
+/// file is read from, never a setting.
+pub const CONFIG_PATH_ENV: &str = "MESHCORE_CONFIG";
+
+/// The configuration file path: `MESHCORE_CONFIG` when it is set and not
+/// empty, otherwise [`CONFIG_PATH`].
+pub fn config_path(env_value: Option<std::ffi::OsString>) -> PathBuf {
+    match env_value {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from(CONFIG_PATH),
+    }
+}
 
 /// Accepted `broker.log_level` values.
 pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
@@ -38,8 +51,8 @@ fn validate_log_level(raw: String) -> Result<String, ConfigError> {
 }
 
 /// Environment variables the broker used to read and now ignores, sorted:
-/// every `MESHCORE_*` name (former setting overrides and `MESHCORE_CONFIG`)
-/// and `RUST_LOG`. Startup warns about each one so a setting is never
+/// every `MESHCORE_*` name except `MESHCORE_CONFIG` (the former setting
+/// overrides) and `RUST_LOG`. Startup warns about each one so a setting is never
 /// dropped silently.
 pub fn ignored_environment<I, K>(vars: I) -> Vec<String>
 where
@@ -49,7 +62,9 @@ where
     let mut names: Vec<String> = vars
         .into_iter()
         .filter_map(|name| name.as_ref().to_str().map(str::to_owned))
-        .filter(|name| name.starts_with("MESHCORE_") || name == "RUST_LOG")
+        .filter(|name| {
+            (name.starts_with("MESHCORE_") && name != CONFIG_PATH_ENV) || name == "RUST_LOG"
+        })
         .collect();
     names.sort();
     names.dedup();
@@ -69,11 +84,25 @@ pub(crate) fn builtin(id: &str) -> std::sync::Arc<AccessPolicy> {
 }
 
 impl Config {
-    /// Load the broker configuration from its one fixed location. The broker
-    /// reads no settings from the environment; mount the file at this path
-    /// (Docker Compose decides where it lives on the host).
+    /// Load the broker configuration from [`config_path`]: `MESHCORE_CONFIG`
+    /// when set, otherwise [`CONFIG_PATH`]. No setting comes from the
+    /// environment.
     pub fn discover() -> Result<Self, ConfigError> {
-        Self::load(CONFIG_PATH)
+        Self::load(config_path(std::env::var_os(CONFIG_PATH_ENV)))
+    }
+
+    /// Warnings about risky but accepted settings. `main` logs them once
+    /// logging has started, because the config is loaded before that.
+    pub fn startup_warnings(&self) -> Vec<&'static str> {
+        let mut warnings = Vec::new();
+        if self.trusted_proxies.iter().any(IpNetwork::is_universal) {
+            warnings.push(
+                "mqtt.trusted_proxies contains a universal /0 range: any TCP peer can set \
+                 the client address through X-Forwarded-For. List the controlled proxies, \
+                 or set mqtt.reject_universal_trusted_proxies to refuse this at startup.",
+            );
+        }
+        warnings
     }
 
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
@@ -138,13 +167,6 @@ impl Config {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if trusted_proxies.iter().any(IpNetwork::is_universal) {
-            tracing::warn!(
-                "mqtt.trusted_proxies contains a universal /0 range: any TCP peer can set \
-                 the client address through X-Forwarded-For. List the controlled proxies, \
-                 or set mqtt.reject_universal_trusted_proxies to refuse this at startup."
-            );
-        }
         let ws_max_payload_bytes = doc.mqtt.ws_max_payload_bytes;
         let json_publish_max_bytes = doc.mqtt.json_publish_max_bytes;
         if ws_max_payload_bytes == 0 {
@@ -855,13 +877,12 @@ mod tests {
     #[test]
     fn environment_variables_never_change_settings() {
         let _lock = ENV_LOCK.lock().unwrap();
-        const NAMES: [&str; 6] = [
+        const NAMES: [&str; 5] = [
             "MESHCORE_MQTT_WS_PORT",
             "MESHCORE_AUTH_EXPECTED_AUDIENCE",
             "MESHCORE_BROKER_NAME",
             "MESHCORE_INGRESS_MODE",
             "MESHCORE_TARGET_MQTT_URL",
-            "MESHCORE_CONFIG",
         ];
         struct Cleanup;
         impl Drop for Cleanup {
@@ -881,7 +902,6 @@ mod tests {
             std::env::set_var(NAMES[2], "EnvBroker");
             std::env::set_var(NAMES[3], "enforce");
             std::env::set_var(NAMES[4], "mqtts://env.example.com:8883");
-            std::env::set_var(NAMES[5], "/tmp/elsewhere.yaml");
         }
         let _cleanup = Cleanup;
         let dir = write_config(&minimal_document("  expected_audience: yaml-aud\n"));
@@ -894,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    fn ignored_environment_lists_former_overrides_and_rust_log() {
+    fn ignored_environment_lists_former_overrides_and_rust_log_but_not_the_path() {
         let names = ignored_environment([
             "PATH",
             "RUST_LOG",
@@ -904,14 +924,40 @@ mod tests {
             "meshcore_lowercase",
             "RUST_BACKTRACE",
         ]);
+        assert_eq!(names, ["MESHCORE_MQTT_WS_PORT", "RUST_LOG"]);
+    }
+
+    #[test]
+    fn config_path_defaults_to_the_mount_and_honors_meshcore_config() {
+        assert_eq!(CONFIG_PATH, "/run/configs/meshcore-mqtt-broker-config.yaml");
+        assert_eq!(config_path(None), PathBuf::from(CONFIG_PATH));
+        assert_eq!(config_path(Some("".into())), PathBuf::from(CONFIG_PATH));
         assert_eq!(
-            names,
-            ["MESHCORE_CONFIG", "MESHCORE_MQTT_WS_PORT", "RUST_LOG"]
+            config_path(Some("config.yaml".into())),
+            PathBuf::from("config.yaml")
         );
     }
 
     #[test]
-    fn the_config_path_is_fixed() {
-        assert_eq!(CONFIG_PATH, "/run/configs/meshcore-mqtt-broker-config.yaml");
+    fn universal_trusted_proxy_is_reported_as_a_startup_warning() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = write_config(&minimal_document("expected_audience: integration"));
+        let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+        assert!(cfg.startup_warnings().is_empty());
+
+        let document = minimal_document("expected_audience: integration").replace(
+            "  host: 127.0.0.1\n",
+            "  host: 127.0.0.1\n  trusted_proxies: ['0.0.0.0/0']\n",
+        );
+        assert_ne!(
+            document,
+            minimal_document("expected_audience: integration"),
+            "fixture shape changed"
+        );
+        let dir = write_config(&document);
+        let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+        let warnings = cfg.startup_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("universal /0"), "{warnings:?}");
     }
 }

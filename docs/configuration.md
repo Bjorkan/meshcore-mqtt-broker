@@ -23,14 +23,22 @@ The tables below list all supported settings.
 
 ## Config file location
 
-The broker reads its configuration from exactly one place: `/run/configs/meshcore-mqtt-broker-config.yaml`. Choose where the file lives on the host with a read-only mount, as in the [Compose example](../compose.yaml.example):
+All settings come from one YAML file. By default the broker reads it from `/run/configs/meshcore-mqtt-broker-config.yaml`. In a container, keep that default and choose where the file lives on the host with a read-only mount, as in the [Compose example](../compose.yaml.example):
 
 ```yaml
 volumes:
   - ./config.yaml:/run/configs/meshcore-mqtt-broker-config.yaml:ro
 ```
 
-The config file is the only source of settings. Environment variables are not read: the former `MESHCORE_*` overrides, `MESHCORE_CONFIG` and `RUST_LOG` have no effect. If any of them is still set, the broker logs one warning per variable at startup and continues with the file's values. Move those values into the file.
+To read the file from somewhere else, for example when running from source, set `MESHCORE_CONFIG` to its path. It is optional and changes only which file is read, never a setting. Startup logs the path it loaded.
+
+No setting comes from the environment. The former `MESHCORE_*` overrides and `RUST_LOG` have no effect: put those values in the file, and use `broker.log_level` for the log level. If any of them is still set, the broker logs one warning per variable at startup and continues with the file's values.
+
+### Upgrading from environment-based configuration
+
+- The broker no longer searches `./config.yaml` or `/run/configs/config.yaml`. If your Compose file mounts the config at `/run/configs/config.yaml`, change the container side to `/run/configs/meshcore-mqtt-broker-config.yaml`, or set `MESHCORE_CONFIG=/run/configs/config.yaml`. Otherwise the broker exits at startup with `cannot load /run/configs/meshcore-mqtt-broker-config.yaml`.
+- Move every `MESHCORE_*` setting override, including integration secrets, into the file.
+- Replace `RUST_LOG` with `broker.log_level`.
 
 Defaults below are parser defaults rather than merely template values.
 
@@ -40,7 +48,7 @@ Defaults below are parser defaults rather than merely template values.
 | --- | --- | --- |
 | `mqtt.host` | string, required | resolvable host; IPv4 preferred |
 | `mqtt.ws_port` | integer, required | 0–65535; use fixed nonzero port in deployment |
-| `mqtt.trusted_proxies` | list or CSV, [] | IPv4/IPv6 addresses or CIDRs. A universal /0 range loads with a startup warning, because any peer could then choose the client address. Environment accepts CSV. |
+| `mqtt.trusted_proxies` | list or CSV, [] | IPv4/IPv6 addresses or CIDRs. A universal /0 range loads with a startup warning, because any peer could then choose the client address. |
 | `mqtt.reject_universal_trusted_proxies` | bool, false | Opt in to failing startup on universal /0 trusted-proxy ranges and on prefixes that are not plain positive decimals (1–32 or 1–128). Recommended once explicit proxies are listed. |
 | `mqtt.ws_max_payload_bytes` | positive integer, 65536 | complete WebSocket message and MQTT packet; up to u32 max |
 | `mqtt.json_publish_max_bytes` | positive integer, 8192 | JSON byte limit; neighbors messages allow at least 10240 bytes |

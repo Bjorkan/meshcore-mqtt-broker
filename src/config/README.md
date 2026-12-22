@@ -8,7 +8,7 @@ The configuration module converts untrusted deployment input into a validated im
 
 | File | Responsibility |
 | --- | --- |
-| [mod.rs](mod.rs) | `CONFIG_PATH`, `Config::discover`, `Config::load`, log level and assembly |
+| [mod.rs](mod.rs) | `CONFIG_PATH`, `config_path`, `Config::discover`, `Config::load`, `Config::startup_warnings`, log level and assembly |
 | [document.rs](document.rs) | Serde input structs, defaults, legacy aliases and strict subscriber deserializers |
 | [iata.rs](iata.rs) | IATA normalization and friendly-name validation |
 | [validation.rs](validation.rs) | Listener, healthcheck, integration URL/range/key validation |
@@ -19,7 +19,7 @@ The configuration module converts untrusted deployment input into a validated im
 
 ## Loading sequence
 
-`Config::discover` loads the one fixed path, `CONFIG_PATH` (`/run/configs/meshcore-mqtt-broker-config.yaml`); no environment variable changes it or any setting. `Config::load` reads text and deserializes a `Document` using yaml_serde. Serde input types intentionally differ from runtime types: optional/raw values preserve the distinction between absent and explicit empty input, aliases are resolved, and invalid combinations become `ConfigError` before startup.
+`config_path` picks the file: `MESHCORE_CONFIG` when set and not empty, otherwise `CONFIG_PATH` (`/run/configs/meshcore-mqtt-broker-config.yaml`). No environment variable changes a setting. `Config::load` runs before logging starts and does not log; `Config::startup_warnings` returns accepted-but-risky settings (a universal trusted-proxy range) for `main` to log afterwards. `Config::load` reads text and deserializes a `Document` using yaml_serde. Serde input types intentionally differ from runtime types: optional/raw values preserve the distinction between absent and explicit empty input, aliases are resolved, and invalid combinations become `ConfigError` before startup.
 
 The loader resolves the mandatory allowlist and listener settings; validates integrations; normalizes primary/secondary IATA sets; compiles every policy; then resolves each subscriber's policy and connection limit. `Subscriber` usernames are checked for case-insensitive duplicates but indexed by exact spelling. Secret-bearing runtime types use redacted Debug implementations. No config file is written or reloaded dynamically.
 

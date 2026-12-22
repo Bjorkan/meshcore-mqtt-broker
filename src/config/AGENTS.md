@@ -9,9 +9,14 @@ overrides and builds the validated runtime configuration. Follow
   `maxConnections`, numeric-string compatibility and the `role` alias unless an incompatible change is explicitly approved. `policy` is canonical, both keys together fail, neither selects policy 3.
 - `builtin-policies.yaml` defines immutable IDs 1/2/3. `policies.rs` compiles each policy once into shared `Arc<AccessPolicy>`; all three fields (`subscribe`, `publish`, `redact`) are required. Reject normalized ID collisions, unknown subscriber/policy fields, nulls, unknown references and altered built-ins. Preserve case-sensitive policy IDs and exact username lookup with case-insensitive duplicate detection.
 - Preserve ordinary MQTT wildcard matching, protected-root literal checks and bounds: 128 combined filters, 256 selectors, 16 selector segments, 256 selector bytes, 65536 traversal units, 32 topic levels. Shared filters are forbidden. Keep `redaction.rs` duplicate-key rejection and two-pass shape validation in `policies.rs`. Matched malformed/incompatible JSON must fail closed; incoming RETAIN never bypasses validation. Never project storage or integration input.
-- The YAML file at `CONFIG_PATH` is the only configuration source. Never read
-  settings or the config path from environment variables; `ignored_environment`
-  exists only so startup can warn about leftover `MESHCORE_*` and `RUST_LOG`.
+- The YAML file is the only configuration source. It is read from
+  `CONFIG_PATH` unless the optional `MESHCORE_CONFIG` names another path;
+  that path is the only environment input. Never read settings from the
+  environment; `ignored_environment` exists only so startup can warn about
+  leftover `MESHCORE_*` overrides and `RUST_LOG`.
+- `Config::load` runs before logging starts, so it must not log. Return
+  risky-but-accepted settings through `Config::startup_warnings`, which
+  `main` logs after the subscriber is installed.
 - `validation.rs` owns listener/URL/range checks and mandatory outbound TLS
   verification. Raw legacy options that are always denied belong in
   `document.rs`, not in validated runtime types.

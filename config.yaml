@@ -1,7 +1,8 @@
 # MeshCore MQTT Broker runtime configuration
 #
 # This file is read-only at runtime and is normally bind-mounted at
-# /run/configs/meshcore-mqtt-broker-config.yaml.
+# /run/configs/meshcore-mqtt-broker-config.yaml. Outside a container, set
+# MESHCORE_CONFIG to its path. Every setting comes from this file.
 
 mqtt:
   ws_port: 8883

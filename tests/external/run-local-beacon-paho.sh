@@ -48,14 +48,7 @@ healthcheck:
 YAML
 
 cargo build --locked --manifest-path "$root/Cargo.toml"
-# The broker reads its configuration only from this fixed path.
-config_path=/run/configs/meshcore-mqtt-broker-config.yaml
-if [ -w "$(dirname "$config_path")" ] || { [ ! -e "$(dirname "$config_path")" ] && [ -w /run ]; }; then
-  install -D -m 0644 "$work/config.yaml" "$config_path"
-else
-  sudo install -D -m 0644 "$work/config.yaml" "$config_path"
-fi
-"$root/target/debug/meshcore-mqtt-broker" >"$work/broker.log" 2>&1 &
+MESHCORE_CONFIG="$work/config.yaml" "$root/target/debug/meshcore-mqtt-broker" >"$work/broker.log" 2>&1 &
 broker_pid=$!
 
 ready=false

@@ -10,9 +10,13 @@ Follow [AGENTS.md](../AGENTS.md) and the nearest scoped instructions. Use the ex
 
 Clone the repository, install Rust through rustup and prepare config.yaml using the [configuration guide](configuration.md). The repository pins the compiler version. Cargo uses Cargo.lock to resolve dependencies reproducibly.
 
+The broker reads `/run/configs/meshcore-mqtt-broker-config.yaml` by default, so point it at your file with `MESHCORE_CONFIG`:
+
 ```sh
-cargo run --locked --release
+MESHCORE_CONFIG=config.yaml cargo run --locked --release
 ```
+
+All settings, including `broker.log_level`, come from that file.
 
 ## Verification before a PR
 
