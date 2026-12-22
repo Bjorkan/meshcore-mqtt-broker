@@ -138,12 +138,10 @@ impl AuthService {
             ));
         }
         let max_age = self.config.token_max_age_seconds;
-        // With a max age but no explicit future-skew limit, bound a future
-        // iat by the max age too; otherwise a far-future iat never ages out.
-        let ahead = match self.config.max_iat_ahead_seconds {
-            0 if max_age > 0 => max_age.unsigned_abs(),
-            ahead => ahead,
-        };
+        // Like the reference broker, a future iat is limited only by
+        // max_iat_ahead_seconds (0 permits fast device clocks). Age counts
+        // from iat, so a future-dated token only starts ageing at its iat.
+        let ahead = self.config.max_iat_ahead_seconds;
         let lifetime = self.config.token_max_lifetime_seconds;
         let stale = ahead > 0 && claims.iat > now && claims.iat.abs_diff(now) > ahead
             || lifetime > 0
@@ -287,32 +285,29 @@ mod tests {
     }
 
     #[test]
-    fn max_age_bounds_a_future_iat_when_no_skew_limit_is_set() {
+    fn max_age_counts_from_iat_and_future_skew_is_limited_only_by_its_setting() {
+        let now = 1_000_000;
+        let far_future = format!(r#""iat":{}"#, now + 100_000_000);
+        // With a max age but zero skew limit, a future iat is still accepted
+        // (fast device clocks); age only starts counting at its iat.
         let mut aged = (*config()).clone();
         aged.token_max_age_seconds = 3600;
         aged.max_iat_ahead_seconds = 0;
-        let auth = AuthService::new(Arc::new(aged));
-        let now = 1_000_000;
-        // A far-future iat with no exp would otherwise never age out.
-        let (key, token) = signed_observer_token(&format!(r#""iat":{}"#, now + 100_000_000));
-        assert_eq!(
-            auth.authenticate("far", &format!("v1_{key}"), token.as_bytes(), now)
-                .unwrap_err()
-                .code,
-            Code::AuthStaleToken
-        );
-        // A modestly fast clock within the max age is still accepted.
-        let (key, token) = observer_token_with_claims(now + 600, now + 1200);
+        let auth = AuthService::new(Arc::new(aged.clone()));
+        let (key, token) = signed_observer_token(&far_future);
         assert!(
             auth.authenticate("fast", &format!("v1_{key}"), token.as_bytes(), now)
                 .is_ok()
         );
-        // Without a max age, zero skew still permits fast clocks.
-        let auth = AuthService::new(config());
-        let (key, token) = signed_observer_token(&format!(r#""iat":{}"#, now + 100_000_000));
-        assert!(
-            auth.authenticate("unbounded", &format!("v1_{key}"), token.as_bytes(), now)
-                .is_ok()
+        // Pairing the max age with a skew limit refuses far-future tokens.
+        aged.max_iat_ahead_seconds = 300;
+        let auth = AuthService::new(Arc::new(aged));
+        let (key, token) = signed_observer_token(&far_future);
+        assert_eq!(
+            auth.authenticate("bounded", &format!("v1_{key}"), token.as_bytes(), now)
+                .unwrap_err()
+                .code,
+            Code::AuthStaleToken
         );
     }
 

@@ -25,16 +25,17 @@ pub(super) fn forwarded_source(
         .collect();
 
     // Walk right to left, one hop at a time, while the current source is a
-    // trusted proxy. Stop at the first entry that does not parse: entries to
-    // its left are client-controlled, so a malformed value there must not
-    // discard the address the trusted proxy appended.
+    // trusted proxy, and stop at the first untrusted address. Entries left
+    // of it are client-controlled and never parsed, so client-supplied junk
+    // there cannot hide the client. An unparsable entry reached during the
+    // walk (inside the trusted chain) falls back to the transport peer.
     let mut source = transport_peer.ip();
     for candidate in forwarded.into_iter().rev() {
         if !is_trusted_proxy(source, trusted_proxies) {
             break;
         }
         let Ok(candidate) = candidate.parse::<IpAddr>() else {
-            break;
+            return transport_peer;
         };
         source = candidate.to_canonical();
     }

@@ -53,10 +53,10 @@ Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent fronten
 | YAML path | Type/default | Validation / meaning | Env |
 | --- | --- | --- | --- |
 | `auth.expected_audience` | string, required | exact audience; explicit empty YAML string disables audience check; whitespace-only YAML rejected | Yes |
-| `auth.token_max_age_seconds` | integer, 0 | nonnegative; 0 disables additional max-age check. When `max_iat_ahead_seconds` is 0, a future `iat` is also limited to this many seconds ahead, so a far-future token cannot escape the age limit. | Yes |
+| `auth.token_max_age_seconds` | integer, 0 | nonnegative; 0 disables additional max-age check. Age counts from `iat`, so pair it with a nonzero `max_iat_ahead_seconds`: otherwise a token with a far-future `iat` and no `exp` never ages out. | Yes |
 | `auth.require_exp` | boolean, false | Require observer JWT expiry. Omission is allowed by default. A supplied exp must always be a valid integer. Override with `MESHCORE_AUTH_REQUIRE_EXP`. | Yes |
 | `auth.token_max_lifetime_seconds` | unsigned, 604800 | Maximum exp minus iat when exp is supplied. Zero disables only the duration bound. | Yes |
-| `auth.max_iat_ahead_seconds` | unsigned, 0 | Maximum future skew. Zero permits fast clocks (bounded by `token_max_age_seconds` when that is set). Set 300 to preserve the previous policy. | Yes |
+| `auth.max_iat_ahead_seconds` | unsigned, 0 | Maximum future skew. Zero permits fast clocks. Set 300 to preserve the previous policy. | Yes |
 | `subscribers.default_max_connections` | positive integer, required | simultaneous connections per account | Yes |
 | `subscribers.policies` | mapping, {} | named definitions; built-ins supplied | No |
 | `subscribers.users` | sequence, [] | configured accounts | No |

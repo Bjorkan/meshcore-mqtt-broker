@@ -101,6 +101,16 @@ fn forwarded_source_requires_a_trusted_peer_and_walks_the_chain_from_the_right()
             "{header}"
         );
     }
+    // An unparsable entry inside the trusted chain falls back to the
+    // transport peer rather than to a trusted hop.
+    assert_eq!(
+        forwarded_source(
+            "GET / HTTP/1.1\r\nX-Forwarded-For: 203.0.113.7, junk, 10.0.0.8\r\n\r\n",
+            peer,
+            &trusted,
+        ),
+        peer
+    );
 }
 
 #[tokio::test]
