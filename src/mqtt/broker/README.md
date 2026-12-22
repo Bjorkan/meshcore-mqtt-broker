@@ -20,7 +20,7 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | Hook | Decision |
 | --- | --- |
 | `ClientAuthenticate` | Verify credentials; reserve subscriber slot; no observer activation |
-| `ClientEstablished` | After CONNACK send, check session generation and `activate` observer registry |
+| `ClientEstablished` | After CONNACK send, check session generation and `activate` observer registry; a busy entry lock is retried (`with_entry_lock`), and the session is closed if it stays busy |
 | `HandshakeFailed` | Release exact generation, no restoration of older ownership |
 | `ClientSubscribeCheckAcl` | Check subscription admission |
 | `MessagePublishCheckAcl` | Authorize ordinary ingress once, then offer accepted originals to integrations |

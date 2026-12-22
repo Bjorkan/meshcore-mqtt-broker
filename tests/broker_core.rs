@@ -5799,3 +5799,106 @@ async fn regions_and_level_sets_limit_delivery_and_subscription() {
     assert_eq!(decode_publish(&read_packet(&mut west).await).0, got_status);
     assert_no_packet(&mut pairs).await;
 }
+
+/// Descriptor exhaustion makes `accept()` fail. That is transient: the real
+/// binary must log it, keep its listener and serve `/status` again once
+/// descriptors are free, instead of shutting down and losing all state.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frontend_accept_errors_do_not_stop_the_broker() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "mqtt:\n  ws_port: {port}\n  host: 127.0.0.1\n\
+             broker:\n  stats_log: false\n\
+             auth:\n  expected_audience: integration\n\
+             subscribers:\n  default_max_connections: 4\n\
+             iata:\n  allowlist_enabled: true\n\
+             allowed_iata:\n  STO: {{}}\n"
+        ),
+    )
+    .unwrap();
+    let log = dir.path().join("broker.log");
+    // A low descriptor limit so a modest number of idle connections
+    // exhausts it. Loopback peers are exempt from the per-address header
+    // cap, so every connection reaches accept().
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\""])
+        .arg(env!("CARGO_BIN_EXE_meshcore-mqtt-broker"))
+        .env("MESHCORE_CONFIG", &config)
+        .stdout(std::fs::File::create(&log).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = || async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stream,
+            b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await?;
+        let mut reply = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+        Ok::<_, std::io::Error>(reply.starts_with(b"HTTP/1.1 200 "))
+    };
+    timeout(Duration::from_secs(20), async {
+        while !matches!(status().await, Ok(true)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("broker never served /status");
+
+    // Hold more idle connections than the broker has descriptors left.
+    let mut idle = Vec::new();
+    for _ in 0..120 {
+        if let Ok(Ok(stream)) = timeout(
+            Duration::from_millis(500),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        {
+            idle.push(stream);
+        }
+    }
+    let exhausted = timeout(Duration::from_secs(10), async {
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("frontend accept failed")
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    drop(idle);
+
+    let recovered = timeout(Duration::from_secs(10), async {
+        while !matches!(status().await, Ok(true)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    let still_running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        exhausted.is_ok(),
+        "descriptor exhaustion was not reached:\n{output}"
+    );
+    assert!(
+        still_running,
+        "broker exited after accept errors:\n{output}"
+    );
+    assert!(
+        recovered.is_ok(),
+        "/status did not recover after accept errors:\n{output}"
+    );
+}
