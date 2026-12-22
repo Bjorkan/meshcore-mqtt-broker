@@ -8,7 +8,7 @@ This directory implements one stateless broker process. The application owns the
 
 | Module | Responsibility |
 | --- | --- |
-| [config](config/README.md) | YAML input, environment overrides, validation and compiled access policies |
+| [config](config/README.md) | YAML input from the fixed config path, validation and compiled access policies |
 | [mqtt](mqtt/README.md) | Credentials, authorization, RMQTT adapter and observer ownership |
 | [frontend](frontend/README.md) | HTTP status, trusted proxy handling and WebSocket transport |
 | [target_mqtt](target_mqtt/README.md) | Optional ordered outbound MQTT forwarding |
@@ -16,10 +16,10 @@ This directory implements one stateless broker process. The application owns the
 
 ## Entry points and startup
 
-[`lib.rs`](lib.rs) exports the modules for the binary and integration tests. [`main.rs`](main.rs) is the composition root: it constructs and connects those modules.
+[`lib.rs`](lib.rs) exports the modules for the binary and integration tests. [`main.rs`](main.rs) loads the configuration, starts logging and passes the shutdown signal to [`runtime.rs`](runtime.rs), the composition root that constructs and connects those modules.
 
-1. Tokio starts the async runtime; tracing reads `RUST_LOG` (default info). `Config::discover` validates all configuration and the result is shared as `Arc<Config>`. The healthcheck CLI path probes HTTP and exits without starting a broker.
-2. `run_broker` binds the external listener and reserves a loopback address for RMQTT. `SO_REUSEPORT` allows RMQTT to bind before the reservation is dropped, avoiding an ephemeral-port close/rebind race.
+1. Tokio starts the async runtime. `main` reads and validates the config file (`/run/configs/meshcore-mqtt-broker-config.yaml`, or the path in the optional `MESHCORE_CONFIG`; the only source of settings) and the result is shared as `Arc<Config>`. Tracing then starts at `broker.log_level`; the loaded path, `Config::startup_warnings` and one warning per ignored `MESHCORE_*` override or `RUST_LOG` are logged. The healthcheck CLI path probes HTTP and exits without starting a broker.
+2. `runtime::run` binds the external listener and reserves a loopback address for RMQTT. `SO_REUSEPORT` allows RMQTT to bind before the reservation is dropped, avoiding an ephemeral-port close/rebind race.
 3. One `ServerContext`, `ObserverRegistry`, `PolicyRouter` and `MemoryRetainStorage` are created. Optional integrations start. `MeshcoreHandler` registers security hooks before the MQTT server runs.
 4. The RMQTT listener disables anonymous access, enables PROXY protocol, and applies packet, topic-level and subscription-count limits. A `JoinSet` owns external connection tasks; a `Semaphore` limits them to 4096.
 5. The main `tokio::select!` loop handles accepts, completed tasks, shutdown signals and unexpected MQTT server termination.

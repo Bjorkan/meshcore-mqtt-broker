@@ -98,7 +98,7 @@ docker compose up -d
 docker compose down
 ```
 
-Restarting or stopping the broker loses local runtime state. RUST_LOG defaults to info; enable debug temporarily, protect log access, sanitize before sharing. Usernames/client IDs and topics may be operationally sensitive.
+Restarting or stopping the broker loses local runtime state. `broker.log_level` defaults to info; enable debug temporarily (edit the config file and restart), protect log access, sanitize before sharing. Usernames/client IDs and topics may be operationally sensitive.
 
 ## Error reference
 
@@ -176,7 +176,7 @@ Limit files to 1 MiB, 10,000 rules and 512 bytes per line. Write a temporary fil
 
 ## Minute statistics
 
-The broker writes a plain [STATS] line to stdout every 60 seconds by default, even when the `broker` section is absent. Set `broker.stats_log: false` or `MESHCORE_BROKER_STATS_LOG=false` to disable these lines. Look in the normal container logs starting one minute after startup. HTTP status, MQTT topics, heartbeat and the healthcheck remain unchanged. The following example uses synthetic values.
+The broker writes a plain [STATS] line to stdout every 60 seconds by default, even when the `broker` section is absent. Set `broker.stats_log: false` to disable these lines. Look in the normal container logs starting one minute after startup. HTTP status, MQTT topics, heartbeat and the healthcheck remain unchanged. The following example uses synthetic values.
 
 ~~~text
 [STATS] publishers=12 subscribers=3 sockets=16 in=12.5/s (6.2KB/s) out=24.0/s denied=4 logins=7 failedLogins=2 queueFull=1 addressLimited=2 newKeysRefused=1 clockAhead=1 blocked=3 tracked=28 retained=0 simulated=0 capacity=0 cpu=3.5% rss=43008KiB

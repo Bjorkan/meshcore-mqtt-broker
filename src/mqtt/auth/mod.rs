@@ -186,6 +186,7 @@ mod tests {
             json_publish_max_bytes: 8192,
             broker_name: "test".into(),
             stats_log: false,
+            log_level: "info".into(),
             expected_audience: "aud".into(),
             token_max_age_seconds: 0,
             require_exp: false,

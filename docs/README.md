@@ -10,7 +10,7 @@ Start here if you want to learn the broker from the beginning, or jump straight 
 | --- | --- |
 | [Getting started](deployment.md#quick-start-with-docker-compose) | Start a local Docker installation and verify it is running |
 | [Connecting clients](protocol.md#connect-a-client) | Connect a subscriber or MeshCore observer and understand MQTT topics |
-| [Configuration](configuration.md) | Set up the listener, IATA codes, credentials and environment variables |
+| [Configuration](configuration.md) | Set up the config file, listener, IATA codes and credentials |
 | [Subscriber policies](policies.md) | Control topic access, delegate commands and remove sensitive fields |
 | [Production deployment](deployment.md#production-deployment) | Secure public access, configure a proxy, upgrade and roll back |
 | [Integrations](integrations.md) | Forward telemetry or upload verified adverts |
