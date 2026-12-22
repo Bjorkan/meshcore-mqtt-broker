@@ -127,6 +127,13 @@ subscribers:
       publish: []
       redact: {}
 
+    # Example custom policy: a level can be a {set} of values
+    southern_packets:
+      subscribe:
+        - "meshcore/{JKG,MMX}/+/packets"
+      publish: []
+      redact: {}
+
     # Example custom policy: packets from any permitted IATA, without metrics
     packet_analyzer:
       subscribe:
@@ -156,6 +163,10 @@ subscribers:
   #  - username: beacon
   #    password: "<replace-with-unique-secret>"
   #    policy: 2
+  #  - username: south_dashboard     # policy 2, but only these regions
+  #    password: "<replace-with-unique-secret>"
+  #    policy: 2
+  #    regions: [JKG]
   #  - username: viewer
   #    password: "<replace-with-unique-secret>"
   #    policy: 3

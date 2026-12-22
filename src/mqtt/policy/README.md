@@ -22,7 +22,7 @@ This module contains synchronous decisions. It receives `Config`, `Principal`, a
 
 ## Subscription versus concrete delivery
 
-`authorize_subscribe` permits ordinary valid filters for subscribers with a read grant. It restricts observers to own error/command filters and checks ownership. Successful SUBACK does not establish a data entitlement.
+`authorize_subscribe` permits ordinary valid filters for subscribers when `AccessPolicy::may_subscribe` finds a read grant (and, with regions, a region) the filter overlaps; others get SUBACK 0x80. It restricts observers to own error/command filters and checks ownership. Successful SUBACK does not establish a data entitlement.
 
 `recipient_allows` applies full concrete-topic checks (canonical shape, configured IATA, broker source for errors, protected roots, actual principal and current observer ownership). Earlier `delivery_allows` omits source/config information unavailable at that stage. Always supply the actual observer ownership boolean. Never use early routing as the final gate. The broker adapter normalizes incoming RETAIN before authorization and routing.
 

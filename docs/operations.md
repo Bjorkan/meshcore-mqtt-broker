@@ -79,7 +79,8 @@ Use docker compose ps, docker compose logs --tail=100, docker compose logs -f, a
 | --- | --- |
 | Connection refused / 404 | host/port, WS path / or /mqtt, reverse proxy, TLS |
 | CONNACK denied | credentials, subscriber limit, signature, audience and clock |
-| Successful SUBACK, no messages | actual publications, canonical IATA/key, concrete grants, protected roots, redaction drop |
+| Successful SUBACK, no messages | actual publications, canonical IATA/key, concrete grants, protected roots, account regions, redaction drop |
+| SUBACK 0x80 for a subscriber filter | the filter overlaps none of the account's read grants or regions (see [policies](policies.md#topic-matching-and-protected-routes)) |
 | Unexpected missing fields | redact selectors and MQTT 5 property stripping |
 | Duplicate observer disconnect | client ID collision, same-key takeover, stale connection errors |
 | Status update rejected | observer ownership, IATA, JSON identity or size limits |

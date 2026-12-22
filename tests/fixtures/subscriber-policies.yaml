@@ -10,6 +10,7 @@ subscribers:
       redact: {'meshcore/+/+/packets': [rssi]}
     device: {subscribe: ['meshcore/+/FD1724385AA0C75B64FB78CD602FA1D991FDEBF76B13C58ED702EAC835E9F618/#'], publish: [], redact: {}}
     writer: {subscribe: [], publish: ['#'], redact: {}}
+    pairs: {subscribe: ['meshcore/{GOT,MMX}/+/packets'], publish: [], redact: {}}
   users:
     - {username: full, password: secret, role: ' 2 '}
     - {username: limited, password: secret}
@@ -18,3 +19,5 @@ subscribers:
     - {username: writer, password: secret, policy: writer}
     - {username: device, password: secret, policy: device}
     - {username: solo, password: secret, max_connections: 1}
+    - {username: west, password: secret, role: 2, regions: [got, MMX]}
+    - {username: pairs, password: secret, policy: pairs}

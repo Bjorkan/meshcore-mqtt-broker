@@ -75,6 +75,7 @@ Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent fronten
 | subscribers.users[].policy | string or built-in number, default 3 | exactly one case-sensitive policy ID |
 | subscribers.users[].role | legacy 1–3, optional | number or numeric string; mutually exclusive with policy |
 | subscribers.users[].max_connections | positive integer, optional | overrides default; maxConnections alias |
+| subscribers.users[].regions | list or CSV, optional | Primary IATA codes from `allowed_iata` that the account receives `meshcore/` messages from; omit for every region. Not allowed with policy 1, which always receives every region. Broker topics such as `heartbeat/` are not regional. |
 
 Account lookup is exact. Subscriber connection limits accept numeric strings in YAML. Subscriber blocks reject unknown fields, explicit nulls for present settings, invalid policy definitions and unknown policy references. See [policies](policies.md).
 

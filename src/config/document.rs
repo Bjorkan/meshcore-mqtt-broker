@@ -223,6 +223,20 @@ pub(super) struct SubscriberEntry {
         deserialize_with = "connection_limit"
     )]
     pub(super) max_connections: Option<usize>,
+    /// Primary IATA codes this account receives `meshcore/` messages from.
+    /// Absent means every region.
+    #[serde(default, deserialize_with = "regions")]
+    pub(super) regions: Option<Vec<String>>,
+}
+
+fn regions<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let regions = csv_or_vec(d)?;
+    if regions.is_empty() {
+        return Err(D::Error::custom(
+            "subscriber regions must list at least one IATA code; omit it for every region",
+        ));
+    }
+    Ok(Some(regions))
 }
 
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<T, D::Error> {

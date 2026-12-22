@@ -30,8 +30,11 @@ pub fn authorize_subscribe(
         Principal::Publisher { public_key } => {
             authorize_observer_subscribe(config, public_key, owns_observer, topic)
         }
+        // Like the reference broker, a filter that cannot deliver anything
+        // to this account (no overlapping grant or region) is refused with
+        // SUBACK 0x80; the connection and other subscriptions stay.
         Principal::Subscriber { policy, .. }
-            if policy.has_read_grant() && ordinary_filter(topic) =>
+            if policy.has_read_grant() && ordinary_filter(topic) && policy.may_subscribe(topic) =>
         {
             Ok(())
         }

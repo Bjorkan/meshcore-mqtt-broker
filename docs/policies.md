@@ -53,7 +53,22 @@ subscribers:
       policy: local_dashboard
 ```
 
-The dashboard account in this example uses local_dashboard. The other policies are available for assignment to additional accounts. For a single observer, replace the key wildcard in a filter with that observer's full uppercase 64-character hexadecimal public key. Names are case-sensitive, start with an ASCII letter and contain at most 64 ASCII letters, digits, underscores or hyphens. All three definition fields are required; empty grant lists deny the operation. Empty redact means original payload. Null values, unknown fields, invalid IDs and duplicate normalized definitions are startup errors.
+The dashboard account in this example uses local_dashboard. A level can also be a set of values in braces, such as `meshcore/{JKG,STO}/#` or `meshcore/+/+/{packets,status}`; each value is a literal (no wildcards, commas, braces or spaces), and the set counts as one filter per value toward the [limits](#limits). Braces anywhere else in a policy filter are a startup error. The other policies are available for assignment to additional accounts. For a single observer, replace the key wildcard in a filter with that observer's full uppercase 64-character hexadecimal public key. Names are case-sensitive, start with an ASCII letter and contain at most 64 ASCII letters, digits, underscores or hyphens. All three definition fields are required; empty grant lists deny the operation. Empty redact means original payload. Null values, unknown fields, invalid IDs and duplicate normalized definitions are startup errors.
+
+## Limit an account to regions
+
+To give one account an existing policy but only some regions, list primary IATA codes under the account instead of writing a new policy:
+
+```yaml
+subscribers:
+  users:
+    - username: west_dashboard
+      password: "<replace-with-unique-secret>"
+      policy: 2
+      regions: [GOT, MMX]
+```
+
+The account still uses policy 2's grants and redaction, but receives `meshcore/` messages only from GOT and MMX. A wildcard subscription such as `meshcore/#` is accepted and delivers only those regions; `meshcore/STO/#` is refused. Broker topics such as `heartbeat/` are not regional and follow the policy. Policy 1 always receives every region, so `regions` is refused with it. Codes must be primary codes from `allowed_iata`.
 
 ## Topic matching and protected routes
 
@@ -69,7 +84,7 @@ A topic consists of levels separated by slashes. In a filter, + matches exactly 
 
 Leading wildcards do not match topics beginning with $. Subscribe explicitly to $SYS/# if granted. Shared and broker-specific share/queue/limit/exclusive filters are rejected. The trailing slash in heartbeat/ matters.
 
-**A successful subscription is not proof of access.** SUBACK is the broker's acknowledgement of a subscription request. A subscriber with a nonempty read grant may request any ordinary valid filter, including # or an inaccessible exact topic; only concrete authorized messages arrive. A publish-only policy cannot subscribe. Public extension subtopics match public wildcard grants. For protected roots (serial, internal and error), the matching policy filter must explicitly name the fourth topic level, except for policy 1. For example, meshcore/JKG/# does not grant serial responses. Classification is ASCII-insensitive but matching is case-sensitive. Error delivery is broker-source-only. Deprecated raw and the denied-Will sink are inaccessible to every account.
+**A successful subscription is not proof of access.** SUBACK is the broker's acknowledgement of a subscription request. A subscriber may subscribe to any ordinary valid filter that overlaps one of its read grants (and, with `regions`, one of its regions), including #; only concrete authorized messages arrive. A filter that overlaps none, such as `$SYS/#` for policy 2 or `meshcore/STO/#` for an account limited to other regions, cannot deliver anything and is refused with SUBACK return code 0x80. The connection and its other subscriptions stay open. A publish-only policy cannot subscribe. Public extension subtopics match public wildcard grants. For protected roots (serial, internal and error), the matching policy filter must explicitly name the fourth topic level, except for policy 1. For example, meshcore/JKG/# does not grant serial responses. Classification is ASCII-insensitive but matching is case-sensitive. Error delivery is broker-source-only. Deprecated raw and the denied-Will sink are inaccessible to every account.
 
 Publish grants cannot grant arbitrary telemetry: only serial commands to allowed primary IATAs, at most 4096 bytes, with matching case-sensitive grant. The built-in admin grant uses lowercase serial/commands; mixed-case variants are intentionally not authorized by it. Retained messages are disabled, so commands are never replayed from retained storage. Empty commands follow the same validation regardless of RETAIN; ordinary MQTT session queues and retransmissions still apply.
 
@@ -113,5 +128,9 @@ For matching redaction rules, MQTT 5 User Properties, Response Topic and Correla
 Traversal counts one unit per visited object plus one per key on each validation/removal pass. Updating a held subscription does not consume extra capacity.
 
 See [protocol](protocol.md), [configuration](configuration.md), [security](../SECURITY.md), [compiler](../src/config/policies.rs) and [delivery rules](../src/mqtt/policy/delivery.rs).
+
+## Managed subscriber lists are not supported
+
+Some MeshCore MQTT brokers let an admin account replace the subscriber list at runtime by publishing JSON to `$SYS/broker/subscribers/set`, and keep that list in a file. This broker does not: accounts, policies and regions come only from the read-only config file, so access is reviewed in one place and nothing changes it at runtime. A publish to that topic is refused like any other subscriber publish outside serial commands. To change accounts, edit the config file and restart the broker.
 
 Topic names and subscription filters, including configured policy filters, are limited to 256 UTF-8 bytes. Control characters are rejected before normalization. The same rules apply to Last Wills and resolved MQTT 5 aliases.
