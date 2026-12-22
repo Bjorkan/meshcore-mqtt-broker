@@ -48,10 +48,13 @@ The broker verifies the destination session on every outbound PUBLISH. Session t
 
 ## Release image posture
 
-- Multi-architecture release images are built per-architecture, pushed as
-  immutable `sha-...-amd64`/`sha-...-arm64` tags, and CVE-scanned by their
-  digest before the human-facing `sha-...`/`latest` manifests are promoted.
-  The per-arch tags are a deliberate staging exposure (a failing image is
-  still addressable by its platform tag), while `latest` never points at an
-  unapproved image. Verify the digest-gated promotion in
+- Multi-architecture images are built per-architecture, pushed as
+  immutable `sha-...-amd64`/`sha-...-arm64` tags, and CVE-scanned and
+  smoke-tested by their digest before the human-facing manifests are
+  promoted: `sha-...` and `edge` for main, and `X.Y.Z`, `X.Y`, `X` and
+  `latest` for a `vX.Y.Z` release tag on a main commit. The per-arch tags
+  are a deliberate staging exposure (a failing image is still addressable by
+  its platform tag), while no human-facing tag ever points at an unapproved
+  image. Use `latest` or a pinned release for production; `edge` is
+  unreleased. See [image tags](docs/deployment.md#image-tags). Verify the digest-gated promotion in
   `.github/workflows/build-image-broker.yml` before changing it.

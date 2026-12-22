@@ -61,7 +61,7 @@ This makes the service accessible **from the Docker host only**, using plain HTT
 docker compose up -d
 ```
 
-Docker Compose uses the published `bjorkan/meshcore-mqtt-broker:latest` image specified in the example file. If you prefer to build from the source you downloaded, change the service's `image:` line to a local image name and add `build: .`, then run `docker compose up -d --build`.
+Docker Compose uses the published `bjorkan/meshcore-mqtt-broker:latest` image specified in the example file, which is the newest release (see [image tags](#image-tags)). If you prefer to build from the source you downloaded, change the service's `image:` line to a local image name and add `build: .`, then run `docker compose up -d --build`.
 
 The image runs as a nonroot user (`65532:65532`). If startup reports permission denied, check that this user can read the mounted configuration; do not make a secret-bearing file world-readable just to fix permissions.
 
@@ -114,6 +114,20 @@ docker compose exec meshcore-mqtt-broker meshcore-mqtt-broker healthcheck
 ```
 
 Verify real WSS CONNECT/SUBSCRIBE with read-only subscriber, heartbeat, permitted observer publication and an unauthorized-topic negative control. If enabled, test Target TLS/forwarding and MeshCore.io dry-run before public uploads. Healthy process does not guarantee data flow. The runtime image is nonroot scratch; do not assume shell or curl inside. For private outbound CA trust mount an appropriate bundle and set SSL_CERT_FILE; never disable certificate/hostname checks.
+
+## Image tags
+
+Images are published to Docker Hub (`bjorkan/meshcore-mqtt-broker`) and GHCR (`ghcr.io/bjorkan/meshcore-mqtt-broker`) for AMD64 and ARM64. Every tag below points at a multi-architecture manifest whose per-architecture digests passed the vulnerability scan and container smoke test.
+
+| Tag | Points at | Use it for |
+| --- | --- | --- |
+| `latest` | the newest release | the default for production |
+| `1.0.0` | exactly that release, never moved | pinning a release |
+| `1.0`, `1` | the newest release in that minor or major line | receiving patch or minor releases only |
+| `edge` | the newest build of `main`, before release | testing unreleased changes; not for production |
+| `sha-<12 hex>` | one exact commit's build | reproducing or rolling back a specific build |
+
+`latest`, `1.0` and `1` only move forward: a patch to an older line updates its own tags but never moves `latest` backwards. For a fully fixed deployment, pin a digest (`image: bjorkan/meshcore-mqtt-broker@sha256:...`).
 
 ## Upgrades and rollback
 
