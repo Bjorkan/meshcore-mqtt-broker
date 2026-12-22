@@ -153,6 +153,7 @@ async fn start_listener(
         json_publish_max_bytes: 8_192,
         broker_name: "integration".into(),
         stats_log: false,
+        log_level: "info".into(),
         expected_audience: "integration".into(),
         token_max_age_seconds: 0,
         require_exp: false,
@@ -5063,7 +5064,6 @@ async fn sigterm_case(session: Option<bool>) {
     let log = dir.path().join("broker.log");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_meshcore-mqtt-broker"))
         .env("MESHCORE_CONFIG", &config)
-        .env("RUST_LOG", "info")
         .stdout(std::fs::File::create(&log).unwrap())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -5744,7 +5744,6 @@ async fn frontend_accept_errors_do_not_stop_the_broker() {
         .args(["-c", "ulimit -n 64 && exec \"$0\""])
         .arg(env!("CARGO_BIN_EXE_meshcore-mqtt-broker"))
         .env("MESHCORE_CONFIG", &config)
-        .env("RUST_LOG", "info")
         .stdout(std::fs::File::create(&log).unwrap())
         .stderr(std::process::Stdio::null())
         .spawn()

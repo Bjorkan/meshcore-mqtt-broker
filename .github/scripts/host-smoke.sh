@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Point the broker (and its healthcheck) at the repository template instead
+# of the production path.
+export MESHCORE_CONFIG=config.yaml
+
 target/release/meshcore-mqtt-broker >/tmp/mc-mqtt-smoke-server.log 2>&1 &
 broker_pid=$!
 trap 'kill "${broker_pid}" 2>/dev/null || true' EXIT

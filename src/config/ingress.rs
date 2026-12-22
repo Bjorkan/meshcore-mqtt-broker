@@ -1,7 +1,4 @@
-use super::{
-    ConfigError,
-    environment::{env_int, env_string},
-};
+use super::ConfigError;
 use serde::Deserialize;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -45,28 +42,16 @@ impl Default for IngressConfig {
 }
 
 fn number(name: &str, value: u32, min: u32, max: u32) -> Result<u32, ConfigError> {
-    let resolved = env_int(&["ingress", name], min.into(), max.into())?.map_or(value, |n| n as u32);
-    if !(min..=max).contains(&resolved) {
+    if !(min..=max).contains(&value) {
         return Err(ConfigError::Invalid(format!(
             "ingress.{name} must be in {min}..={max}"
         )));
     }
-    Ok(resolved)
+    Ok(value)
 }
 
 impl IngressConfig {
     pub(super) fn resolve(mut self) -> Result<Self, ConfigError> {
-        if let Some(path) = env_string(&["ingress", "blocklist_path"]) {
-            self.blocklist_path = path;
-        }
-        if let Some(mode) = env_string(&["ingress", "mode"]) {
-            self.mode = match mode.as_str() {
-                "off" => IngressMode::Off,
-                "observe" => IngressMode::Observe,
-                "enforce" => IngressMode::Enforce,
-                _ => return Err(ConfigError::Invalid("invalid ingress.mode".into())),
-            };
-        }
         self.max_connections_per_ip = number(
             "max_connections_per_ip",
             self.max_connections_per_ip,
