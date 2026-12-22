@@ -8,7 +8,8 @@ This is the external transport boundary. It accepts plain HTTP, serves status an
 
 | File | Responsibility |
 | --- | --- |
-| [server.rs](server.rs) | `handle_frontend_connection`, status response and upgrade forwarding |
+| [server.rs](server.rs) | `handle_frontend_connection`, `handle_admitted_connection`, status response and upgrade forwarding |
+| [admission.rs](admission.rs) | `PendingHeaders`: per-address cap on connections still sending their HTTP header |
 | [proxy.rs](proxy.rs) | `forwarded_source` and PROXY protocol v1 line |
 | [websocket.rs](websocket.rs) | Header parsing, chained reader and bounded frame copying |
 | [status.rs](status.rs) | `StatusState` and JSON counter snapshot |
@@ -17,11 +18,11 @@ This is the external transport boundary. It accepts plain HTTP, serves status an
 
 ## Connection flow
 
-main.rs admits each external TCP stream with a `Semaphore` permit held for the lifetime of the task. `read_header` uses a 16 KiB limit and ten-second timeout. It returns both the header and any bytes read beyond the delimiter, because an MQTT/WebSocket client may pipeline data.
+main.rs admits each external TCP stream with a `Semaphore` permit held for the lifetime of the task. When all 4096 are taken, loopback peers may use 8 reserved slots so the local healthcheck still reaches `/status`. A failed `accept()` (descriptor exhaustion, an aborted peer) is logged and retried after 100 ms; it never shuts the broker down. Before the header is read, `PendingHeaders` (in [admission.rs](admission.rs)) caps each transport address (IPv6 /64) at 16 connections awaiting their header; trusted proxies and loopback are not counted, and `handle_admitted_connection` releases the slot as soon as the header arrives. `read_header` uses a 16 KiB limit and ten-second timeout. It returns both the header and any bytes read beyond the delimiter, because an MQTT/WebSocket client may pipeline data.
 
 GET /status is handled locally with HTTP 200, JSON and `Cache-Control: no-store`; other methods on that exact path return 405. A GET with WebSocket upgrade is forwarded to the loopback listener (RMQTT handles the MQTT upgrade/path negotiation). Other requests return 404.
 
-For a trusted TCP peer, `forwarded_source` parses all `X-Forwarded-For` values and walks them right-to-left until an untrusted address. Invalid chains or untrusted transport peers fall back to the transport address. The selected source and local destination become a PROXY line written before the original HTTP request. The loopback listener must remain inaccessible externally.
+For a trusted TCP peer, `forwarded_source` walks the `X-Forwarded-For` entries right-to-left, one hop at a time, until an untrusted address or the first entry that does not parse. The source is the last address reached, so malformed client-supplied entries further left never hide the client behind the proxy. Untrusted transport peers always use the transport address. The selected source and local destination become a PROXY line written before the original HTTP request. The loopback listener must remain inaccessible externally.
 
 `proxy_websocket` splits both streams and uses `tokio::select!`: upstream-to-client is a byte copy; client-to-upstream checks frame lengths and aggregate fragmented-message size. `Cursor::new(client_trailing).chain(...)` replays already-read bytes using Tokio's standard reader composition. Continuation frames share the accumulated budget, control frames do not count, and checked addition prevents overflow. Payloads stream through an 8 KiB buffer rather than allocating the declared length. RMQTT still enforces the MQTT packet limit and protocol validation. Keep the frontend frame limit and trusted-proxy/status boundary until equivalent support exists at the RMQTT listener; removing the loopback transport alone would remove protections.
 

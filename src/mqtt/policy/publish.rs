@@ -305,17 +305,10 @@ fn validate_json_origin(
     public_key: &str,
     parsed: &MeshcoreTopic,
 ) -> Result<(), ObserverError> {
-    let value: serde_json::Value = serde_json::from_slice(payload).map_err(|_| {
+    let TopLevelObject(object) = serde_json::from_slice(payload).map_err(|_| {
         denied_parsed(
             Code::PublishInvalidJson,
-            "Payload must be a JSON object.",
-            parsed,
-        )
-    })?;
-    let object = value.as_object().ok_or_else(|| {
-        denied_parsed(
-            Code::PublishInvalidJson,
-            "Payload must be a JSON object.",
+            "Payload must be a JSON object with a single origin_id.",
             parsed,
         )
     })?;
@@ -350,4 +343,37 @@ fn validate_json_origin(
         ));
     }
     Ok(())
+}
+
+/// A top-level JSON object that rejects a repeated `origin_id`. The broker
+/// forwards the original bytes, so a duplicate must not be checked with one
+/// value (serde keeps the last) and read downstream with another (some
+/// parsers keep the first). Other keys keep serde's usual handling.
+struct TopLevelObject(serde_json::Map<String, serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for TopLevelObject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+        impl<'de> serde::de::Visitor<'de> for ObjectVisitor {
+            type Value = TopLevelObject;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object with at most one origin_id")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<TopLevelObject, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = map.next_value::<serde_json::Value>()?;
+                    if key == "origin_id" && object.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate origin_id"));
+                    }
+                    object.insert(key, value);
+                }
+                Ok(TopLevelObject(object))
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor)
+    }
 }

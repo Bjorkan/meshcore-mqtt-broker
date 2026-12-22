@@ -223,6 +223,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(origin_mismatch.code, Code::PublishOriginMismatch);
         assert_eq!(origin_mismatch.iata.as_deref(), Some("STO"));
+        // A repeated origin_id is refused whichever copy matches: the
+        // original bytes are forwarded, and downstream parsers differ on
+        // which duplicate wins.
+        for payload in [
+            format!(r#"{{"origin_id":"{OTHER_KEY}","origin_id":"{KEY}"}}"#),
+            format!(r#"{{"origin_id":"{KEY}","origin_id":"{OTHER_KEY}"}}"#),
+            format!(r#"{{"origin_id":"{KEY}","origin_id":"{KEY}"}}"#),
+        ] {
+            let duplicate = authorize_publish(
+                &config(),
+                &publisher(),
+                true,
+                &lowercase_status,
+                payload.as_bytes(),
+            )
+            .unwrap_err();
+            assert_eq!(duplicate.code, Code::PublishInvalidJson, "{payload}");
+        }
         assert_eq!(
             origin_mismatch.topic.as_deref(),
             Some(expected_topic.as_str())

@@ -19,7 +19,13 @@ use rmqtt::context::ServerContext;
 use rmqtt::hook::{DeliveryDecision, Handler, HookResult, Parameter, Register, ReturnType, Type};
 use rmqtt::types::{AuthResult, FromType, Publish, PublishAclResult, SubscribeReturn};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Observer activation retries a busy per-client entry lock this many times,
+/// `ACTIVATION_RETRY` apart (about one second in total), before closing the
+/// session rather than leaving it connected without ownership.
+const ACTIVATION_ATTEMPTS: u32 = 50;
+const ACTIVATION_RETRY: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
 pub struct MeshcoreHandler {
@@ -337,6 +343,7 @@ impl Handler for MeshcoreHandler {
                     .as_secs() as i64;
                 match self.auth.authenticate_with_clock(
                     &info.id().to_string(),
+                    &info.id().client_id,
                     username,
                     password,
                     now,
@@ -586,32 +593,45 @@ impl Handler for MeshcoreHandler {
                 // released, targeting exactly that generation.
                 //
                 // Generation isolation: a session that has already been
-                // superseded in the shared map (or that loses the entry
-                // lock to a newer handshake) must not activate.
+                // superseded in the shared map must not activate. A busy
+                // entry lock is retried; if a newer handshake holds it, the
+                // retry then sees this generation superseded and stops.
                 if let Some(Principal::Publisher { public_key }) =
                     self.principal(session.id.username_ref())
                 {
                     let id = session.id.clone();
-                    let displaced = {
-                        let Ok(locked) = self
-                            .scx
-                            .extends
-                            .shared()
-                            .await
-                            .entry(id.clone())
-                            .try_lock()
-                            .await
-                        else {
-                            return (true, acc);
-                        };
-                        if locked.id_same() != Some(true) {
+                    // The entry lock can be briefly held by another operation
+                    // on this client ID (a delayed close, a blocklist sweep or
+                    // a racing handshake). Retry instead of silently leaving
+                    // the session connected without ownership; never hold a
+                    // lock across the sleep.
+                    let outcome = super::with_entry_lock(
+                        &self.scx,
+                        &id,
+                        ACTIVATION_ATTEMPTS,
+                        ACTIVATION_RETRY,
+                        |locked| {
+                            if locked.id_same() != Some(true)
+                                || self.revoked(&id, &self.ingress.rules())
+                            {
+                                return None;
+                            }
+                            Some(self.observers.activate(&public_key, &id))
+                        },
+                    )
+                    .await;
+                    let displaced = match outcome {
+                        Some(Some(displaced)) => displaced,
+                        // Superseded or revoked: never activate.
+                        Some(None) => return (true, acc),
+                        None => {
+                            // Still busy: close this generation so the
+                            // observer reconnects cleanly instead of staying
+                            // connected without ownership.
+                            tracing::warn!(client = %id, "observer activation timed out; closing session");
+                            super::kick_session(&self.scx, id).await;
                             return (true, acc);
                         }
-                        let rules = self.ingress.rules();
-                        if self.revoked(&id, &rules) {
-                            return (true, acc);
-                        }
-                        self.observers.activate(&public_key, &id)
                     };
                     if let Some(previous) = displaced
                         && previous.client_id != id.client_id

@@ -84,6 +84,23 @@ fn forwarded_source_requires_a_trusted_peer_and_walks_the_chain_from_the_right()
         ),
         peer
     );
+    // Malformed client-supplied entries left of the proxy-appended address
+    // never hide the real client behind the proxy's own address.
+    for header in [
+        "X-Forwarded-For: junk, 203.0.113.7",
+        "X-Forwarded-For: unknown, 192.0.2.1:80, 203.0.113.7",
+        "X-Forwarded-For: junk\r\nX-Forwarded-For: 203.0.113.7, 10.0.0.8",
+    ] {
+        assert_eq!(
+            forwarded_source(
+                &format!("GET / HTTP/1.1\r\n{header}\r\n\r\n"),
+                peer,
+                &trusted,
+            ),
+            "203.0.113.7:4567".parse().unwrap(),
+            "{header}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -314,4 +331,89 @@ async fn trusted_upgrade_checks_the_effective_address_before_connecting() {
     let mut reply = String::new();
     client.read_to_string(&mut reply).await.unwrap();
     assert!(reply.starts_with("HTTP/1.1 429"));
+}
+
+#[test]
+fn header_phase_admission_caps_one_address_and_exempts_proxies_and_loopback() {
+    let pending = admission::PendingHeaders::default();
+    let trusted: [crate::config::IpNetwork; 1] = ["10.0.0.0/8".parse().unwrap()];
+    let peer: IpAddr = "192.0.2.1".parse().unwrap();
+    let mut held: Vec<_> = (0..admission::MAX_PENDING_HEADERS_PER_PEER)
+        .map(|_| pending.admit(peer, &trusted).expect("under the cap"))
+        .collect();
+    // One address at its cap cannot add more slow-header connections, and
+    // its IPv4-mapped form counts as the same address.
+    assert!(pending.admit(peer, &trusted).is_none());
+    assert!(
+        pending
+            .admit("::ffff:192.0.2.1".parse().unwrap(), &trusted)
+            .is_none()
+    );
+    // Other addresses, IPv6 hosts in another /64, trusted proxies and the
+    // loopback healthcheck are unaffected.
+    assert!(
+        pending
+            .admit("198.51.100.7".parse().unwrap(), &trusted)
+            .is_some()
+    );
+    assert!(
+        pending
+            .admit("2001:db8::1".parse().unwrap(), &trusted)
+            .is_some()
+    );
+    for _ in 0..100 {
+        assert!(
+            pending
+                .admit("10.1.2.3".parse().unwrap(), &trusted)
+                .is_some()
+        );
+        assert!(
+            pending
+                .admit(Ipv4Addr::LOCALHOST.into(), &trusted)
+                .is_some()
+        );
+    }
+    // Releasing one permit frees exactly one slot; releasing all leaves no
+    // state behind.
+    held.pop();
+    let again = pending.admit(peer, &trusted).expect("a slot was freed");
+    assert!(pending.admit(peer, &trusted).is_none());
+    drop(again);
+    held.clear();
+    assert!(pending.is_empty());
+}
+
+#[tokio::test]
+async fn header_permit_is_released_once_the_header_is_read() {
+    let pending = admission::PendingHeaders::default();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    // Count the connection against a non-loopback address, as a remote
+    // peer's would be, so the release is observable.
+    let permit = pending
+        .admit("192.0.2.1".parse().unwrap(), &[])
+        .expect("first permit");
+    let serve = tokio::spawn(handle_admitted_connection(
+        stream,
+        permit,
+        "127.0.0.1:1".parse().unwrap(),
+        status_state().await,
+        65536,
+        Arc::from([]),
+        Ingress::new(Default::default()),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!pending.is_empty(), "held while the header is pending");
+    client
+        .write_all(b"GET /missing HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    serve.await.unwrap().unwrap();
+    assert!(reply.starts_with("HTTP/1.1 404"));
+    assert!(pending.is_empty());
 }

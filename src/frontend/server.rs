@@ -1,4 +1,5 @@
 use super::StatusState;
+use super::admission::HeaderPermit;
 use super::proxy::{forwarded_source, proxy_protocol_line};
 use super::websocket::{is_websocket_upgrade, proxy_websocket, read_header};
 use crate::config::IpNetwork;
@@ -9,7 +10,31 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
 pub async fn handle_frontend_connection(
+    client: TcpStream,
+    internal_mqtt: SocketAddr,
+    status: StatusState,
+    ws_max_payload_bytes: usize,
+    trusted_proxies: Arc<[IpNetwork]>,
+    ingress: crate::ingress::Ingress,
+) -> io::Result<()> {
+    handle_admitted_connection(
+        client,
+        HeaderPermit::unlimited(),
+        internal_mqtt,
+        status,
+        ws_max_payload_bytes,
+        trusted_proxies,
+        ingress,
+    )
+    .await
+}
+
+/// Serve one frontend connection that holds a header-phase `permit`
+/// (from `PendingHeaders::admit`). The permit is released as soon as the
+/// HTTP header has been read, before per-address ingress limits apply.
+pub async fn handle_admitted_connection(
     mut client: TcpStream,
+    permit: HeaderPermit,
     internal_mqtt: SocketAddr,
     status: StatusState,
     ws_max_payload_bytes: usize,
@@ -18,7 +43,9 @@ pub async fn handle_frontend_connection(
 ) -> io::Result<()> {
     let transport_peer = client.peer_addr()?;
     let external_local = client.local_addr()?;
-    let (header, client_trailing) = read_header(&mut client).await?;
+    let header = read_header(&mut client).await;
+    drop(permit);
+    let (header, client_trailing) = header?;
     let request = std::str::from_utf8(&header).unwrap_or_default();
     let request_line = request.lines().next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();

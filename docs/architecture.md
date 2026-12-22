@@ -40,6 +40,6 @@ flowchart TD
 
 The broker does not provide comprehensive data-loss prevention, durable delivery, high availability or public TLS termination. Retained storage is disabled; ordinary MQTT session queues remain bounded. A client-ID collision can disconnect another client. Topic and subscription bounds are enforced, but operators still need edge rate limits and memory monitoring.
 
-At the reviewed post-PR-305 implementation, ClientEstablished uses a nonblocking per-client entry lock and skips activation on contention. A successful CONNACK could be followed by missing ownership if the current session loses that lock; this potential availability issue was identified by source review, not reproduced. Verify lock lifecycle before changes; do not treat the check as proof against all concurrent executions.
+ClientEstablished retries a busy per-client entry lock for about one second (never holding a lock across the wait). If a newer handshake held it, the retry sees this generation superseded and does not activate. If the lock stays busy, the session is closed so the observer reconnects instead of staying connected without ownership.
 
 See [source module map](../src/README.md), [broker adapter](../src/mqtt/broker/README.md), [security](../SECURITY.md), [third-party notices](../THIRD_PARTY_NOTICES.md) and [development](development.md).

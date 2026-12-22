@@ -1,7 +1,7 @@
 use meshcore_mqtt_broker::config::Config;
 use meshcore_mqtt_broker::config::{MAX_SUBSCRIPTIONS_PER_SESSION, MAX_TOPIC_LEVELS};
 use meshcore_mqtt_broker::frontend::{
-    StatusState, handle_frontend_connection, run_healthcheck, shutdown_signal,
+    PendingHeaders, StatusState, handle_admitted_connection, run_healthcheck, shutdown_signal,
 };
 use meshcore_mqtt_broker::meshcore_io::MeshcoreIoRuntime;
 use meshcore_mqtt_broker::mqtt::broker::ObserverRegistry;
@@ -25,6 +25,12 @@ use tracing_subscriber::EnvFilter;
 
 const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRONTEND_CONNECTIONS: usize = 4_096;
+/// Extra slots only loopback peers may use once the main pool is full, so
+/// the local Docker healthcheck still reaches `/status` under a flood.
+const LOOPBACK_RESERVED_CONNECTIONS: usize = 8;
+/// Pause after a failed `accept()` (for example EMFILE or ECONNABORTED)
+/// before accepting again, instead of shutting the broker down.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -124,6 +130,8 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
     let mut mqtt_task = tokio::spawn(server.run());
     let mut connections = JoinSet::new();
     let frontend_slots = Arc::new(Semaphore::new(MAX_FRONTEND_CONNECTIONS));
+    let loopback_slots = Arc::new(Semaphore::new(LOOPBACK_RESERVED_CONNECTIONS));
+    let pending_headers = PendingHeaders::default();
     let stats = meshcore_mqtt_broker::stats::run(&handler, &retained);
     tokio::pin!(stats);
     let maintenance = handler.maintain_blocklist();
@@ -167,9 +175,21 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
             }
             accepted = frontend.accept() => {
                 match accepted {
-                    Ok((stream, _)) => {
-                        let Ok(slot) = frontend_slots.clone().try_acquire_owned() else {
+                    Ok((stream, peer)) => {
+                        let slot = frontend_slots.clone().try_acquire_owned().or_else(|error| {
+                            if peer.ip().to_canonical().is_loopback() {
+                                loopback_slots.clone().try_acquire_owned()
+                            } else {
+                                Err(error)
+                            }
+                        });
+                        let Ok(slot) = slot else {
                             tracing::warn!(limit = MAX_FRONTEND_CONNECTIONS, "frontend connection limit reached");
+                            drop(stream);
+                            continue;
+                        };
+                        let Some(permit) = pending_headers.admit(peer.ip(), &trusted_proxies) else {
+                            tracing::debug!("too many connections from one address awaiting an HTTP header");
                             drop(stream);
                             continue;
                         };
@@ -179,8 +199,9 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
                         let trusted_proxies = trusted_proxies.clone();
                         connections.spawn(async move {
                             let _slot = slot;
-                            if let Err(error) = handle_frontend_connection(
+                            if let Err(error) = handle_admitted_connection(
                                 stream,
+                                permit,
                                 internal_addr,
                                 status,
                                 ws_max_payload_bytes,
@@ -192,8 +213,11 @@ async fn run_broker(config: Arc<Config>) -> Result<(), Box<dyn std::error::Error
                         });
                     }
                     Err(error) => {
-                        run_error = Some(error);
-                        break;
+                        // Accept errors (descriptor exhaustion, a peer that
+                        // aborted before accept, ENOBUFS) are transient for
+                        // a bound listener: keep serving existing sessions.
+                        tracing::warn!(%error, "frontend accept failed; retrying");
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     }
                 }
             }

@@ -130,7 +130,7 @@ Use the error code (rather than the exact message text) when diagnosing observer
 | `PUBLISH_SERIAL_RESPONSE_INVALID` | three nonempty base64url-shaped parts required |
 | `PUBLISH_RATE_LIMITED` | publication budget exceeded, reduce rate or increase burst before reconnecting |
 | `PUBLISH_PAYLOAD_TOO_LARGE` | reduce payload within configured/topic limits |
-| `PUBLISH_INVALID_JSON` | send valid JSON object |
+| `PUBLISH_INVALID_JSON` | send valid JSON object with at most one origin_id |
 | `PUBLISH_ORIGIN_MISSING` | include nonempty origin_id except exact packets topic |
 | `PUBLISH_ORIGIN_MISMATCH` | origin_id must match authenticated key |
 | `PUBLISH_UNKNOWN_CLIENT` | authenticate first (ACL rejection reason for unknown identity) |

@@ -11,7 +11,7 @@ pub(super) fn forwarded_source(
         return transport_peer;
     }
 
-    let forwarded = request
+    let forwarded: Vec<&str> = request
         .lines()
         .skip(1)
         .filter_map(|line| {
@@ -22,23 +22,26 @@ pub(super) fn forwarded_source(
         })
         .flat_map(|value| value.split(','))
         .map(str::trim)
-        .map(str::parse::<IpAddr>)
-        .collect::<Result<Vec<_>, _>>();
-    let Ok(forwarded) = forwarded else {
-        return transport_peer;
-    };
+        .collect();
 
+    // Walk right to left, one hop at a time, while the current source is a
+    // trusted proxy. Stop at the first entry that does not parse: entries to
+    // its left are client-controlled, so a malformed value there must not
+    // discard the address the trusted proxy appended.
     let mut source = transport_peer.ip();
     for candidate in forwarded.into_iter().rev() {
         if !is_trusted_proxy(source, trusted_proxies) {
             break;
         }
+        let Ok(candidate) = candidate.parse::<IpAddr>() else {
+            break;
+        };
         source = candidate.to_canonical();
     }
     SocketAddr::new(source, transport_peer.port())
 }
 
-fn is_trusted_proxy(address: IpAddr, trusted_proxies: &[IpNetwork]) -> bool {
+pub(super) fn is_trusted_proxy(address: IpAddr, trusted_proxies: &[IpNetwork]) -> bool {
     trusted_proxies
         .iter()
         .any(|network| network.contains(address))

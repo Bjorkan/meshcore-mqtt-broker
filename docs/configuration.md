@@ -46,17 +46,17 @@ Defaults below are parser defaults rather than merely template values. Required 
 | `broker.name` | string | instance ID prefix; Broker if section present and key omitted; empty if section absent | Yes |
 | `broker.stats_log` | bool, true | Write a [STATS] line to stdout every minute by default. Set to false to disable it. When off, counters are not allocated and the reporter is never polled. See [operations](operations.md). | Yes |
 
-Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent frontend connections, 32 topic levels, 128 unique subscriptions per session.
+Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent frontend connections (plus 8 reserved for loopback, so the local healthcheck still works when they are full), 16 connections per address that are still sending their HTTP header (trusted proxies and loopback exempt), 32 topic levels, 128 unique subscriptions per session.
 
 ## Authentication and subscribers
 
 | YAML path | Type/default | Validation / meaning | Env |
 | --- | --- | --- | --- |
 | `auth.expected_audience` | string, required | exact audience; explicit empty YAML string disables audience check; whitespace-only YAML rejected | Yes |
-| `auth.token_max_age_seconds` | integer, 0 | nonnegative; 0 disables additional max-age check | Yes |
+| `auth.token_max_age_seconds` | integer, 0 | nonnegative; 0 disables additional max-age check. When `max_iat_ahead_seconds` is 0, a future `iat` is also limited to this many seconds ahead, so a far-future token cannot escape the age limit. | Yes |
 | `auth.require_exp` | boolean, false | Require observer JWT expiry. Omission is allowed by default. A supplied exp must always be a valid integer. Override with `MESHCORE_AUTH_REQUIRE_EXP`. | Yes |
 | `auth.token_max_lifetime_seconds` | unsigned, 604800 | Maximum exp minus iat when exp is supplied. Zero disables only the duration bound. | Yes |
-| `auth.max_iat_ahead_seconds` | unsigned, 0 | Maximum future skew. Zero permits fast clocks. Set 300 to preserve the previous policy. | Yes |
+| `auth.max_iat_ahead_seconds` | unsigned, 0 | Maximum future skew. Zero permits fast clocks (bounded by `token_max_age_seconds` when that is set). Set 300 to preserve the previous policy. | Yes |
 | `subscribers.default_max_connections` | positive integer, required | simultaneous connections per account | Yes |
 | `subscribers.policies` | mapping, {} | named definitions; built-ins supplied | No |
 | `subscribers.users` | sequence, [] | configured accounts | No |
@@ -66,7 +66,7 @@ Plain HTTP/WebSocket, not TCP MQTT or TLS. Fixed limits: 4096 concurrent fronten
 | subscribers.users[].role | legacy 1–3, optional | number or numeric string; mutually exclusive with policy | No |
 | subscribers.users[].max_connections | positive integer, optional | overrides default; maxConnections alias | No |
 
-Account lookup is exact. Subscriber connection limits accept numeric strings in YAML. Subscriber blocks reject unknown fields, explicit nulls for present settings, invalid policy definitions and unknown policy references. See [policies](policies.md).
+Account lookup is exact. Subscriber connection limits accept numeric strings in YAML. A reconnect that reuses the MQTT client ID of one of the account's current connections replaces that session and is admitted even at the limit, so a client whose old connection is still half-open can reconnect. Subscriber blocks reject unknown fields, explicit nulls for present settings, invalid policy definitions and unknown policy references. See [policies](policies.md).
 
 ## Geographic ingress
 
