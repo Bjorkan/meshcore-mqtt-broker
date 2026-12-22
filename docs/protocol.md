@@ -95,7 +95,7 @@ Last Wills obey the same authorization, payload and integration rules. An MQTT 5
 Ordinary MQTT session queues, QoS retransmissions and explicit MQTT 5 Message
 Expiry Interval remain supported.
 
-The broker checks every outgoing publication against the actual recipient's permissions, including live traffic, queued messages and retransmission. Earlier routing checks reduce unnecessary work but do not replace that final authorization. Shared subscriptions are disabled. Subscriber SUBACK does not guarantee visibility. Limits: 32 topic levels including empty, 128 unique subscriptions per session.
+The broker checks every outgoing publication against the actual recipient's permissions, including live traffic, queued messages and retransmission. Earlier routing checks reduce unnecessary work but do not replace that final authorization. Shared subscriptions are disabled. Subscriber SUBACK does not guarantee visibility; a filter that overlaps none of the account's read grants or regions is refused with return code 0x80. Limits: 32 topic levels including empty, 128 unique subscriptions per session.
 
 ## Denials
 

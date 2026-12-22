@@ -14,8 +14,13 @@ const MAX_VISITS: usize = 65_536;
 pub struct AccessPolicy {
     id: String,
     subscribe: Vec<Topic>,
+    /// The same read grants as level lists, for SUBACK overlap checks.
+    subscribe_levels: Vec<Vec<String>>,
     publish: Vec<Topic>,
     redact: Vec<RedactionRule>,
+    /// Primary IATA codes an account is limited to, from its `regions`
+    /// setting. `None` means every region. Only narrows `meshcore/` topics.
+    regions: Option<BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +65,75 @@ fn compile_filter(s: &str) -> Result<Topic, ConfigError> {
     s.parse().map_err(|_| invalid("invalid MQTT topic filter"))
 }
 
+/// Expand `{A,B}` level sets (as in `meshcore/{SEA,PDX}/#`) into plain MQTT
+/// filters. A set must be a whole level of nonempty values without
+/// wildcards, braces, commas or whitespace; braces elsewhere are refused.
+/// The expansion is bounded by `MAX_FILTERS`.
+fn expand_sets(filter: &str) -> Result<Vec<String>, ConfigError> {
+    let mut expanded = vec![String::new()];
+    for (index, level) in filter.split('/').enumerate() {
+        let values: Vec<&str> = match level.strip_prefix('{').and_then(|l| l.strip_suffix('}')) {
+            Some(inner) => {
+                let values: BTreeSet<&str> = inner.split(',').collect();
+                if values.iter().any(|value| {
+                    value.is_empty()
+                        || value.contains(['+', '#', '{', '}', ','])
+                        || value.chars().any(char::is_whitespace)
+                }) {
+                    return Err(invalid("invalid {...} level set in topic filter"));
+                }
+                values.into_iter().collect()
+            }
+            None if level.contains(['{', '}']) => {
+                return Err(invalid(
+                    "braces in a topic filter must enclose a whole level",
+                ));
+            }
+            None => vec![level],
+        };
+        if expanded.len() * values.len() > MAX_FILTERS {
+            return Err(invalid("too many filters after expanding level sets"));
+        }
+        expanded = expanded
+            .iter()
+            .flat_map(|prefix| {
+                values.iter().map(move |value| {
+                    if index == 0 {
+                        (*value).to_owned()
+                    } else {
+                        format!("{prefix}/{value}")
+                    }
+                })
+            })
+            .collect();
+    }
+    Ok(expanded)
+}
+
+/// Level-wise intersection of two MQTT filters, or `None` when no topic can
+/// match both. A `#` absorbs the rest of the other filter.
+fn intersect<'a>(a: &[&'a str], b: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut merged = Vec::new();
+    let mut index = 0;
+    loop {
+        match (a.get(index), b.get(index)) {
+            (Some(&"#"), _) => {
+                merged.extend_from_slice(b.get(index..).unwrap_or_default());
+                return Some(merged);
+            }
+            (_, Some(&"#")) => {
+                merged.extend_from_slice(a.get(index..).unwrap_or_default());
+                return Some(merged);
+            }
+            (Some(x), Some(y)) if x == y || *y == "+" => merged.push(*x),
+            (Some(&"+"), Some(y)) => merged.push(*y),
+            (None, None) => return Some(merged),
+            _ => return None,
+        }
+        index += 1;
+    }
+}
+
 fn fold_subtopic(s: &str) -> String {
     let mut folded = s.to_owned();
     if let Some((pos, _)) = s.match_indices('/').nth(2) {
@@ -101,18 +175,34 @@ impl Definition {
     }
 
     fn compile(self, id: &str) -> Result<Arc<AccessPolicy>, ConfigError> {
-        if self.subscribe.len() + self.publish.len() + self.redact.len() > MAX_FILTERS
-            || self.redact.values().map(Vec::len).sum::<usize>() > MAX_SELECTORS
-        {
+        if self.redact.values().map(Vec::len).sum::<usize>() > MAX_SELECTORS {
             return Err(invalid("too many filters or selectors"));
         }
-        let filters = |v: Vec<String>| {
+        let expand = |v: &[String]| -> Result<Vec<String>, ConfigError> {
+            let mut out = Vec::new();
+            for filter in v {
+                out.extend(expand_sets(filter)?);
+            }
+            Ok(out)
+        };
+        let subscribe = expand(&self.subscribe)?;
+        let publish = expand(&self.publish)?;
+        let mut redact_filters = Vec::new();
+        for (filter, paths) in &self.redact {
+            for expanded in expand_sets(filter)? {
+                redact_filters.push((expanded, paths));
+            }
+        }
+        if subscribe.len() + publish.len() + redact_filters.len() > MAX_FILTERS {
+            return Err(invalid("too many filters or selectors"));
+        }
+        let filters = |v: &[String]| {
             v.iter()
                 .map(|s| compile_filter(s))
                 .collect::<Result<Vec<_>, _>>()
         };
         let mut redact = Vec::new();
-        for (filter, paths) in self.redact {
+        for (filter, paths) in redact_filters {
             redact.push(RedactionRule {
                 filter: compile_filter(&filter)?,
                 meshcore_filter: compile_filter(&fold_subtopic(&filter))?,
@@ -124,9 +214,14 @@ impl Definition {
         }
         Ok(Arc::new(AccessPolicy {
             id: id.into(),
-            subscribe: filters(self.subscribe)?,
-            publish: filters(self.publish)?,
+            subscribe: filters(&subscribe)?,
+            subscribe_levels: subscribe
+                .iter()
+                .map(|filter| filter.split('/').map(str::to_owned).collect())
+                .collect(),
+            publish: filters(&publish)?,
             redact,
+            regions: None,
         }))
     }
 }
@@ -172,7 +267,57 @@ impl AccessPolicy {
     pub fn can_publish(&self, topic: &str) -> bool {
         self.publish.iter().any(|f| f.matches_str(topic))
     }
+    /// This policy limited to `regions` (primary IATA codes), for one
+    /// account's `regions` setting.
+    pub(super) fn with_regions(&self, regions: BTreeSet<String>) -> Arc<Self> {
+        Arc::new(Self {
+            regions: Some(regions),
+            ..self.clone()
+        })
+    }
+
+    pub fn regions(&self) -> Option<&BTreeSet<String>> {
+        self.regions.as_ref()
+    }
+
+    /// Whether `topic` is outside this account's regions. Only `meshcore/`
+    /// topics carry a region; broker topics such as `heartbeat/` do not.
+    fn outside_regions(&self, topic: &str) -> bool {
+        let Some(regions) = &self.regions else {
+            return false;
+        };
+        let mut levels = topic.split('/');
+        levels.next() == Some("meshcore")
+            && !levels.next().is_some_and(|iata| regions.contains(iata))
+    }
+
+    /// Whether a subscription filter could deliver anything to this account:
+    /// it must overlap a read grant, and within `meshcore/` one of the
+    /// account's regions. A refused filter gets SUBACK 0x80. Admission is not
+    /// entitlement: final delivery still checks every concrete topic.
+    pub(crate) fn may_subscribe(&self, filter: &str) -> bool {
+        let filter: Vec<&str> = filter.split('/').collect();
+        self.subscribe_levels.iter().any(|grant| {
+            let grant: Vec<&str> = grant.iter().map(String::as_str).collect();
+            let Some(both) = intersect(&grant, &filter) else {
+                return false;
+            };
+            let Some(regions) = &self.regions else {
+                return true;
+            };
+            // A first level other than a literal "meshcore" can also match
+            // topics without a region, which regions do not narrow.
+            both.first() != Some(&"meshcore")
+                || regions
+                    .iter()
+                    .any(|iata| intersect(&both, &["meshcore", iata, "#"]).is_some())
+        })
+    }
+
     pub(crate) fn can_receive(&self, topic: &str, protected: Option<&str>) -> bool {
+        if self.outside_regions(topic) {
+            return false;
+        }
         self.subscribe.iter().any(|filter| {
             filter.matches_str(topic)
                 && (self.id == "1"
@@ -402,6 +547,101 @@ mod tests {
         for (count, ok) in [(MAX_VISITS / 2 - 2, true), (MAX_VISITS / 2 - 1, false)] {
             let bytes = serde_json::to_vec(&json!({"arr":vec![json!({});count]})).unwrap();
             assert_eq!(p.projection("a", &bytes).is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn level_sets_expand_into_plain_filters_and_reject_malformed_sets() {
+        assert_eq!(
+            expand_sets("meshcore/{SEA,PDX}/+/{packets,status}").unwrap(),
+            [
+                "meshcore/PDX/+/packets",
+                "meshcore/PDX/+/status",
+                "meshcore/SEA/+/packets",
+                "meshcore/SEA/+/status",
+            ]
+        );
+        assert_eq!(expand_sets("meshcore/{STO}/#").unwrap(), ["meshcore/STO/#"]);
+        assert_eq!(expand_sets("meshcore/#").unwrap(), ["meshcore/#"]);
+        for bad in [
+            "meshcore/{}/#",
+            "meshcore/{SEA,}/#",
+            "meshcore/{SEA,+}/#",
+            "meshcore/{SEA,#}/#",
+            "meshcore/{SEA, PDX}/#",
+            "meshcore/{SEA/#",
+            "meshcore/x{SEA}/#",
+            "meshcore/{{SEA}}/#",
+        ] {
+            assert!(expand_sets(bad).is_err(), "{bad}");
+        }
+        let wide = format!(
+            "{{{}}}",
+            (0..12)
+                .map(|i| format!("a{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(expand_sets(&format!("{wide}/{wide}")).is_err());
+        // Sets compile into ordinary grants, including protected roots.
+        let def: Definition = yaml_serde::from_str(
+            "subscribe: ['meshcore/{STO,GOT}/+/{packets,serial}']\npublish: []\nredact: {}",
+        )
+        .unwrap();
+        let policy = def.compile("sets").unwrap();
+        let key = "A".repeat(64);
+        assert!(policy.can_receive(&format!("meshcore/GOT/{key}/packets"), None));
+        assert!(policy.can_receive(&format!("meshcore/STO/{key}/serial"), Some("serial")));
+        assert!(!policy.can_receive(&format!("meshcore/MMX/{key}/packets"), None));
+    }
+
+    #[test]
+    fn filter_intersection_follows_mqtt_wildcards() {
+        let split = |s: &'static str| s.split('/').collect::<Vec<_>>();
+        let both = |a, b| intersect(&split(a), &split(b)).map(|v| v.join("/"));
+        assert_eq!(
+            both("#", "meshcore/STO/+").as_deref(),
+            Some("meshcore/STO/+")
+        );
+        assert_eq!(
+            both("meshcore/+/k", "meshcore/STO/#").as_deref(),
+            Some("meshcore/STO/k")
+        );
+        assert_eq!(both("meshcore/#", "meshcore").as_deref(), Some("meshcore"));
+        assert_eq!(both("meshcore", "meshcore/#").as_deref(), Some("meshcore"));
+        assert_eq!(
+            both("heartbeat/", "heartbeat/#").as_deref(),
+            Some("heartbeat/")
+        );
+        assert_eq!(both("heartbeat/", "heartbeat"), None);
+        assert_eq!(both("meshcore/STO/#", "meshcore/GOT/#"), None);
+        assert_eq!(both("a/+", "a/b/c"), None);
+    }
+
+    #[test]
+    fn regions_narrow_meshcore_delivery_and_subscription_only() {
+        let policy = compile_policies(BTreeMap::new()).unwrap()["2"]
+            .with_regions(["GOT".to_owned(), "MMX".to_owned()].into());
+        let key = "B".repeat(64);
+        assert!(policy.can_receive(&format!("meshcore/GOT/{key}/packets"), None));
+        assert!(!policy.can_receive(&format!("meshcore/STO/{key}/packets"), None));
+        assert!(policy.can_receive("heartbeat/", None));
+        for admitted in [
+            "#",
+            "meshcore/#",
+            "meshcore/+/+/packets",
+            "meshcore/MMX/#",
+            "heartbeat/",
+        ] {
+            assert!(policy.may_subscribe(admitted), "{admitted}");
+        }
+        for refused in [
+            "meshcore/STO/#",
+            "meshcore/STO/+/packets",
+            "$SYS/#",
+            "heartbeat",
+        ] {
+            assert!(!policy.may_subscribe(refused), "{refused}");
         }
     }
 }

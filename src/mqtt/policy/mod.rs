@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn subscriber_admission_accepts_ordinary_filters_and_delivery_enforces_scope() {
+    fn subscriber_admission_requires_an_overlapping_grant_and_delivery_enforces_scope() {
         let admin = Principal::Subscriber {
             username: "admin".into(),
             policy: builtin("1"),
@@ -343,18 +343,26 @@ mod tests {
                 "{accepted}"
             );
         }
-        for denied_topic in [
-            "heartbeat",
+        // Overlapping a grant admits the filter (SUBACK is admission, not
+        // entitlement); final delivery still refuses protected roots.
+        for admitted_topic in [
             "heartbeat/#",
-            "$SYS/#",
             &format!("meshcore/STO/{KEY}/internal/#"),
             &format!("meshcore/STO/{KEY}/serial/#"),
         ] {
             assert!(
-                authorize_subscribe(&config(), &full, true, denied_topic).is_ok(),
-                "{denied_topic}"
+                authorize_subscribe(&config(), &full, true, admitted_topic).is_ok(),
+                "{admitted_topic}"
             );
-            assert!(!delivery_allows(&full, denied_topic, true));
+            assert!(!delivery_allows(&full, admitted_topic, true));
+        }
+        // A filter that overlaps no read grant can deliver nothing and is
+        // refused with SUBACK 0x80, as in the reference broker.
+        for refused_topic in ["heartbeat", "$SYS/#", "other/#", "meshcorex/#"] {
+            assert!(
+                authorize_subscribe(&config(), &full, true, refused_topic).is_err(),
+                "{refused_topic}"
+            );
         }
     }
 

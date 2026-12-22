@@ -25,7 +25,7 @@ The loader resolves the mandatory allowlist and listener settings; validates int
 
 ## Compiled policies
 
-`Definition` is the YAML shape (subscribe, publish, redact). `compile_policies` begins with reserved definitions, accepts only equivalent redefinitions of built-ins and validates named IDs. `AccessPolicy` stores compiled RMQTT Topic filters and `RedactionRule` values; each `Subscriber` holds an `Arc<AccessPolicy>`, so multiple accounts share a policy without copying its lists.
+`Definition` is the YAML shape (subscribe, publish, redact). `compile_policies` begins with reserved definitions, accepts only equivalent redefinitions of built-ins and validates named IDs. `AccessPolicy` stores compiled RMQTT Topic filters and `RedactionRule` values; each `Subscriber` holds an `Arc<AccessPolicy>`, so multiple accounts share a policy without copying its lists. `{A,B}` level sets are expanded into plain filters at compile time (`expand_sets`), so matching stays ordinary MQTT matching. An account with `regions` gets its own copy of its policy from `with_regions`; `can_receive` then also requires a listed region for `meshcore/` topics, and `may_subscribe` uses a level-wise filter intersection to refuse subscriptions that overlap no grant or region.
 
 `can_receive` checks a concrete topic and requires literal fourth-level matching for protected roots unless policy 1. `can_publish` matches the canonical concrete command topic. These methods are not substitutes for the broker's namespace, source and ownership checks.
 

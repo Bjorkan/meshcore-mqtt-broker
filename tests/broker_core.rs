@@ -2557,7 +2557,9 @@ async fn unsubscribe(socket: &mut Socket, packet_id: u16, topic: &str) {
 async fn topic_depth_and_subscription_limits_are_enforced() {
     use meshcore_mqtt_broker::config::MAX_SUBSCRIPTIONS_PER_SESSION;
     let broker = start_broker_with_heartbeat(None).await;
-    let depth = |n: usize| vec!["d"; n].join("/");
+    // Filters sit under meshcore/ so they overlap the account's read grant;
+    // a filter overlapping no grant is refused regardless of its depth.
+    let depth = |n: usize| format!("meshcore/{}", vec!["d"; n - 1].join("/"));
     // A filter with exactly the permitted number of levels is accepted.
     let mut probe = connect(
         broker.port,
@@ -2573,7 +2575,10 @@ async fn topic_depth_and_subscription_limits_are_enforced() {
     assert_eq!(subscribe(&mut probe, 3, &depth(2000)).await, 0x80);
     assert_eq!(subscribe(&mut probe, 4, "meshcore/#").await, 0);
 
-    assert_eq!(subscribe(&mut probe, 5, &"é".repeat(128)).await, 0);
+    // Exactly 256 bytes, mostly multi-byte characters, is accepted.
+    let longest = format!("meshcore/x{}", "é".repeat(123));
+    assert_eq!(longest.len(), 256);
+    assert_eq!(subscribe(&mut probe, 5, &longest).await, 0);
     assert_eq!(subscribe(&mut probe, 6, &"x".repeat(257)).await, 0x80);
     // Topic depth is enforced on the publish path for both MQTT versions.
     // Every message below is an otherwise valid retained observer
@@ -2805,18 +2810,18 @@ async fn topic_depth_and_subscription_limits_are_enforced() {
     let mut cap = connect(broker.port, "cap-client", "full", broker.password.as_str()).await;
     for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
         assert_eq!(
-            subscribe(&mut cap, 1, &format!("cap/{i}")).await,
+            subscribe(&mut cap, 1, &format!("meshcore/cap/{i}")).await,
             0,
             "subscription {i}"
         );
     }
-    assert_eq!(subscribe(&mut cap, 2, "cap/overflow").await, 0x80);
+    assert_eq!(subscribe(&mut cap, 2, "meshcore/cap/overflow").await, 0x80);
     // Resubscribing to an existing filter updates it without new capacity.
-    assert_eq!(subscribe(&mut cap, 3, "cap/0").await, 0);
-    assert_eq!(subscribe(&mut cap, 4, "cap/overflow").await, 0x80);
+    assert_eq!(subscribe(&mut cap, 3, "meshcore/cap/0").await, 0);
+    assert_eq!(subscribe(&mut cap, 4, "meshcore/cap/overflow").await, 0x80);
     // Unsubscribing releases capacity.
-    unsubscribe(&mut cap, 5, "cap/0").await;
-    assert_eq!(subscribe(&mut cap, 6, "cap/overflow").await, 0);
+    unsubscribe(&mut cap, 5, "meshcore/cap/0").await;
+    assert_eq!(subscribe(&mut cap, 6, "meshcore/cap/overflow").await, 0);
     drop(cap);
 
     // Persistent-session restoration keeps the count and the bound.
@@ -2832,7 +2837,7 @@ async fn topic_depth_and_subscription_limits_are_enforced() {
     .await;
     for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
         assert_eq!(
-            protocol_subscribe(&mut persistent, &format!("restore/{i}"), false, 0).await,
+            protocol_subscribe(&mut persistent, &format!("meshcore/restore/{i}"), false, 0).await,
             0,
             "restore subscription {i}"
         );
@@ -2887,7 +2892,7 @@ async fn topic_depth_and_subscription_limits_are_enforced() {
         MAX_SUBSCRIPTIONS_PER_SESSION
     );
     assert_eq!(
-        protocol_subscribe(&mut resumed, "restore/overflow", false, 0).await,
+        protocol_subscribe(&mut resumed, "meshcore/restore/overflow", false, 0).await,
         0x80
     );
     // The broker remains responsive after every rejected request above.
@@ -2922,7 +2927,7 @@ async fn persistent_session_restoration_enforces_over_limit_state() {
     .await;
     for i in 0..3 {
         assert_eq!(
-            protocol_subscribe(&mut first, &format!("restore/{i}"), false, 0).await,
+            protocol_subscribe(&mut first, &format!("meshcore/restore/{i}"), false, 0).await,
             0
         );
     }
@@ -2945,7 +2950,7 @@ async fn persistent_session_restoration_enforces_over_limit_state() {
     .unwrap();
     let mut injected = Vec::with_capacity(129);
     for i in 3..132 {
-        let filter = format!("restore/{i}");
+        let filter = format!("meshcore/restore/{i}");
         router
             .add(&filter, dest.id.clone(), SubscriptionOptions::default())
             .await
@@ -5709,6 +5714,90 @@ async fn takeover_still_resumes_a_persistent_live_session() {
     assert!(takeover_transfers_state(true, (false, 60)).await);
     // MQTT 5 Clean Start=1 with a positive expiry establishes a persistent session.
     assert!(takeover_transfers_state(true, (true, 60)).await);
+}
+
+/// Per-account regions and `{A,B}` level sets, as in the reference broker:
+/// wildcard subscriptions are admitted but deliver only the listed regions,
+/// and a filter that cannot deliver anything is refused with SUBACK 0x80.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn regions_and_level_sets_limit_delivery_and_subscription() {
+    let broker = start_broker_with_heartbeat(None).await;
+    let mut west = connect(
+        broker.port,
+        "regions-west",
+        "west",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut pairs = connect(
+        broker.port,
+        "regions-pairs",
+        "pairs",
+        broker.password.as_str(),
+    )
+    .await;
+    let mut full = connect(
+        broker.port,
+        "regions-full",
+        "full",
+        broker.password.as_str(),
+    )
+    .await;
+    // Admitted: overlaps a grant within the account's regions.
+    assert_eq!(subscribe(&mut west, 1, "meshcore/#").await, 0);
+    assert_eq!(subscribe(&mut west, 2, "heartbeat/").await, 0);
+    assert_eq!(subscribe(&mut pairs, 1, "meshcore/+/+/+").await, 0);
+    assert_eq!(subscribe(&mut full, 1, "meshcore/#").await, 0);
+    // Refused without closing: outside the regions or the set.
+    assert_eq!(subscribe(&mut west, 3, "meshcore/STO/#").await, 0x80);
+    assert_eq!(
+        subscribe(&mut pairs, 2, "meshcore/STO/+/packets").await,
+        0x80
+    );
+    assert_eq!(
+        subscribe(&mut pairs, 3, "meshcore/GOT/+/status").await,
+        0x80
+    );
+
+    let (sto_key, sto_token) = observer_with_seed(31);
+    let (got_key, got_token) = observer_with_seed(32);
+    let mut sto = connect(
+        broker.port,
+        "regions-sto",
+        &format!("v1_{sto_key}"),
+        &sto_token,
+    )
+    .await;
+    let mut got = connect(
+        broker.port,
+        "regions-got",
+        &format!("v1_{got_key}"),
+        &got_token,
+    )
+    .await;
+    let sto_packets = format!("meshcore/STO/{sto_key}/packets");
+    let got_packets = format!("meshcore/GOT/{got_key}/packets");
+    let got_status = format!("meshcore/GOT/{got_key}/status");
+    let body = |key: &str| format!(r#"{{"origin_id":"{key}"}}"#);
+
+    publish(&mut sto, &sto_packets, body(&sto_key).as_bytes()).await;
+    // An account without regions still receives every region.
+    assert_eq!(decode_publish(&read_packet(&mut full).await).0, sto_packets);
+    assert_no_packet(&mut west).await;
+    assert_no_packet(&mut pairs).await;
+
+    publish(&mut got, &got_packets, body(&got_key).as_bytes()).await;
+    assert_eq!(decode_publish(&read_packet(&mut full).await).0, got_packets);
+    assert_eq!(decode_publish(&read_packet(&mut west).await).0, got_packets);
+    assert_eq!(
+        decode_publish(&read_packet(&mut pairs).await).0,
+        got_packets
+    );
+
+    // The set grants packets only; status in the same region is not sent.
+    publish(&mut got, &got_status, body(&got_key).as_bytes()).await;
+    assert_eq!(decode_publish(&read_packet(&mut west).await).0, got_status);
+    assert_no_packet(&mut pairs).await;
 }
 
 /// Descriptor exhaustion makes `accept()` fail. That is transient: the real

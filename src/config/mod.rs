@@ -276,12 +276,30 @@ impl Config {
                 (Some(id), None) => id,
                 (None, role) => role.unwrap_or(3).to_string(),
             };
-            let policy = policies
+            let mut policy = policies
                 .get(&id)
                 .ok_or_else(|| {
                     ConfigError::Invalid(format!("unknown policy for subscriber {username}"))
                 })?
                 .clone();
+            if let Some(raw) = user.regions {
+                if id == "1" {
+                    return Err(ConfigError::Invalid(format!(
+                        "subscriber {username}: policy 1 always receives every region; remove regions"
+                    )));
+                }
+                let mut regions = std::collections::BTreeSet::new();
+                for code in raw {
+                    let code = normalize_iata(&code)?;
+                    if !allowed_iata.contains(&code) {
+                        return Err(ConfigError::Invalid(format!(
+                            "subscriber {username}: region {code} is not a primary code in allowed_iata"
+                        )));
+                    }
+                    regions.insert(code);
+                }
+                policy = policy.with_regions(regions);
+            }
             let max_connections = user.max_connections.unwrap_or(default_max_connections);
             if max_connections == 0 {
                 return Err(ConfigError::Invalid(
@@ -816,6 +834,60 @@ mod tests {
         assert_eq!(subscriber.password, "off");
         assert_eq!(subscriber.policy, builtin("2"));
         assert_eq!(subscriber.max_connections, 5);
+    }
+
+    #[test]
+    fn subscriber_regions_are_validated_and_narrow_one_account() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let document = |user: &str| {
+            minimal_document("expected_audience: integration").replace(
+                "  default_max_connections: 2\n",
+                &format!("  default_max_connections: 2\n  users:\n    - {user}\n"),
+            ) + "  GOT: {}\n"
+        };
+        for user in [
+            "{username: west, password: pw, regions: [got]}",
+            "{username: west, password: pw, regions: 'GOT, STO'}",
+        ] {
+            let dir = write_config(&document(user));
+            let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+            let regions = cfg.subscribers["west"].policy.regions().unwrap();
+            assert!(regions.contains("GOT"), "{user}");
+            // The account's policy is otherwise the built-in default.
+            assert_eq!(cfg.subscribers["west"].policy.id(), "3");
+        }
+        let dir = write_config(&document("{username: everywhere, password: pw}"));
+        let cfg = Config::load(dir.path().join("config.yaml")).unwrap();
+        assert!(cfg.subscribers["everywhere"].policy.regions().is_none());
+        for (user, problem) in [
+            // Schema errors report only a location, never the document text.
+            (
+                "{username: a, password: pw, regions: []}",
+                "could not parse",
+            ),
+            (
+                "{username: a, password: pw, regions: null}",
+                "could not parse",
+            ),
+            (
+                "{username: a, password: pw, regions: [ARN]}",
+                "not a primary",
+            ),
+            (
+                "{username: a, password: pw, regions: [GOTH]}",
+                "three letters",
+            ),
+            (
+                "{username: a, password: pw, policy: 1, regions: [GOT]}",
+                "every region",
+            ),
+        ] {
+            let dir = write_config(&document(user));
+            let error = Config::load(dir.path().join("config.yaml"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(problem), "{user}: {error}");
+        }
     }
 
     #[test]
