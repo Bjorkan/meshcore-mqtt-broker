@@ -13,7 +13,7 @@ curve25519-dalek = "5.1.0"
 ed25519-dalek = "3.0.0"
 futures-util = "0.3.34"
 hex = "0.4.3"
-indexmap = "2.14.2"
+indexmap = "2.15.0"
 percent-encoding = "2.3.2"
 rand = "0.10.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "stream"] }
