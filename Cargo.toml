@@ -28,8 +28,8 @@ subtle = "2.6.1"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["parsing"] }
 tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "test-util", "time"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
 
