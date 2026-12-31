@@ -6,9 +6,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A client that keeps repeating the same denied action gets one line per window.
-const WINDOW: Duration = Duration::from_secs(600);
-/// Idle entries survive this long, so a slow repeat still reports its count.
-const RETENTION: Duration = Duration::from_secs(3600);
+/// Observer firmware publishes per received packet and never backs off after a
+/// denial, so only a settings change by its owner ends the repeats.
+const WINDOW: Duration = Duration::from_secs(3600);
+/// When the table is full, entries not logged for this long are dropped.
+const RETENTION: Duration = Duration::from_secs(24 * 3600);
 const MAX: usize = 4096;
 
 /// Log an event with the same separate, greppable client fields everywhere.
@@ -26,6 +28,8 @@ macro_rules! client_event {
 }
 pub(super) use client_event;
 
+/// Action, username and code. The connection and client ID are left out on
+/// purpose: observers reconnect often, and a reconnect must not start over.
 type Key = (&'static str, String, ObserverErrorCode);
 
 struct Entry {
@@ -151,6 +155,26 @@ mod tests {
         assert_eq!(log.record("publish", "new", RESERVED, later), Some(0));
         assert_eq!(log.record("publish", "new", RESERVED, later), None);
         assert_eq!(log.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reconnect_continues_the_same_count() {
+        let log = DenialLog::default();
+        let error = ObserverError::new(RESERVED, "Reserved subtopic.");
+        for port in 1000..1003 {
+            let id = Id::new(
+                0,
+                0,
+                None,
+                Some(([192, 0, 2, 1], port).into()),
+                format!("ESP32_{port}").into(),
+                Some("v1_KEY".into()),
+            );
+            log.log("publish", &id, &error, "meshcore/ORB/KEY/raw");
+        }
+        let entries = log.0.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.values().next().unwrap().repeated, 2);
     }
 
     #[derive(Clone, Default)]
