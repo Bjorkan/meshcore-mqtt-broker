@@ -12,6 +12,7 @@ This module binds the synchronous auth/policy/config modules to RMQTT's asynchro
 | [observer.rs](observer.rs) | `ObserverRegistry` and exact-generation lifecycle |
 | [router.rs](router.rs) | `PolicyRouter` wraps `DefaultRouter`, filters candidate relations |
 | [retained.rs](retained.rs) | `MemoryRetainStorage` implements `RetainStorage` |
+| [denials.rs](denials.rs) | Shared client log fields and `DenialLog`, bounded repeat suppression for denial lines |
 | [notifications.rs](notifications.rs) | Denial publication and tracked delayed closes |
 | [heartbeat.rs](heartbeat.rs) | Broker-originated periodic message |
 

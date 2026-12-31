@@ -101,6 +101,24 @@ docker compose down
 
 Restarting or stopping the broker loses local runtime state. `broker.log_level` defaults to info; enable debug temporarily (edit the config file and restart), protect log access, sanitize before sharing. Usernames/client IDs and topics may be operationally sensitive.
 
+### Reading client log lines
+
+Lines about a client carry the same fields, so they can be filtered with `grep`. Text supplied by the client is quoted and escaped. `user` is the subscriber account or `v1_` plus the observer's public key. The following example uses synthetic values.
+
+~~~text
+WARN meshcore_mqtt_broker::mqtt::broker::denials: publish denied ip=192.0.2.1 user="v1_ABCD..." client_id="ESP32_a2F1FC" code=PUBLISH_RESERVED_SUBTOPIC reason="..." topic="meshcore/ORB/ABCD.../raw" repeated=118
+~~~
+
+A misconfigured client often repeats the same denied action for every packet. Publish, subscription and Last Will denials are therefore logged at `warn` once per user, action and code, then at most once an hour while they continue, also across reconnects. `repeated` is the number of denials left out since the previous line; it is absent when there were none. `topic` belongs to the denial that wrote the line. Set `broker.log_level: debug` to see every denial.
+
+- A client that stops leaves its last count unreported. The `denied` field in [minute statistics](#minute-statistics) always counts every refused publication.
+- `authentication denied` is never suppressed, because repeats can indicate password guessing.
+- `PUBLISH_RATE_LIMITED` is also logged, so a client closed for exceeding its budget is visible.
+- [Observer firmware](https://github.com/agessaman/MeshCore/blob/777cba150ddda8f38acd78c61b70660f8914a1bd/MQTT_IMPLEMENTATION.md) does not subscribe to its error topic, so its owner does not see the denial. The broker log is where it shows. Common fixes on that firmware:
+  - `PUBLISH_RESERVED_SUBTOPIC` on `/raw`: `set mqtt.raw off`. It applies at once and to every broker the observer uses. `/packets` already contains the raw bytes.
+  - `PUBLISH_UNKNOWN_IATA`, `PUBLISH_SECONDARY_IATA`: `set mqttN.iata <code>` with an allowed primary code, where `N` is the slot for this broker. `mqtt.iata` changes the default for every broker. This stops status, packets, raw and neighbors alike until it is fixed.
+- Suppression state is bounded and local to the process. If it is full, new denials are logged without suppression.
+
 ## Error reference
 
 Use the error code (rather than the exact message text) when diagnosing observer failures. Stable code names come from [ObserverErrorCode](../src/mqtt/errors.rs). Auth errors normally appear in logs and CONNACK rejection, not an observer notification before connection. Publish and subscribe denial paths can use the observer's own error topic ([protocol](protocol.md)). Close behavior depends on path; do not infer disconnect from name alone.

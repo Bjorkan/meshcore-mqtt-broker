@@ -3,7 +3,7 @@ use std::fmt;
 
 pub const OBSERVER_ERROR_PAYLOAD_MAX_BYTES: usize = 768;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ObserverErrorCode {
     AuthInvalidUsernameFormat,

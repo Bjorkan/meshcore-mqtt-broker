@@ -53,11 +53,11 @@ impl DenialNotifier {
             .await
         {
             Ok(0) => {
-                tracing::debug!(code = %error.code, client = %session.id, "observer error notification had no subscribers")
+                super::denials::client_event!(debug, &session.id, code = %error.code, "observer error notification had no subscribers")
             }
             Ok(_) => {}
             Err((recipients, errors)) => {
-                tracing::warn!(code = %error.code, client = %session.id, recipients, failures = errors.len(), "observer error notification had delivery failures");
+                super::denials::client_event!(warn, &session.id, code = %error.code, recipients, failures = errors.len(), "observer error notification had delivery failures");
             }
         }
     }
