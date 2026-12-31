@@ -1,3 +1,4 @@
+mod denials;
 mod heartbeat;
 mod hooks;
 mod notifications;
@@ -85,7 +86,7 @@ pub async fn close_all_sessions(scx: &rmqtt::context::ServerContext) {
         }
         if attempt == 19 {
             for id in &busy {
-                tracing::warn!(client = %id, "shutdown: could not close MQTT session");
+                denials::client_event!(warn, id, "shutdown: could not close MQTT session");
             }
             return;
         }

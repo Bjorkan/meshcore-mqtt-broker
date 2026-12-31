@@ -1,5 +1,6 @@
 #[path = "revocation.rs"]
 mod revocation;
+use super::denials::{DenialLog, client_event};
 use super::notifications::DenialNotifier;
 use super::observer::ObserverRegistry;
 use super::router::DENIED_WILL_SINK_TOPIC;
@@ -38,6 +39,7 @@ pub struct MeshcoreHandler {
     target: Option<TargetBridge>,
     meshcore_io: Option<MeshcoreIoRuntime>,
     notifications: DenialNotifier,
+    denials: Arc<DenialLog>,
 }
 
 impl MeshcoreHandler {
@@ -53,6 +55,7 @@ impl MeshcoreHandler {
             target: None,
             meshcore_io: None,
             notifications: DenialNotifier::new(scx.clone()),
+            denials: Default::default(),
         }
     }
 
@@ -355,7 +358,7 @@ impl Handler for MeshcoreHandler {
                             .is_some_and(|delay| !delay.is_zero()) =>
                     {
                         // Delayed observer Wills cannot safely outlive ownership.
-                        tracing::warn!(client = %info.id(), "observer Will Delay is unsupported");
+                        client_event!(warn, info.id(), "observer Will Delay is unsupported");
                         (
                             false,
                             Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
@@ -388,7 +391,7 @@ impl Handler for MeshcoreHandler {
                             e.logins.add(1);
                             e.ahead.add(u64::from(ahead));
                         });
-                        tracing::info!(client = %info.id(), "client authenticated");
+                        client_event!(info, info.id(), "client authenticated");
                         // Ownership and takeover activate only at
                         // ClientEstablished, after successful CONNACK transmission.
                         // Credential verification alone must never disturb
@@ -405,7 +408,8 @@ impl Handler for MeshcoreHandler {
                             self.ingress
                                 .record_failure(addr.ip(), std::time::Instant::now());
                         }
-                        tracing::warn!(client = %info.id(), code = %error.code, detail = %error.message, "authentication denied");
+                        // Never suppressed: repeats are a brute-force signal.
+                        client_event!(warn, info.id(), code = %error.code, reason = ?error.message, "authentication denied");
                         (
                             false,
                             Some(HookResult::AuthResult(AuthResult::NotAuthorized)),
@@ -445,7 +449,12 @@ impl Handler for MeshcoreHandler {
                         )),
                     ),
                     Err(error) => {
-                        tracing::warn!(client = %session.id, code = %error.code, topic = ?subscribe.topic_filter, "subscription denied");
+                        self.denials.log(
+                            "subscription",
+                            &session.id,
+                            &error,
+                            subscribe.topic_filter.as_ref(),
+                        );
                         self.notifications.notify(session, &principal, &error).await;
                         if error.close {
                             // Close the observer socket when
@@ -485,6 +494,8 @@ impl Handler for MeshcoreHandler {
                     ),
                     Err(error) => {
                         self.ingress.stats().update(|e| e.denied.add(1));
+                        self.denials
+                            .log("publish", &session.id, &error, publish.topic.as_ref());
                         if error.code == crate::mqtt::errors::ObserverErrorCode::PublishRateLimited
                         {
                             return (
@@ -495,7 +506,6 @@ impl Handler for MeshcoreHandler {
                                 ))),
                             );
                         }
-                        tracing::warn!(client = %session.id, code = %error.code, topic = ?publish.topic, "publish denied");
                         self.notifications.notify(session, &principal, &error).await;
                         if error.close {
                             self.notifications.close_after_flush(session.id.clone());
@@ -530,7 +540,8 @@ impl Handler for MeshcoreHandler {
                 match self.transform_and_forward(&principal, owns, &from.id, publish) {
                     Ok(changed) => (false, Some(HookResult::Publish(changed))),
                     Err(error) => {
-                        tracing::warn!(client = %from.id, code = %error.code, topic = ?publish.topic, "last will denied");
+                        self.denials
+                            .log("last will", &from.id, &error, publish.topic.as_ref());
                         self.ingress.stats().update(|e| e.denied.add(1));
                         let mut denied = (*publish).clone();
                         denied.topic = DENIED_WILL_SINK_TOPIC.into();
@@ -628,7 +639,11 @@ impl Handler for MeshcoreHandler {
                             // Still busy: close this generation so the
                             // observer reconnects cleanly instead of staying
                             // connected without ownership.
-                            tracing::warn!(client = %id, "observer activation timed out; closing session");
+                            client_event!(
+                                warn,
+                                &id,
+                                "observer activation timed out; closing session"
+                            );
                             super::kick_session(&self.scx, id).await;
                             return (true, acc);
                         }
